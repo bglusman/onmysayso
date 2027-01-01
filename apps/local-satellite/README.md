@@ -113,10 +113,18 @@ provider = "elevenlabs"        # or "openai", "gemini"
 ```
 
 The local `[tts]` voice is still needed. It speaks everything the core has not marked as fit to leave the house (private
-and off-the-record turns, replies with private content, guests), and also timers, announcements and this program's own
-short lines ("Yes?"). It takes over when the service fails or is slow, for a minute before the service is tried again; if
+and off-the-record turns, replies with private content, guests), also timers and reminders that have a name, and this
+program's own short lines ("Yes?"). Unnamed timers, alarms and household announcements use the hosted voice when the core
+marks them. It takes over when the service fails or is slow, for a minute before the service is tried again; if
 that happens partway through a sentence, the local voice says that part again from its start. A core that does not mark
 replies (an older one) gets the local voice for everything.
+
+**The household decides** with the policy `hosted_voice` on the core. Built in, it answers as `hosted_allowed` does; on
+the admin page it is "May an online voice say this", where it can be set to never, or to conversation only.
+
+**The speaking style** is `narration` unless set. Change it with `style` in this section, on each program that speaks:
+`style = "warm"`, `style = "none"` (no instruction), or your own words, such as `style = "calm and brief"`. ElevenLabs
+takes its manner from the `voice` you choose and ignores `style`.
 
 ## Echo
 

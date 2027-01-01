@@ -182,7 +182,7 @@ def _fake_host(**overrides: Any) -> Any:
         def known_connected_rooms(self) -> frozenset[str]:
             return known_conn
 
-        def queue_to(self, device_id: str, conn: Any, room: str, text: str) -> Callable[[float], bool]:
+        def queue_to(self, device_id: str, conn: Any, room: str, text: str, *, carried: bool) -> Callable[[float], bool]:
             sent.append((device_id, conn, room, text))
             return lambda _timeout: room not in busy_rooms
 
@@ -394,7 +394,7 @@ class _FakeConn:
 def test_scene_three_rooms_busy_gone_child_and_two_at_once(tmp_path: Path) -> None:
     async def scenario() -> None:
         now = [1000.0]
-        sched = PersistentTimerScheduler(tmp_path / "timers.sqlite", clock=lambda: now[0])
+        sched = PersistentTimerScheduler(tmp_path / "timers.sqlite", clock=lambda: now[0], may_say_hosted=lambda: False)
         sched.start(asyncio.get_running_loop())
         try:
             kitchen, office, study, child_room, smoke = _FakeConn(), _FakeConn(), _FakeConn(busy=True), _FakeConn(), _FakeConn()
@@ -414,8 +414,8 @@ def test_scene_three_rooms_busy_gone_child_and_two_at_once(tmp_path: Path) -> No
                 clients=[c[:3] for c in sched.connected_voice_clients()], asking_device_id="d-k",
                 known_connected=sched.known_rooms(),
             )
-            host.queue_to = lambda dev_id, conn, room, text: sched.queue_room_announcement(
-                dev_id, conn, room, text, asker_device_id="d-k", asker_owner="rina",
+            host.queue_to = lambda dev_id, conn, room, text, carried: sched.queue_room_announcement(
+                dev_id, conn, room, text, asker_device_id="d-k", asker_owner="rina", hosted_voice=False,
             )
             # Two announcements at once.
             r1 = await asyncio.to_thread(run_announce, {"target_scope": "all", "message": "dinner is ready"}, host)
@@ -448,7 +448,7 @@ def test_scene_three_rooms_busy_gone_child_and_two_at_once(tmp_path: Path) -> No
 def test_announcement_expires_after_two_minutes_and_tells_asker(tmp_path: Path) -> None:
     async def scenario() -> None:
         now = [2000.0]
-        sched = PersistentTimerScheduler(tmp_path / "timers.sqlite", clock=lambda: now[0])
+        sched = PersistentTimerScheduler(tmp_path / "timers.sqlite", clock=lambda: now[0], may_say_hosted=lambda: False)
         sched.start(asyncio.get_running_loop())
         try:
             kitchen, office, study = _FakeConn(), _FakeConn(busy=True), _FakeConn(busy=True)
@@ -456,8 +456,8 @@ def test_announcement_expires_after_two_minutes_and_tells_asker(tmp_path: Path) 
             await sched.register_connection("d-o", office, owner=lambda: "kael", room="office")
             await sched.register_connection("d-s", study, owner=lambda: "bram", room="study")
 
-            sched.queue_room_announcement("d-o", office, "office", "Rina says: one.", asker_device_id="d-k", asker_owner="rina", expires_after_s=ANNOUNCE_TTL_S)
-            sched.queue_room_announcement("d-s", study, "study", "Rina says: two.", asker_device_id="d-k", asker_owner="rina", expires_after_s=ANNOUNCE_TTL_S)
+            sched.queue_room_announcement("d-o", office, "office", "Rina says: one.", asker_device_id="d-k", asker_owner="rina", hosted_voice=False, expires_after_s=ANNOUNCE_TTL_S)
+            sched.queue_room_announcement("d-s", study, "study", "Rina says: two.", asker_device_id="d-k", asker_owner="rina", hosted_voice=False, expires_after_s=ANNOUNCE_TTL_S)
             await asyncio.sleep(0.05)
 
             # Just under 2 minutes (120.0s): office still receives it.
@@ -1347,7 +1347,7 @@ def test_where_somebody_is_can_be_said_in_the_usual_words(answer: str) -> None:
 def test_the_answer_tells_a_refusal_from_a_wait_and_names_who_is_beside_the_asker() -> None:
     host, sent, _, _ = _house()
     host.heard["bram"] = ("d-kitchen", "kitchen")
-    host.queue_to = lambda _dev, _conn, room, _text: lambda _timeout: None if room == "office" else True
+    host.queue_to = lambda _dev, _conn, room, _text, carried: lambda _timeout: None if room == "office" else True
     res = run_announce({"target_scope": "multi", "target": "person:kael|person:bram|room:den", "message": "lunch"}, host)
     assert res.value == "Told the den. It couldn't be played in the office. Bram is here with you."
     assert run_announce({"target_scope": "person", "target": "kael", "message": "lunch"}, host).status is SkillStatus.FAILED
@@ -1538,3 +1538,16 @@ def test_the_rooms_can_be_corrected_when_it_is_read_back(answer: str, room: str)
     assert isinstance(out, Ask) and out.question == f"I'd say in the {room}: \"Rina says: the cake is hidden, not the kids though.\" Shall I?" and sent == []
     _say("yes", host, store)
     assert [r for _, _, r, _ in sent] == [room]
+
+
+def test_words_agreed_to_after_a_read_back_are_said_to_be_carried_over() -> None:
+    host, _, _, _ = _house()
+    carried: list[bool] = []
+    host.queue_to = lambda _dev, _conn, _room, _text, carried_=carried, **kw: carried_.append(kw["carried"]) or (lambda _timeout: True)
+    store = FormStore()
+    assert run_announce({"target_scope": "all", "message": "dinner is ready"}, host).status is SkillStatus.OK
+    assert carried and not any(carried)
+    carried.clear()
+    _say(HIDDEN, host, store)
+    _say("yes", host, store)
+    assert carried and all(carried)

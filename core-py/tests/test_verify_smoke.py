@@ -412,7 +412,7 @@ def test_smoke_timer_never_uses_ha_in_ha_only_or_ws_then_ha(tmp_path: Path) -> N
             tmp_path / "ha_only.sqlite",
             clock=lambda: now,
             mode=AnnounceMode.HA_ONLY,
-            announcer=lambda text: (ha_only_calls.append(text), True)[1],
+            announcer=lambda text: (ha_only_calls.append(text), True)[1], may_say_hosted=lambda: False
         )
         try:
             smoke_conn = _DummyConn()
@@ -434,7 +434,7 @@ def test_smoke_timer_never_uses_ha_in_ha_only_or_ws_then_ha(tmp_path: Path) -> N
             tmp_path / "ws_then_ha.sqlite",
             clock=lambda: now,
             mode=AnnounceMode.WS_THEN_HA,
-            announcer=lambda text: (wtha_calls.append(text), True)[1],
+            announcer=lambda text: (wtha_calls.append(text), True)[1], may_say_hosted=lambda: False
         )
         try:
             # Busy smoke conn: never falls back to HA.
@@ -516,7 +516,7 @@ def test_smoke_register_connection_does_not_schedule_due_household_timer(tmp_pat
             tmp_path / "reg.sqlite",
             clock=lambda: now,
             mode=AnnounceMode.WS_THEN_HA,
-            announcer=lambda text: (ha_calls.append(text), True)[1],
+            announcer=lambda text: (ha_calls.append(text), True)[1], may_say_hosted=lambda: False
         )
         try:
             tid = sched.set_timer("dev", 1, "pasta", owner="alice")
@@ -544,7 +544,7 @@ def test_smoke_idle_targets_with_owner_none_never_bypasses_backed_off_timer(tmp_
             tmp_path / "idle.sqlite",
             clock=lambda: now,
             mode=AnnounceMode.WS_THEN_HA,
-            announcer=lambda text: (ha_calls.append(text), True)[1],
+            announcer=lambda text: (ha_calls.append(text), True)[1], may_say_hosted=lambda: False
         )
         try:
             tid = sched.set_timer("dev", 1, "tea", owner="alice")
@@ -574,7 +574,7 @@ def test_smoke_set_waiting_on_tool_does_not_schedule_household_delivery(tmp_path
             tmp_path / "tool_wait.sqlite",
             clock=lambda: now,
             mode=AnnounceMode.WS_THEN_HA,
-            announcer=lambda text: (ha_calls.append(text), True)[1],
+            announcer=lambda text: (ha_calls.append(text), True)[1], may_say_hosted=lambda: False
         )
         try:
             tid = sched.set_timer("dev", 1, "soup", owner="alice")

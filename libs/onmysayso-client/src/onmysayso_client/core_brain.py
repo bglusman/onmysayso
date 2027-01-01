@@ -29,6 +29,7 @@ from onmysayso_voice.speakerid.picker import KnownBy
 from onmysayso_voice.transport.access import access_for
 from onmysayso_voice.transport.raw_audio import ACCOUNT_ENV, DIR_ENV, EVERYONE
 from onmysayso_voice.transport.types import (
+    HostedVoiceLine,
     StreamSinkAdapter,
     StreamUrlAdapter,
     Transport,
@@ -744,6 +745,8 @@ class _CoreClient:
                 or not (keep_s is None or (isinstance(keep_s, int) and not isinstance(keep_s, bool)))
                 or not (household is None or isinstance(household, bool))):
             return False
+        if data.get("hosted_voice") is True:
+            text = HostedVoiceLine(text)
         if nid in self._seen_notify:
             return True
         self._seen_notify = [*self._seen_notify, nid][-32:]

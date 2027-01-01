@@ -26,7 +26,7 @@ class Target:
 def test_timer_delivery_requires_matching_owner(tmp_path: Path):
     async def run():
         now = [1000.0]
-        scheduler = PersistentTimerScheduler(tmp_path / "timers.sqlite", clock=lambda: now[0])
+        scheduler = PersistentTimerScheduler(tmp_path / "timers.sqlite", clock=lambda: now[0], may_say_hosted=lambda: False)
         scheduler.start(asyncio.get_running_loop())
         try:
             tid = scheduler.set_timer("gateway", 5, "private label", owner="alice")
@@ -45,7 +45,7 @@ def test_timer_delivery_requires_matching_owner(tmp_path: Path):
 
 def test_timer_creation_is_not_visible_until_turn_commits(tmp_path: Path):
     async def run():
-        scheduler = PersistentTimerScheduler(tmp_path / "timers.sqlite", time_scale=0.01)
+        scheduler = PersistentTimerScheduler(tmp_path / "timers.sqlite", time_scale=0.01, may_say_hosted=lambda: False)
         scheduler.start(asyncio.get_running_loop())
         try:
             turn = DeviceTimers(scheduler, "device", "alice", cancel=CancelHandle())

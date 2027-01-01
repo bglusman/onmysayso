@@ -82,9 +82,10 @@ def _reminder_text(label: str, *, quiet: bool, late: bool) -> str:
     return f"You have a reminder{sfx}." if (quiet or not label) else f"Reminder: {label}{sfx}."
 
 
-def _entry_notify(kind: str, tid: int, due: float, text: str) -> m.Notify:
+def _entry_notify(kind: str, tid: int, due: float, text: str, *, hosted_voice: bool) -> m.Notify:
     """One id for each time it rings: a client says an id once, so with one id for the alarm, only its first ring would be heard."""
-    return m.Notify(kind="alarm" if kind == "alarm" else "reminder", notify_id=f"{kind}-{tid}-{int(due)}", text=text)
+    return m.Notify(kind="alarm" if kind == "alarm" else "reminder", notify_id=f"{kind}-{tid}-{int(due)}", text=text,
+                    hosted_voice=True if hosted_voice else None)
 
 
 def default_backoff_s(attempts: int) -> float:
@@ -162,6 +163,7 @@ class _QueuedAnnouncement:
     expires_after_s: float
     asker_device_id: str
     asker_owner: str
+    hosted_voice: bool  # its words may be spoken by a hosted voice: judged on the turn that asked for it
     sent: bool = False  # the satellite has it, and says when it begins to play it
     known: threading.Event = field(default_factory=threading.Event)  # it began to play, or it is lost
     playing: bool = False
@@ -183,6 +185,7 @@ class PersistentTimerScheduler:
         self,
         db_path: Path | str,
         *,
+        may_say_hosted: Callable[[], bool],
         time_scale: float = 1.0,
         clock: Callable[[], float] = time.time,
         mode: AnnounceMode | str = AnnounceMode.WS_ONLY,
@@ -196,6 +199,7 @@ class PersistentTimerScheduler:
         on_ringing: Callable[[str], None] | None = None,
         tz_name: str | None = None,
     ) -> None:
+        self._may_say_hosted = may_say_hosted  # the household's answer for a line in fixed words (policy ``hosted_voice``)
         self._on_alert = on_alert
         self.name_of: Callable[[str], str] = str.capitalize  # how a person is called
         self._on_ringing = on_ringing  # an alarm on that device began to ring, rang again, or ended
@@ -845,13 +849,13 @@ class PersistentTimerScheduler:
             return frozenset(r for d, r in self._known_rooms.items() if device_filter is None or device_filter(d))
 
     def queue_room_announcement(self, device_id: str, conn: NotifyTarget, room: str, text: str, *, asker_device_id: str, asker_owner: str,
-                                expires_after_s: float = 120.0) -> Callable[[float], bool | None]:
+                                hosted_voice: bool, expires_after_s: float = 120.0) -> Callable[[float], bool | None]:
         """Announce something in ``room`` through ``conn``'s device, after what waits there already. What is returned waits up to so many
         seconds (never on the event loop) and says whether it has begun to play (None: it was dropped); it is to be called once. Where somebody is talking it does not wait: not yet."""
         loop = self._loop
         if loop is None or self._closed or loop.is_closed():
             return lambda _timeout: False
-        entry = _QueuedAnnouncement(device_id, room, f"ann-{uuid.uuid4().hex[:12]}", text, self._clock(), expires_after_s, asker_device_id, asker_owner)
+        entry = _QueuedAnnouncement(device_id, room, f"ann-{uuid.uuid4().hex[:12]}", text, self._clock(), expires_after_s, asker_device_id, asker_owner, hosted_voice)
         idle_now = not conn.busy
         entry.asking = idle_now
 
@@ -909,7 +913,8 @@ class PersistentTimerScheduler:
                 entry.sent = True
                 left = max(0, int(entry.expires_after_s - (self._clock() - entry.at)))
                 try:
-                    await target.send_msg(m.Notify(kind="announcement", notify_id=entry.notify_id, text=entry.text, household=True, expires_in_s=left))
+                    await target.send_msg(m.Notify(kind="announcement", notify_id=entry.notify_id, text=entry.text, household=True, expires_in_s=left,
+                                                   hosted_voice=True if entry.hosted_voice else None))
                     break
                 except (ConnectionError, OSError, RuntimeError):
                     log.warning("announcement delivery failed device=%s", device_id)
@@ -1041,12 +1046,15 @@ class PersistentTimerScheduler:
             clean_label = (label or "").strip()[:100] or None
             spoken = clean_label or describe_duration(duration_s)
             text = announcement(spoken, late=late)
+        # Only words the core made up itself (no name somebody gave it) may be marked for a hosted voice.
+        fixed = text == announcement("", late=late) or text == announcement(describe_duration(duration_s), late=late)
         msg = m.Notify(
             kind="timer",
             notify_id=f"timer-{tid}",
             text=text,
             label=clean_label,
             duration_s=duration_s,
+            hosted_voice=True if fixed and self._may_say_hosted() else None,
         )
         ok = False
         for target in targets:
@@ -1097,7 +1105,8 @@ class PersistentTimerScheduler:
             missed = (now - due) > MISSED_AFTER_S
             ha_text = _alarm_text(wt, label, quiet=True, missed=missed, late=late)
             targets = self._idle_targets(dev_id, owner) or ([] if smoke else self._account_targets(dev_id, owner) or self._room_targets(dev_id, room))
-            ok = await self._send_entry(tid, kind, due, [(dev_id, t, _alarm_text(wt, label, quiet=quiet, missed=missed, late=late)) for t in targets], ha_text=None if smoke else ha_text, device_id=dev_id)
+            ok = await self._send_entry(tid, kind, due, [(dev_id, t, _alarm_text(wt, label, quiet=quiet, missed=missed, late=late)) for t in targets], ha_text=None if smoke else ha_text, device_id=dev_id,
+                                        fixed=_alarm_text(wt, "", quiet=quiet, missed=missed, late=late))
             if not ok:
                 if not missed:
                     self._try_again(tid, now)
@@ -1126,7 +1135,7 @@ class PersistentTimerScheduler:
             whole = [(dev_id, c, text if self._is_sure(c) and not self._others_there(dev_id, person) else least) for c in found]
         elif not smoke:
             whole = [(dev_id, c, least) for c in (self._room_targets(dev_id, room) if _is_nobody(person) else self._account_targets(dev_id, person))]
-        if await self._send_entry(tid, kind, due, whole, ha_text=None if smoke or target_owner else least, device_id=dev_id):
+        if await self._send_entry(tid, kind, due, whole, ha_text=None if smoke or target_owner else least, device_id=dev_id, fixed=least):
             self._next_try.pop(tid, None)
             if self._on_alert is not None:
                 self._on_alert(dev_id)
@@ -1177,12 +1186,13 @@ class PersistentTimerScheduler:
         """Somebody else the core knows by name is connected to this device, and would hear it too."""
         return any(o and not _is_nobody(o) and o != owner for c in list(self._conns.get(device_id, ())) for o in self._owners_of(c))
 
-    async def _send_entry(self, tid: int, kind: str, due: float, to: list[tuple[str, NotifyTarget, str]], *, ha_text: str | None, device_id: str | None = None) -> bool:
-        """To these connections; on the house speaker (``ha_text``) when none has it and the household allows that."""
+    async def _send_entry(self, tid: int, kind: str, due: float, to: list[tuple[str, NotifyTarget, str]], *, ha_text: str | None, fixed: str, device_id: str | None = None) -> bool:
+        """To these connections; on the house speaker (``ha_text``) when none has it and the household allows that.
+        ``fixed``: what would be said with no words of anybody's; only that may be marked for a hosted voice."""
         ok = False
         for dev_id, conn, text in to if self.mode != AnnounceMode.HA_ONLY else ():
             try:
-                await conn.send_msg(_entry_notify(kind, tid, due, text))
+                await conn.send_msg(_entry_notify(kind, tid, due, text, hosted_voice=text == fixed and self._may_say_hosted()))
                 ok = True
             except (ConnectionError, OSError, RuntimeError):
                 log.warning("entry notify delivery failed id=%d device=%s", tid, dev_id)

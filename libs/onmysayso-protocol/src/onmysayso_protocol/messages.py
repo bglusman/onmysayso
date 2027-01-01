@@ -548,6 +548,7 @@ class Notify:
     duration_s: int | None = None
     household: bool | None = None  # True: room-wide household announcement (keep text intact; open no follow-up window)
     expires_in_s: int | None = None  # do not begin to speak it later than this after it arrived; then it is dropped
+    hosted_voice: bool | None = None  # True: nothing private in the words, and the household lets a hosted voice say them
     type: str = "notify"
 
 
@@ -714,7 +715,8 @@ _SERVER: dict[str, tuple[type, dict[str, Check]]] = {
     "notify": (Notify, {"kind": _enum("kind", NOTIFY_KINDS), "notify_id": _ident_check("notify_id"),
                         "text": _text("text", 2000), "label": _opt(_text("label", 100)),
                         "duration_s": _opt(_int("duration_s", 0, 10**7)), "household": _opt(_bool("household")),
-                        "expires_in_s": _opt(_int("expires_in_s", 0, 3600))}),
+                        "expires_in_s": _opt(_int("expires_in_s", 0, 3600)),
+                        "hosted_voice": _opt(_bool("hosted_voice"))}),
     "speaker.state": (SpeakerState, {"account": _account, "state": _enum("state", SPEAKER_STATES),
                                      "reason": _enum("reason", SPEAKER_REASONS)}),
     "speaker.removed": (SpeakerRemoved, {"account": _account, "removed": _bool("removed"),

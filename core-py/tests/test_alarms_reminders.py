@@ -197,7 +197,7 @@ def test_alarm_timer_and_security_alarm_separation(tmp_path: Path) -> None:
 def test_alarm_rings_every_minute_for_ten_minutes_then_stops(tmp_path: Path) -> None:
     async def scenario() -> None:
         clock = _FakeClock(_ep(2026, 6, 10, 6, 29))
-        sched = PersistentTimerScheduler(tmp_path / "timers.sqlite", clock=clock, mode=AnnounceMode.WS_ONLY, tz_name="America/New_York")
+        sched = PersistentTimerScheduler(tmp_path / "timers.sqlite", clock=clock, mode=AnnounceMode.WS_ONLY, tz_name="America/New_York", may_say_hosted=lambda: False)
         conn = _FakeConn()
         await sched.register_connection("dev1", conn, owner=lambda: "alice")
         eid = sched.set_entry("dev1", kind="alarm", due_epoch=clock.now + 60, owner="alice", wall_time="06:30")
@@ -218,7 +218,7 @@ def test_alarm_rings_every_minute_for_ten_minutes_then_stops(tmp_path: Path) -> 
 def test_alarm_snooze_preserves_recurrence_and_stop_advances_after_outage(tmp_path: Path) -> None:
     async def scenario() -> None:
         clock = _FakeClock(_ep(2026, 6, 10, 6, 59))  # Wed
-        sched = PersistentTimerScheduler(tmp_path / "timers.sqlite", clock=clock, mode=AnnounceMode.WS_ONLY, tz_name="America/New_York")
+        sched = PersistentTimerScheduler(tmp_path / "timers.sqlite", clock=clock, mode=AnnounceMode.WS_ONLY, tz_name="America/New_York", may_say_hosted=lambda: False)
         conn = _FakeConn()
         await sched.register_connection("dev1", conn, owner=lambda: "alice")
         eid = sched.set_entry("dev1", kind="alarm", due_epoch=_ep(2026, 6, 10, 7, 0), owner="alice", wall_time="07:00", recur="weekdays")
@@ -261,7 +261,7 @@ def test_alarm_snooze_preserves_recurrence_and_stop_advances_after_outage(tmp_pa
 def test_snooze_length_matches_what_was_asked(tmp_path: Path, said: str, seconds: int, reply: str) -> None:
     async def scenario() -> None:
         clock = _FakeClock(_ep(2026, 6, 10, 7, 0))
-        sched = PersistentTimerScheduler(tmp_path / "timers.sqlite", clock=clock, mode=AnnounceMode.WS_ONLY, tz_name="America/New_York")
+        sched = PersistentTimerScheduler(tmp_path / "timers.sqlite", clock=clock, mode=AnnounceMode.WS_ONLY, tz_name="America/New_York", may_say_hosted=lambda: False)
         await sched.register_connection("dev1", _FakeConn(), owner=lambda: "alice")
         eid = sched.set_entry("dev1", kind="alarm", due_epoch=clock.now, owner="alice", wall_time="07:00")
         await sched._try_fire(eid)
@@ -281,7 +281,7 @@ def test_snooze_length_matches_what_was_asked(tmp_path: Path, said: str, seconds
 def test_stop_it_stops_a_ringing_alarm(tmp_path: Path) -> None:
     async def scenario() -> None:
         clock = _FakeClock(_ep(2026, 6, 10, 7, 0))
-        sched = PersistentTimerScheduler(tmp_path / "timers.sqlite", clock=clock, mode=AnnounceMode.WS_ONLY, tz_name="America/New_York")
+        sched = PersistentTimerScheduler(tmp_path / "timers.sqlite", clock=clock, mode=AnnounceMode.WS_ONLY, tz_name="America/New_York", may_say_hosted=lambda: False)
         await sched.register_connection("dev1", _FakeConn(), owner=lambda: "alice")
         eid = sched.set_entry("dev1", kind="alarm", due_epoch=clock.now, owner="alice", wall_time="07:00")
         await sched._try_fire(eid)
@@ -301,7 +301,7 @@ def test_model_picked_snooze_uses_default_nine_minutes(tmp_path: Path) -> None:
 
     async def scenario() -> None:
         clock = _FakeClock(_ep(2026, 6, 10, 7, 0))
-        sched = PersistentTimerScheduler(tmp_path / "timers.sqlite", clock=clock, mode=AnnounceMode.WS_ONLY, tz_name="America/New_York")
+        sched = PersistentTimerScheduler(tmp_path / "timers.sqlite", clock=clock, mode=AnnounceMode.WS_ONLY, tz_name="America/New_York", may_say_hosted=lambda: False)
         await sched.register_connection("dev1", _FakeConn(), owner=lambda: "alice")
         eid = sched.set_entry("dev1", kind="alarm", due_epoch=clock.now, owner="alice", wall_time="07:00")
         await sched._try_fire(eid)
@@ -346,14 +346,14 @@ def test_clock_set_back_and_restart_and_legacy_schema_migration(tmp_path: Path) 
 
     async def scenario() -> None:
         clock = _FakeClock(_ep(2026, 6, 10, 9, 0))
-        sched1 = PersistentTimerScheduler(db_path, clock=clock, mode=AnnounceMode.WS_ONLY, tz_name="America/New_York")
+        sched1 = PersistentTimerScheduler(db_path, clock=clock, mode=AnnounceMode.WS_ONLY, tz_name="America/New_York", may_say_hosted=lambda: False)
         eid = sched1.set_entry("dev1", kind="alarm", due_epoch=_ep(2026, 6, 10, 9, 30), owner="alice", wall_time="09:30")
         with sqlite3.connect(db_path) as db:
             db.execute("UPDATE timers SET fired = ?, ring_count = 1, ring_until = ? WHERE id = ?", (ENTRY_RINGING, clock.now + ALARM_RING_MAX_S, eid))
         await sched1.shutdown()
 
         # Restart picks up migrated timer + ringing alarm; clock set back does not fire future alarm early
-        sched2 = PersistentTimerScheduler(db_path, clock=clock, mode=AnnounceMode.WS_ONLY, tz_name="America/New_York")
+        sched2 = PersistentTimerScheduler(db_path, clock=clock, mode=AnnounceMode.WS_ONLY, tz_name="America/New_York", may_say_hosted=lambda: False)
         assert sched2.is_ringing("dev1")
         assert len(sched2.remaining("dev1", owner="")) == 1
         eid2 = sched2.set_entry("dev1", kind="alarm", due_epoch=_ep(2026, 6, 10, 10, 0), owner="alice", wall_time="10:00")
@@ -377,7 +377,7 @@ def test_reminder_privacy_shared_room_ha_and_cross_person_delivery(tmp_path: Pat
         clock = _FakeClock(_ep(2026, 6, 10, 9, 0))
         sched = PersistentTimerScheduler(
             tmp_path / "timers.sqlite", clock=clock, mode=AnnounceMode.WS_THEN_HA,
-            announcer=lambda t: (ha_spoken.append(t), True)[1], tz_name="America/New_York",
+            announcer=lambda t: (ha_spoken.append(t), True)[1], tz_name="America/New_York", may_say_hosted=lambda: False
         )
         # 1. Cross-person reminder for sam delivered in another room (dev2) when sam connects; never sent to alice or HA
         r_cross = sched.set_entry("dev1", kind="reminder", due_epoch=_ep(2026, 6, 10, 9, 5), label="feed the cat", owner="alice", target_owner="sam")
@@ -453,7 +453,7 @@ def test_rights_tv_private_guest_child_and_remind_others_lua_policy(tmp_path: Pa
 
 def test_full_skill_scenes_ampm_followup_list_cancel_change_and_exact_name(tmp_path: Path) -> None:
     clock = _FakeClock(_ep(2026, 6, 10, 9, 0))
-    sched = PersistentTimerScheduler(tmp_path / "timers.sqlite", clock=clock, tz_name="America/New_York")
+    sched = PersistentTimerScheduler(tmp_path / "timers.sqlite", clock=clock, tz_name="America/New_York", may_say_hosted=lambda: False)
     dt_adult = DeviceTimers(sched, "dev1", "alice", known_people={"sam": "Sam"}, remind_others_fn=lambda: True)
     dt_child = DeviceTimers(sched, "dev1", "kid", quiet=True, known_people={"sam": "Sam"}, remind_others_fn=lambda: False)
     store = FormStore()
@@ -520,7 +520,7 @@ def test_full_skill_scenes_ampm_followup_list_cancel_change_and_exact_name(tmp_p
 def test_round2_time_formats_questions_cancel_safety_labels_and_past_dates(tmp_path: Path) -> None:
     now = _ep(2026, 6, 10, 9, 0)  # Wednesday 09:00 EDT
     clock = _FakeClock(now)
-    sched = PersistentTimerScheduler(tmp_path / "r2.sqlite", clock=clock, tz_name="America/New_York")
+    sched = PersistentTimerScheduler(tmp_path / "r2.sqlite", clock=clock, tz_name="America/New_York", may_say_hosted=lambda: False)
     dt_adult = DeviceTimers(sched, "dev1", "owner", known_people={}, remind_others_fn=lambda: True)
     store = FormStore()
     key = FormKey("dev1", "owner")

@@ -16,7 +16,7 @@ from onmysayso_voice.speakerid.access import Cap, DeviceProfile
 from household.authority import ProfileName
 from household.decisions import (
     AskFirstFacts, AskFirstResult, CarriedYesFacts, CarriedYesOutcome, DecisionName, DecisionResult, DecisionStatus,
-    HostedAllowedFacts, HostedAllowedOutcome, MemoryKeepFacts, MemoryKeepOutcome, MemoryReadsFacts, MemoryReadsOutcome,
+    HostedAllowedFacts, HostedAllowedOutcome, HostedVoiceFacts, HostedVoiceOutcome, MemoryKeepFacts, MemoryKeepOutcome, MemoryReadsFacts, MemoryReadsOutcome,
     MemoryStartFacts, MemoryStartOutcome, MemoryVisibilityFacts, MemoryVisibilityOutcome, MistakeCaptureFacts,
     MistakeCaptureOutcome, ModelRouteFacts,
     ModelRouteOutcome, OpenQuestionFacts, OpenQuestionOutcome, PrivateWarningKind,
@@ -240,6 +240,7 @@ def _schema(facts: type[Any], out: type[Any] | None, fallback: Callable[[Any], A
 _SCHEMAS: dict[DecisionName, _DecisionSchema] = {
     "turn_access": _schema(TurnAccessFacts, TurnAccessOutcome, lambda _: _TURN_ACCESS_FALLBACK),
     "hosted_allowed": _schema(HostedAllowedFacts, HostedAllowedOutcome, lambda _: HostedAllowedOutcome(allowed=False)),
+    "hosted_voice": _schema(HostedVoiceFacts, HostedVoiceOutcome, lambda _: HostedVoiceOutcome(allowed=False)),
     "model_route": _schema(ModelRouteFacts, ModelRouteOutcome, lambda _: _MODEL_ROUTE_FALLBACK),
     "memory_reads": _schema(MemoryReadsFacts, MemoryReadsOutcome,
                             lambda _: MemoryReadsOutcome(allow_core_private_lookup=False, disallow_private_reads=True)),
@@ -516,6 +517,8 @@ class PolicyDispatcher:
     def decide(self, name: Literal["turn_access"], facts: TurnAccessFacts) -> DecisionResult[TurnAccessOutcome]: ...
     @overload
     def decide(self, name: Literal["hosted_allowed"], facts: HostedAllowedFacts) -> DecisionResult[HostedAllowedOutcome]: ...
+    @overload
+    def decide(self, name: Literal["hosted_voice"], facts: HostedVoiceFacts) -> DecisionResult[HostedVoiceOutcome]: ...
     @overload
     def decide(self, name: Literal["model_route"], facts: ModelRouteFacts) -> DecisionResult[ModelRouteOutcome]: ...
     @overload

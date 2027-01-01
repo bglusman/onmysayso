@@ -8,13 +8,13 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from onmysayso_client.core_brain import CoreBrain
+from onmysayso_client.core_brain import CoreBrain, _CoreClient
 from onmysayso_client.settings import ConfigError, CoreConfig, hosted_voice_section, spoken_voice
 from onmysayso_protocol import messages as m
 from onmysayso_voice.hosted_tts import SpokenVoice
 from onmysayso_voice.speakerid.access import TurnAccess
 from onmysayso_voice.transport.fake import StubSynthesizer
-from onmysayso_voice.transport.types import VoicePermit
+from onmysayso_voice.transport.types import HostedVoiceLine, VoicePermit
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from test_client_capabilities import _FakeSession, _FakeWS
 
@@ -89,6 +89,19 @@ def test_the_permit_is_what_the_frames_said(marks: list[bool | None], shareable:
     permit, at_delta = asyncio.run(turn())
     assert permit.shareable is shareable
     assert len(at_delta) == len(marks) and (not at_delta or at_delta[-1] is shareable)  # noted before on_delta hears it
+
+
+@pytest.mark.parametrize("household", [None, True])
+@pytest.mark.parametrize("mark", [True, False, None])
+def test_the_sink_gets_a_line_that_says_whether_the_core_marked_it(mark: bool | None, household: bool | None) -> None:
+    client = _CoreClient(CoreConfig(url=CORE["url"], device_id="d1", token_env="T"), "tok", "kitchen", "alice", None)
+    got: list[str] = []
+    client.notify_sink = lambda account, kind, text, label, duration: got.append(text)
+    client.household_notify_sink = lambda account, nid, text, keep: got.append(text)
+    frame = m.to_dict(m.Notify("announcement", "n1", "Dinner.", household=household, hosted_voice=mark))
+    assert m.parse_server(m.encode(m.Notify("announcement", "n1", "Dinner.", hosted_voice=mark))).hosted_voice is mark
+    assert client._dispatch_notify(frame)
+    assert got == ["Dinner."] and isinstance(got[0], HostedVoiceLine) is (mark is True)
 
 
 def _access() -> TurnAccess:

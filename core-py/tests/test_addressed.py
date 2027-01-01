@@ -731,7 +731,7 @@ def test_an_answer_to_the_assistants_question_needs_near_certainty_to_be_dropped
 
 def test_an_alert_announced_through_home_assistant_counts_as_ringing(tmp_path: Path) -> None:
     rang: list[str] = []
-    hub = PersistentTimerScheduler(db_path=tmp_path / "t.sqlite", announcer=lambda _text: True, on_alert=rang.append)
+    hub = PersistentTimerScheduler(db_path=tmp_path / "t.sqlite", announcer=lambda _text: True, on_alert=rang.append, may_say_hosted=lambda: False)
     assert asyncio.run(hub._deliver_ha(1, "sat-1", "tea", quiet=False, late=False)) is True
     assert rang == ["sat-1"]
 

@@ -213,7 +213,7 @@ def test_migration_adds_columns_to_old_schema_db_without_losing_rows(tmp_path: P
     clk = _Clock(1000.0)
 
     async def case() -> None:
-        sched = PersistentTimerScheduler(db, clock=clk, mode=AnnounceMode.WS_ONLY, late_after_s=30.0)
+        sched = PersistentTimerScheduler(db, clock=clk, mode=AnnounceMode.WS_ONLY, late_after_s=30.0, may_say_hosted=lambda: False)
         try:
             with sqlite3.connect(db) as raw:
                 cols = {row[1] for row in raw.execute("PRAGMA table_info(timers)").fetchall()}
@@ -265,7 +265,7 @@ def test_timer_scope_derivation_for_all_profiles() -> None:
 
 def test_owner_scoping_isolates_alice_bob_and_unknown_on_same_device(tmp_path: Path) -> None:
     clk = _Clock(1000.0)
-    sched = PersistentTimerScheduler(tmp_path / "timers.sqlite", clock=clk)
+    sched = PersistentTimerScheduler(tmp_path / "timers.sqlite", clock=clk, may_say_hosted=lambda: False)
     try:
         alice = DeviceTimers(sched, "matrix-gw", owner="alice", quiet=False)
         bob = DeviceTimers(sched, "matrix-gw", owner="bob", quiet=False)
@@ -313,7 +313,7 @@ def test_quiet_timers_store_no_label_and_announce_labelless_on_ws_and_ha(tmp_pat
             db,
             clock=clk,
             mode=AnnounceMode.WS_THEN_HA,
-            announcer=lambda text: (ha_texts.append(text) or True),
+            announcer=lambda text: (ha_texts.append(text) or True), may_say_hosted=lambda: False
         )
         try:
             q_ws = DeviceTimers(sched, "dev-ws", owner=UNKNOWN_OWNER, quiet=True)
@@ -356,7 +356,7 @@ def test_quiet_timers_store_no_label_and_announce_labelless_on_ws_and_ha(tmp_pat
 @pytest.mark.parametrize("mode", ["private", "off_the_record"])
 def test_private_and_otr_refuse_all_four_timer_tools_and_write_nothing(tmp_path: Path, mode: str) -> None:
     db = tmp_path / "timers.sqlite"
-    sched = PersistentTimerScheduler(db)
+    sched = PersistentTimerScheduler(db, may_say_hosted=lambda: False)
     mem = MemoryPolicy(LogMemory(tmp_path / "mem.sqlite"))
     try:
         dec = decide_turn(ceiling="adult", user="Alice", mode=mode, guest_hint=False)
@@ -398,7 +398,7 @@ def test_private_and_otr_refuse_all_four_timer_tools_and_write_nothing(tmp_path:
 def test_open_items_scoped_to_owner_and_hides_labels_for_guest_unknown_and_child(tmp_path: Path) -> None:
     db = tmp_path / "timers.sqlite"
     clk = _Clock(1000.0)
-    sched = PersistentTimerScheduler(db, clock=clk)
+    sched = PersistentTimerScheduler(db, clock=clk, may_say_hosted=lambda: False)
     try:
         DeviceTimers(sched, "matrix-gw", owner="alice", quiet=False).set(120, "pasta")
         DeviceTimers(sched, "matrix-gw", owner="bob", quiet=False).set(300, "roast")
@@ -464,7 +464,7 @@ def test_announcer_failing_twice_then_succeeding_unclaims_and_delivers_once(tmp_
             clock=clk,
             mode=AnnounceMode.HA_ONLY,
             announcer=flaky_announcer,
-            backoff_fn=lambda _: 0.02,
+            backoff_fn=lambda _: 0.02, may_say_hosted=lambda: False
         )
         try:
             sched.start(asyncio.get_running_loop())
@@ -512,7 +512,7 @@ def test_no_target_grows_attempts_then_gives_up_at_cap_and_logs_ids_only(
             mode=AnnounceMode.WS_THEN_HA,
             announcer=None,
             max_attempts=6,
-            backoff_fn=lambda _: 10.0,
+            backoff_fn=lambda _: 10.0, may_say_hosted=lambda: False
         )
         try:
             tid = DeviceTimers(sched, "hh-alice", owner="alice", quiet=False).set(5, "SECRET_CAP_LABEL")
@@ -560,7 +560,7 @@ def test_ws_then_ha_order_idle_ws_skips_ha_and_no_ws_or_failed_ws_uses_ha(tmp_pa
             tmp_path / "timers.sqlite",
             clock=clk,
             mode=AnnounceMode.WS_THEN_HA,
-            announcer=lambda text: (ha_calls.append(text) or True),
+            announcer=lambda text: (ha_calls.append(text) or True), may_say_hosted=lambda: False
         )
         try:
             t_ws = DeviceTimers(sched, "dev-1", owner="alice").set(5, "ws-first")
@@ -603,13 +603,13 @@ def test_ha_only_and_ws_only_modes(tmp_path: Path) -> None:
             tmp_path / "ha.sqlite",
             clock=clk,
             mode=AnnounceMode.HA_ONLY,
-            announcer=lambda text: (ha_only_calls.append(text) or True),
+            announcer=lambda text: (ha_only_calls.append(text) or True), may_say_hosted=lambda: False
         )
         s_ws = PersistentTimerScheduler(
             tmp_path / "ws.sqlite",
             clock=clk,
             mode=AnnounceMode.WS_ONLY,
-            announcer=lambda text: (ws_only_ha_calls.append(text) or True),
+            announcer=lambda text: (ws_only_ha_calls.append(text) or True), may_say_hosted=lambda: False
         )
         try:
             t1 = DeviceTimers(s_ha, "hh-alice", owner="alice").set(5, "tea")
@@ -659,7 +659,7 @@ def test_late_text_threshold_and_busy_speaker_skips_tts_but_sends_phone_notify(t
             clock=clk,
             mode=AnnounceMode.HA_ONLY,
             announcer=Announcer(ha, cfg),
-            late_after_s=30.0,
+            late_after_s=30.0, may_say_hosted=lambda: False
         )
         try:
             t_ontime = DeviceTimers(sched, "hh-alice", owner="alice").set(10, "eggs")

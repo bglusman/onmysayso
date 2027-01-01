@@ -1169,7 +1169,7 @@ async def test_scene_c_an_announcement_does_not_swallow_the_answer_to_a_question
         await wait_listening(rig, within_s=2.0)
         timers = rig.hh_brain.timers
         conn = rig.bridge._conns[MAYA]
-        began = timers.queue_room_announcement(SAT_ID, conn, ROOM, "Robin says: dinner is ready.", asker_device_id="office", asker_owner="robin")
+        began = timers.queue_room_announcement(SAT_ID, conn, ROOM, "Robin says: dinner is ready.", asker_device_id="office", asker_owner="robin", hosted_voice=False)
         await until(lambda: "Robin says: dinner is ready." in rig.tts.said, 4.0)
         await until(lambda: began(0), 4.0)  # the device came for the sound: only now has the room been told
         assert [state for _, state in rig.bridge.notify_states] == ["playing"]

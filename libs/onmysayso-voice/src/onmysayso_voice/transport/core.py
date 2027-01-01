@@ -34,7 +34,7 @@ from onmysayso_voice.transport.raw_audio import EVERYONE, CallAudioLog, RawAudio
 from onmysayso_voice.transport.reply_budget import (DEFAULT_DETAIL_WORDS, OFFER, absolute_for, budget, early_prefix,
                                                      early_sentence, is_continue, last_question, wants_detail)
 from onmysayso_voice.transport.segment import FRAME_MS, EnergyVad, Segmenter, VoiceActivity
-from onmysayso_voice.transport.types import SAMPLE_RATE, Speaker, SpeakerStream, Transport, TurnCheck, VoicePermit, closing_stream
+from onmysayso_voice.transport.types import SAMPLE_RATE, HostedVoiceLine, Speaker, SpeakerStream, Transport, TurnCheck, VoicePermit, closing_stream
 from onmysayso_voice.transport.wake_gate import (LISTENING_MODES, WakeGate, asks_stop_or_pause, is_closer,
                                                  plain_words, says_stop)
 
@@ -2251,7 +2251,8 @@ class VoiceCore:
             owner = self._speakers.get(account.lower())
             self._tell("announce", account)
             spoken_text = await self._announcement_text(transport, account, kind, text, household=household)
-            heard = await self._speak(transport, spoken_text, shareable=_own_voice, talk=talk, first_audio=in_time,
+            # Marked by the core, and not replaced by other words since.
+            heard = await self._speak(transport, spoken_text, shareable=lambda: isinstance(spoken_text, HostedVoiceLine), talk=talk, first_audio=in_time,
                                       first_queued=on_queued)
         if not queued:  # stopped before a sound of it was played
             became("dropped")

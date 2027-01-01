@@ -358,7 +358,7 @@ and again if the final transcript tightens it ("off the record" spoken). The pag
 - `reply.text.hosted_voice` (optional, additive): `true` when this piece may be spoken by a hosted voice, one that sends
   the text to an outside service. Absent on everything else: a private, off-the-record or guest turn, a reply with private
   content in it, and a speaker whose words the household does not let go to a hosted model. A client uses a hosted voice only
-  for pieces that carry it; `notify` has no such mark, so announcements are always spoken locally.
+  for pieces that carry it; `notify.hosted_voice` is the same mark for a line outside a turn (below).
 - `reply.text.interim` (optional, additive): `true` on one short line the core says itself while a tool runs and nothing
   has been said yet ("Just a moment."). Sent only in a voice call (a gateway turn with `listening_mode` or
   `reply_max_words`), at most once per turn, before any other `reply.text`. It is no part of the reply: a voice client
@@ -404,6 +404,12 @@ where it should be heard (a registry decision, not the client's); text only in v
 An `announcement` is also how the server says that something it was doing after a turn has stopped before its end, or what it found out.
 An alarm rings every minute until it is stopped, each time with a new `notify_id`. When somebody who is not an adult would hear
 it too, a voice client says only that a timer is done, an alarm is ringing or there is a reminder, and nothing of `text`.
+`hosted_voice` (optional, additive): `true` when `text` may be spoken by a hosted voice. The core sets it on a ring
+that says no words anybody gave it (an unnamed timer, "Your 6:30 AM alarm is ringing", "You have a reminder") and on a
+household announcement asked for on a turn whose reply would have been marked. A named timer or reminder, other notices
+and an announcement confirmed on a later turn carry no mark. A client that puts other words in place of `text` speaks
+those with its local voice.
+
 `household: true` (optional) marks a room-wide household announcement already cleared for that room by the core's
 `announce` policy: a voice client speaks its `text` as written (even if a child is in the room), treats any question
 in it as data rather than a prompt it asked, and opens no wake-free follow-up window afterward.

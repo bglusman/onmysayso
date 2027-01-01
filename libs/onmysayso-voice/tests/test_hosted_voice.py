@@ -18,7 +18,7 @@ import pytest
 from onmysayso_voice.hosted_tts import SpokenVoice, no_redirect_opener
 from onmysayso_voice.transport import VoiceCore
 from onmysayso_voice.transport.fake import FakeTransport, StubSynthesizer, StubTranscriber
-from onmysayso_voice.transport.types import VoicePermit
+from onmysayso_voice.transport.types import HostedVoiceLine, VoicePermit
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from test_stream_first_sentence import ADULT, LONG, run, say, sentence
 
@@ -254,7 +254,7 @@ def test_go_on_uses_the_voice_the_reply_had(ok: bool) -> None:
     assert used[-1] == " ".join(sentence(18, c) for c in "cd") and unused == []
 
 
-def test_an_announcement_is_local() -> None:
+def test_a_notice_without_the_mark_is_local() -> None:
     t, core, local, service = call(Marked([]))
 
     async def script():
@@ -264,3 +264,37 @@ def test_an_announcement_is_local() -> None:
 
     run(core, t, script)
     assert local.said == ["Your pasta timer is done."] and service.asked == []
+
+
+@pytest.mark.parametrize("household", [False, True])
+def test_a_notice_the_core_marked_is_said_by_the_hosted_voice(household: bool) -> None:
+    t, core, local, service = call(Marked([]))
+    line = HostedVoiceLine("Your timer is done.")
+
+    async def script():
+        await asyncio.sleep(0.05)
+        if household:
+            core._on_household_notify(ADULT.identity, "ann-1", line, 60)
+        else:
+            core._on_notify(ADULT.identity, "timer", line, None, 60)
+        await asyncio.sleep(0.3)
+
+    run(core, t, script)
+    assert service.asked == ["Your timer is done."] and local.said == []
+
+
+def test_other_words_put_in_place_of_a_marked_notice_are_local() -> None:
+    t, core, local, service = call(Marked([]))
+
+    async def unreadable():
+        raise RuntimeError("no roster")
+
+    t.roster = unreadable
+
+    async def script():
+        await asyncio.sleep(0.05)
+        core._on_notify(ADULT.identity, "timer", HostedVoiceLine("Your timer is done."), None, 60)
+        await asyncio.sleep(0.3)
+
+    run(core, t, script)
+    assert local.said == ["A timer is done."] and service.asked == []

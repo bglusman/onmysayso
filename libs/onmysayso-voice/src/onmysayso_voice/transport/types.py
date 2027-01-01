@@ -52,6 +52,11 @@ async def closing_stream(chunks: AsyncIterator[bytes]) -> AsyncIterator[AsyncIte
             await aclose()
 
 
+class HostedVoiceLine(str):
+    """A line from outside a turn (``notify``) that the household core marked ``hosted_voice``. Any other text made
+    from it, such as a shorter phrase put in its place, is an ordinary string and so stays with the local voice."""
+
+
 class VoicePermit:
     """Whether one turn's reply may be spoken by a hosted voice. It starts at no, is yes only while every piece of the
     reply came marked so by the household core, and once no stays no. A brain that never says anything leaves it no."""

@@ -76,7 +76,7 @@ from household.config import (
     WeatherConfig, endpoint_is_private_capable,
 )
 from household.decisions import (
-    LOWERED_TO_RESTRICTED, CarriedYesFacts, HostedAllowedFacts, MemoryKeepFacts, MemoryKeepOutcome, MemoryReadsFacts, MemoryStartFacts,
+    LOWERED_TO_RESTRICTED, CarriedYesFacts, HostedAllowedFacts, HostedVoiceFacts, MemoryKeepFacts, MemoryKeepOutcome, MemoryReadsFacts, MemoryStartFacts,
     MemoryVisibilityFacts, MistakeCaptureFacts, ModelRouteFacts, OpenQuestionFacts, SttHintsFacts, UnsureWakeFacts, decide, unwrap_decision)
 from household.confirm import ANSWER_S, ConfirmKey, ConfirmOffer, read_answer, read_offer_answer, unknown_voice_name
 from household.forget import Asked, ForgetRequest
@@ -253,6 +253,7 @@ class _BrainAnnounceHost:
     _accounts_on: Mapping[str, frozenset[str]]
     _same_place: Callable[[str], bool]
     _tz_name: str | None
+    _may_share: Callable[[], bool]  # whether what this turn says may go to a hosted voice, asked when it is queued
 
     def decide(self, facts: AnnounceFacts) -> AnnounceOutcome:
         return unwrap_decision(self._policy.decide(ANNOUNCE_DECISION, facts))
@@ -278,8 +279,10 @@ class _BrainAnnounceHost:
     def known_connected_rooms(self) -> frozenset[str]:
         return self._scheduler.known_rooms(device_filter=self._same_place)
 
-    def queue_to(self, device_id: str, conn: Any, room: str, text: str) -> Callable[[float], bool | None]:
-        return self._scheduler.queue_room_announcement(device_id, conn, room, text, asker_device_id=self.asking_device_id, asker_owner=self._asker_owner)
+    def queue_to(self, device_id: str, conn: Any, room: str, text: str, *, carried: bool) -> Callable[[float], bool | None]:
+        """``carried``: the words were made up on an earlier turn (a read-back that got its yes), which this turn cannot judge."""
+        return self._scheduler.queue_room_announcement(device_id, conn, room, text, asker_device_id=self.asking_device_id, asker_owner=self._asker_owner,
+                                                       hosted_voice=not carried and self._may_share())
 
     def now(self) -> datetime:
         return now_in_zone(self._tz_name or self._scheduler.tz_name)  # quiet hours are those of the place, not of the host
@@ -2101,6 +2104,7 @@ class HouseholdBrain:
             on_alert=lambda dev: self._alerts.__setitem__(dev, time.monotonic()),
             on_ringing=self._ringing_changed,
             tz_name=zone,
+            may_say_hosted=lambda: self._hosted_voice(caps=Cap.HOSTED_MODELS.value, guest=False, notice=True),
         )
         self._known_people, self._people_ids = self._who_can_be_reminded(cfg)
         called = {i: self._known_people[name] for name, i in reversed(self._people_ids.items())}
@@ -2517,6 +2521,14 @@ class HouseholdBrain:
     @_media.setter
     def _media(self, value: MediaTool | None) -> None:
         self._places[DEFAULT_PLACE] = replace(self._places[DEFAULT_PLACE], media=value)
+
+    def _hosted_voice(self, *, caps: int, guest: bool, notice: bool) -> bool:
+        """Policy ``hosted_voice``, asked only about words with nothing private in them. ``hosted_allowed`` is its
+        default answer, so a household that keeps words from hosted models keeps them from a hosted voice too."""
+        allowed = unwrap_decision(self._policy.decide("hosted_allowed", HostedAllowedFacts(
+            caps=caps, guest=guest, holds_private=False))).allowed
+        return unwrap_decision(self._policy.decide("hosted_voice", HostedVoiceFacts(
+            caps=caps, guest=guest, notice=notice, hosted_allowed=allowed))).allowed
 
     @property
     def _quieter(self) -> MediaTool | None:
@@ -3494,6 +3506,17 @@ class HouseholdBrain:
             if (state.smoke or guest or not state.delivery_owner)
             else state.delivery_owner
         )
+        turn_log = _TurnLog(started=request_started)
+
+        def may_use_hosted_voice() -> bool:
+            """Whether what is said of this turn may be sent to a hosted voice (``reply.text.hosted_voice``). Never for a
+            private or off-the-record turn, or a reply with private content in it; else as the household lets the turn's
+            words go to a hosted model. Asked for each piece: a private record read later marks what follows."""
+            if (decision.private_turn or decision.holds_private or decision.keeps_to_self or no_store
+                    or turn_log.private_context or turn_log.core_private_reply):
+                return False
+            return self._hosted_voice(caps=decision.access.caps.value, guest=guest, notice=False)
+
         announce_host = None if self.announce_ha_only else _BrainAnnounceHost(
             _scheduler=self._sched, _policy=self._policy, _limiter=self._announce_limiter,
             asking_device_id=device.device_id, _asker_owner=asker_owner, asking_room=asking_room if in_house else None,
@@ -3504,7 +3527,7 @@ class HouseholdBrain:
             perhaps_the_tv=decision.perhaps_the_tv, private_turn=decision.private_turn or no_store,
             room_aliases=place_aliases, child_people=child_people, _heard_in=self._heard_in,
             _accounts_on={d: frozenset(a.person.strip().lower() for a in r.attested_accounts.values()) for d, r in self._records.items() if r.gateway},
-            _same_place=same_place, _tz_name=place.timezone,
+            _same_place=same_place, _tz_name=place.timezone, _may_share=may_use_hosted_voice,
         )
         prompt_place = place.name if len(self._places) > 1 or place.name != DEFAULT_PLACE else ""
         assistant = _AssistantAdapter(
@@ -3638,7 +3661,6 @@ class HouseholdBrain:
 
         loop = asyncio.get_running_loop()
         q: asyncio.Queue[tuple[str, Any]] = asyncio.Queue()
-        turn_log = _TurnLog(started=request_started)
         turn_log.mark("policy_end")
 
         def _put(item: tuple[str, Any]) -> None:
@@ -3737,16 +3759,6 @@ class HouseholdBrain:
                 private_turn=decision.private_turn, keeps_to_self=decision.keeps_to_self,
                 private_context=turn_log.private_context,
             ))).visibility
-
-        def may_use_hosted_voice() -> bool:
-            """Whether what is said of this turn may be sent to a hosted voice (``reply.text.hosted_voice``). Never for a
-            private or off-the-record turn, or a reply with private content in it; else as the household lets the turn's
-            words go to a hosted model. Asked for each piece: a private record read later marks what follows."""
-            if (decision.private_turn or decision.holds_private or decision.keeps_to_self or no_store
-                    or turn_log.private_context or turn_log.core_private_reply):
-                return False
-            return unwrap_decision(self._policy.decide("hosted_allowed", HostedAllowedFacts(
-                caps=decision.access.caps.value, guest=guest, holds_private=False))).allowed
 
         def changes_made() -> str:
             changed = turn_log.facts.changed if turn_log.facts is not None else []
