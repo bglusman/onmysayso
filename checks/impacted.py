@@ -651,12 +651,12 @@ def _format_summary(p: Plan, ran: bool) -> str:
 def _resolve_jobs(jobs: str | int | None) -> int | None:
     if jobs is not None:
         parsed = pytest_parts.parse_jobs(str(jobs))
-        return None if parsed == "auto" else parsed
+        return parsed if isinstance(parsed, int) else None
     raw = os.environ.get("ONMYSAYSO_PYTEST_JOBS")
     if not raw or raw == "auto":
         return None
     parsed = pytest_parts.parse_jobs(raw)
-    return None if parsed == "auto" else parsed
+    return parsed if isinstance(parsed, int) else None
 
 
 def main(argv: list[str] | None = None) -> int:
