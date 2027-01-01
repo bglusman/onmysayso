@@ -2,6 +2,11 @@
 
 from __future__ import annotations
 
+import os
+import threading
+from collections.abc import Iterator
+from contextlib import contextmanager
+
 import asyncio
 import contextlib
 import json
@@ -702,6 +707,21 @@ class ScriptedDecisionClient:
         return {k: (1.0 if k == "none" else 0.0) for k in options}, None
 
 
+_HOSTED_KEYS = ("OPENCODE_GO_API_KEY", "OPENCODE_API_KEY")
+_KEYS_LOCK = threading.Lock()
+
+
+@contextmanager
+def _no_hosted_keys() -> Iterator[None]:
+    """Without these the core builds no hosted decision client, and no words of the household can leave for one."""
+    with _KEYS_LOCK:
+        held = {name: os.environ.pop(name) for name in _HOSTED_KEYS if name in os.environ}
+        try:
+            yield
+        finally:
+            os.environ.update(held)
+
+
 def build_sim_brain(
     scene: Scene,
     tmp_path: Path,
@@ -786,12 +806,14 @@ def build_sim_brain(
             }
         }
     addressed_cfg = scene.settings.get("addressed")
-    decisions_cfg: dict[str, Any] = {"router": "off"}
+    decisions_cfg: dict[str, Any] = {}
     if isinstance(addressed_cfg, dict):
         decisions_cfg["addressed"] = str(addressed_cfg.get("mode", "on"))
-    raw_cfg["decisions"] = decisions_cfg
+    if decisions_cfg:
+        raw_cfg["decisions"] = decisions_cfg
     cfg = parse_household_config(raw_cfg, environ={"SIM_ABS_TOKEN": "sim-abs-fake"})
-    brain = HouseholdBrain(cfg)
+    with _no_hosted_keys():  # the core reads these from the process itself: a simulated house must not find the real ones
+        brain = HouseholdBrain(cfg)
     if isinstance(addressed_cfg, dict):
         from household.skill_router import SkillRouter
 
