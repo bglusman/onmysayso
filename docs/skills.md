@@ -26,6 +26,7 @@ In "Who may by default", "household" means an unidentified shared-room turn befo
 | Game of Questions | "start the game of questions"; "what games can we play" | no | sometimes | grown-up, teen, child (not on private turns) | No extra data sent by this ability. | tests only |
 | Learning Mode | "start learning mode"; "stop learning mode"; "what is learning mode" | no | sometimes | grown-up, teen, child | No extra data sent by this ability. | tests only |
 | How I Listen | "switch to push to talk"; "listen continuously" | no | sometimes | grown-up | No extra data sent by this ability. | tests only |
+| Conversions and Sums | "how many tablespoons in a cup"; "what is 18 percent of 64"; "350 fahrenheit in celsius" | yes | never | grown-up, teen, household, guest, child, unknown voice | No extra data sent by this ability. | tests only |
 | Announce | "tell everybody dinner is ready"; "announce that we leave in ten minutes"; "tell the kitchen the parcel is here" | yes | sometimes | grown-up, teen, household, guest, child (not on private turns); household, guest: only to the room they are in | No extra data sent by this ability. | tests only |
 | Books | "read me my book"; "how much is left in this chapter"; "go back a bit" | yes | sometimes | grown-up (not on private turns) | No extra data sent by this ability. | tests only |
 | Lists | "add {item} to the shopping list"; "what is on the shopping list"; "is {item} on the shopping list" | yes | sometimes | grown-up, teen, child; child: only to read, add, and undo | No extra data sent by this ability. | tests only |
@@ -194,6 +195,18 @@ Change how this voice call listens (push to talk or continuous).
 - **Who may by default:** grown-up
 - **What leaves the house:** No extra data sent by this ability.
 - **Tested:** tests only
+
+### Conversions and Sums
+
+Convert between units of length, weight, volume, temperature and time, or work out a simple sum or percentage.
+
+- **Try saying:** "how many tablespoons in a cup"; "what is 18 percent of 64"; "350 fahrenheit in celsius"
+- **Decision model:** yes
+- **Chat LLM:** never
+- **Who may by default:** grown-up, teen, household, guest, child, unknown voice
+- **What leaves the house:** No extra data sent by this ability.
+- **Tested:** tests only
+- **Note:** Plain forms only, not money or dates. Volumes are US measures, and the answer says so where an imperial one differs.
 
 ### Announce
 

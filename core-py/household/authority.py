@@ -517,6 +517,8 @@ def dispatch_skill(
         return SkillResult(SkillStatus.REFUSED, reason=refusal)
     if (closed := _closed_by_outside(skill.name, ctx.outside, skill)) is not None:
         return SkillResult(SkillStatus.REFUSED, reason=closed)
+    if skill.gives_away and getattr(ctx.assistant, "thinking_first", False):
+        return SkillResult(SkillStatus.REFUSED, reason="refused: ask them what they think first, and do not say the answer")
     if not still_valid():
         return SkillResult(SkillStatus.REFUSED, reason="refused: speaker identity was withdrawn")
     if skill.tool is not None:

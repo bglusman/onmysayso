@@ -8,7 +8,7 @@ import sys
 from livekit.agents import cli
 
 from onmysayso_voice.transport.raw_audio import expire_at_startup
-from livekit_agent.room_agent import check_recording, export_worker_env, main_config, server
+from livekit_agent.room_agent import build_core, check_recording, export_worker_env, main_config, server
 from onmysayso_client.settings import ConfigError
 
 
@@ -18,6 +18,8 @@ def main() -> None:
         cfg = main_config()
         export_worker_env(cfg)
         check_recording(cfg=cfg, create=True)
+        if cfg.engine == "core":
+            build_core(cfg)  # a missing token, voice model or voice profiles stops the start, not each call
     except ConfigError as e:
         sys.exit(str(e))
     cli.run_app(server)

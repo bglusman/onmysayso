@@ -18,7 +18,7 @@ if str(CORE_PY) not in sys.path:
 from household.authority import offered_tools  # noqa: E402
 from household.brain import HouseholdBrain  # noqa: E402
 from household.config import HouseholdConfig, endpoint_is_private_capable, load_config, parse_config  # noqa: E402
-from household.gateway import SlotState, SlotView, caps_for  # noqa: E402
+from household.gateway import SlotState, SlotView, caps_for, newcomer_kind  # noqa: E402
 from household.listening import ListeningRequest  # noqa: E402
 from household.mcp_config import Who  # noqa: E402
 from household.policy import TurnDecision, decide_turn  # noqa: E402
@@ -45,5 +45,5 @@ def at_home(url: str) -> bool:
 __all__ = [
     "CORE_PY", "LOCAL_SCENES_DIR", "MARKED_MOMENTS_DIR", "REQUEST_LOG_DIR", "HouseholdBrain", "HouseholdConfig", "ListeningRequest", "PolicyDispatcher", "PolicySpec",
     "SlotState", "SlotView", "TurnDecision", "Who", "at_home", "build_clash_groups", "caps_for", "check_script", "decide_turn", "decision_shapes",
-    "default_policy_engines", "endpoint_is_private_capable", "load_config", "offered_tools", "parse_config", "try_policy",
+    "default_policy_engines", "endpoint_is_private_capable", "load_config", "newcomer_kind", "offered_tools", "parse_config", "try_policy",
 ]

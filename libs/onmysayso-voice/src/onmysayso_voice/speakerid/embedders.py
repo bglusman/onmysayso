@@ -23,9 +23,35 @@ def vendor_dir() -> Path:
     return Path(os.environ.get("HA_VENDOR_DIR", Path.home() / "onmysayso-data" / "vendor"))
 
 
+class ModelMissing(FileNotFoundError):
+    """A file of a voice model is not there. The message says which, where it was looked for, and how to get it."""
+
+
+_SHERPA_RELEASE = "https://github.com/k2-fsa/sherpa-onnx/releases/download/speaker-recongition-models/"  # spelled so upstream
+
+
+def _require(model: str) -> None:
+    v = vendor_dir()
+    if model in SHERPA:
+        needed = [(v / "sherpa-models" / SHERPA[model], f"download {_SHERPA_RELEASE}{SHERPA[model]}")]
+    elif model == "ecapa":
+        needed = [(v / "wespeaker-ecapa" / "voxceleb_ECAPA512.onnx",
+                   "get the ECAPA512 ONNX model of the WeSpeaker project (https://github.com/wenet-e2e/wespeaker, docs/pretrained.md)")]
+    else:
+        how = "get the code and the checkpoint from the ReDimNet2 project (https://github.com/PalabraAI/redimnet2)"
+        needed = [(v / "redimnet2" / "repo", how), (v / "redimnet2" / f"{model.split('_')[1]}-vox2-lm.pt", how)]
+    for path, how in needed:
+        if not path.exists():
+            setting = "set to it" if "HA_VENDOR_DIR" in os.environ else "not set, so the default"
+            raise ModelMissing(f"the voice model {model!r} is missing: there is no {path.name!r} in the folder {path.parent} "
+                               f"(HA_VENDOR_DIR, {setting}: {v}). To get it, {how} and put it there, "
+                               "or set HA_VENDOR_DIR to the folder that has it")
+
+
 def load_embedder(model: str, num_threads: int = 1) -> Callable[[np.ndarray], np.ndarray]:
     if model not in MODELS:
         raise ValueError(f"unknown model {model!r}; expected one of {MODELS}")
+    _require(model)
     v = vendor_dir()
     if model in SHERPA:
         import sherpa_onnx
