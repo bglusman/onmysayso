@@ -10,7 +10,9 @@ from collections.abc import AsyncIterator, Callable
 import numpy as np
 
 from onmysayso_client.hearing import Ear, MicLevelLog, Recorder
-from onmysayso_voice.transport import PlaybackPolicy, SAMPLE_RATE, Speaker, SpeakerStream, Transport
+from onmysayso_voice.transport import (
+    PlaybackPolicy, SAMPLE_RATE, Speaker, SpeakerStream, StreamSinkAdapter, Transport, TransportCapabilities,
+)
 from local_satellite.audio_io import Backend, DuplexAudio
 from local_satellite.echo import SoftwareEcho
 from local_satellite.mic_gate import Block, MicGate
@@ -26,6 +28,23 @@ def wake_tone(rate: int = SAMPLE_RATE, level: float = 0.06) -> bytes:
         t = np.arange(int(rate * s)) / rate
         return np.sin(2 * math.pi * hz * t) * np.sin(math.pi * t / s) ** 0.5
     return (np.concatenate([note(660, 0.06), note(990, 0.08)]) * level * 32767).astype("<i2").tobytes()
+
+
+class _LocalStreamSink:
+    """Routes background audio stream samples into ``LocalTransport.audio``'s separate duckable buffer."""
+
+    def __init__(self, transport: LocalTransport) -> None:
+        self._transport = transport
+
+    @property
+    def sample_rate(self) -> int:
+        return self._transport.sample_rate
+
+    def write(self, pcm: bytes, sample_rate: int) -> None:
+        self._transport.write(pcm, sample_rate)
+
+    def stop(self) -> None:
+        self._transport.stop_stream()
 
 
 class LocalTransport(Transport):
@@ -45,6 +64,9 @@ class LocalTransport(Transport):
         self._frames: dict[str, asyncio.Queue[bytes | None]] = {s.identity: asyncio.Queue(maxsize=QUEUE_FRAMES) for s in speakers}
         self._over = asyncio.Event()
         self.resetting: set[str] = set()
+
+    def capabilities(self) -> TransportCapabilities:
+        return TransportCapabilities(stream=StreamSinkAdapter(_LocalStreamSink(self)))
 
     async def join(self) -> None:
         await self.audio.start()

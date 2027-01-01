@@ -38,6 +38,7 @@ account = "office-owner"              # the account in this device's own entry i
 
 [core]
 url = "ws://127.0.0.1:18765/ws"       # by default the core listens on loopback only: use an ssh tunnel (see the README), or its wss:// address
+# disable_capabilities = ["stream"]   # take declared capabilities away from hello and local wiring (default: none)
 device_id = "office-satellite"        # this device's own id, never another gateway's
 token_env = "ONMYSAYSO_SATELLITE_TOKEN"  # the NAME of the environment variable that holds this device's own token
 

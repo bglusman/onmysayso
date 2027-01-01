@@ -381,10 +381,9 @@ async def test_the_core_entrypoint_runs_the_transport_with_the_identity_the_job_
     ran = {}
 
     class Core:
-        _brain = types.SimpleNamespace(set_stream_sink=lambda sink: ran.update(sink=sink))
-
         async def run(self, transport):
             ran["transport"] = transport
+            ran["caps"] = transport.capabilities()
 
     class Ctx:
         def __init__(self):
@@ -404,7 +403,8 @@ async def test_the_core_entrypoint_runs_the_transport_with_the_identity_the_job_
     await room_agent.entrypoint(ctx)
     t = ran["transport"]
     assert t._agent == "job-identity" and t._rate == 22050 and ctx.connects
-    assert ran["sink"]._transport is t and ran["sink"].sample_rate == 22050  # a book for this call sounds in it
+    sink = ran["caps"].stream.sink
+    assert sink._transport is t and sink.sample_rate == 22050  # a book for this call sounds in it
     assert (await t._resolve("alice")).ceiling == Tier.ADULT and (await t._resolve("someone")).ceiling == Tier.RESTRICTED
 
 

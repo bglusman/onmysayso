@@ -15,7 +15,7 @@ import ipaddress
 import json
 import logging
 import ssl
-from collections.abc import Callable
+from collections.abc import Callable, Collection
 from typing import Any
 
 from urllib.parse import urlsplit, urlunsplit
@@ -28,7 +28,13 @@ from onmysayso_voice.speakerid.policy import Tier, voice_account
 from onmysayso_voice.speakerid.picker import KnownBy
 from onmysayso_voice.transport.access import access_for
 from onmysayso_voice.transport.raw_audio import ACCOUNT_ENV, DIR_ENV, EVERYONE
-from onmysayso_voice.transport.types import TurnCheck
+from onmysayso_voice.transport.types import (
+    StreamSinkAdapter,
+    StreamUrlAdapter,
+    Transport,
+    TransportCapabilities,
+    TurnCheck,
+)
 
 from onmysayso_client.settings import CoreConfig, ip_on_house_network
 from onmysayso_client.stream_player import DEFAULT_REPORT_INTERVAL_S, SampleSink, StreamPlayer
@@ -127,6 +133,46 @@ def _limit_for(access: TurnAccess) -> str | None:
     return "teen" if access.profile == "teen" else "restricted"
 
 
+def apply_capabilities(
+    brain: Any,
+    caps: TransportCapabilities,
+    *,
+    disabled: Collection[str] = (),
+) -> dict[str, list[str]]:
+    """Turn declared ``TransportCapabilities`` (minus ``disabled``) into ``Hello.capabilities`` and wire ``brain``."""
+    off = {str(x).strip().lower() for x in disabled}
+    if caps.stream is not None and "stream" not in off:
+        if isinstance(caps.stream, StreamUrlAdapter):
+            brain.set_stream_url_handlers(caps.stream.play, caps.stream.control)
+            brain.set_stream_sink(None)
+            if caps.stream.bind_state is not None:
+                caps.stream.bind_state(brain.stream_url_state)
+        elif isinstance(caps.stream, StreamSinkAdapter):
+            brain.set_stream_url_handlers(None, None)
+            brain.set_stream_sink(caps.stream.sink)
+        else:
+            raise TypeError(f"unsupported stream capability adapter: {type(caps.stream).__name__}")
+        return {"audio_out": ["stream"]}
+    if caps.stream is not None and "stream" in off:
+        log.warning("stream playback disabled by device setting ([core] disable_capabilities)")
+    if isinstance(caps.stream, StreamUrlAdapter) and caps.stream.bind_state is not None:
+        caps.stream.bind_state(None)
+    brain.set_stream_url_handlers(None, None)
+    brain.set_stream_sink(None)
+    return {}
+
+
+def _stream_hello_caps(
+    stream_player: StreamPlayer | None,
+    stream_url_play: StreamUrlPlayHandler | None,
+    disabled: Collection[str] = (),
+) -> dict[str, list[str]]:
+    off = {str(x).strip().lower() for x in disabled}
+    if (stream_player is not None or stream_url_play is not None) and "stream" not in off:
+        return {"audio_out": ["stream"]}
+    return {}
+
+
 class _CoreClient:
     """One persistent gateway WebSocket connection for one ``(room, account)`` pair."""
 
@@ -146,6 +192,7 @@ class _CoreClient:
         stream_player: StreamPlayer | None = None,
         stream_url_play: StreamUrlPlayHandler | None = None,
         stream_url_control: StreamUrlControlHandler | None = None,
+        hello_caps: dict[str, list[str]] | None = None,
         version: BuildVersion | None = None,
         stt_host: str | None = None,
         on_stt_hints: Callable[[tuple[str, ...], tuple[str, ...]], Any] | None = None,
@@ -163,6 +210,11 @@ class _CoreClient:
         self._stream_player = stream_player
         self._stream_url_play = stream_url_play
         self._stream_url_control = stream_url_control
+        self._hello_caps: dict[str, list[str]] = (
+            {k: list(v) for k, v in hello_caps.items()}
+            if hello_caps is not None
+            else _stream_hello_caps(stream_player, stream_url_play, cfg.disable_capabilities)
+        )
         self._stream_task: asyncio.Task[None] | None = None
         self._url_played_s = 0.0
         self._url_since: float | None = None  # how long the device has played its address, and since when it does now
@@ -274,8 +326,7 @@ class _CoreClient:
                 raise _CoreConnectionError("redirected or unverifiable WebSocket handshake")
             if not self._cfg.url.lower().startswith("wss:"):  # with wss the certificate has said who this is
                 _require_local_peer(response)
-            audio_out = ["stream"] if (self._stream_player is not None or self._stream_url_play is not None) else []
-            caps = {"audio_out": audio_out} if audio_out else {}
+            caps = {k: list(v) for k, v in self._hello_caps.items()}
             hello = m.Hello(protocol=1, device_id=self._cfg.device_id, token=self._token,
                             client_kind="satellite", capabilities=caps, room=self._room or None, watch=list(self._watch) or None,
                             smoke=True if self._smoke else None, in_house=True if self._in_house else None,
@@ -1038,10 +1089,19 @@ class CoreBrain:
         self._household_notify_sink: HouseholdNotifySink | None = None
         self._introduced_role_source: Callable[[str], str | None] | None = None
         self._listen_tasks: set[asyncio.Task[None]] = set()
-        self._stream_url_play = stream_url_play
-        self._stream_url_control = stream_url_control
+        stream_disabled = "stream" in self._cfg.disable_capabilities
+        if stream_disabled and (stream_sink is not None or stream_url_play is not None):
+            log.warning("stream playback disabled by device setting ([core] disable_capabilities)")
+        self._stream_url_play = None if stream_disabled else stream_url_play
+        self._stream_url_control = None if stream_disabled else stream_url_control
         self._stream_player: StreamPlayer | None = (
-            StreamPlayer(stream_sink, on_state=self._on_stream_state) if stream_sink is not None else None
+            StreamPlayer(stream_sink, on_state=self._on_stream_state)
+            if stream_sink is not None and not stream_disabled
+            else None
+        )
+        self._stream_state_binder: Callable[[Callable[[str], None] | None], None] | None = None
+        self._hello_caps: dict[str, list[str]] = _stream_hello_caps(
+            self._stream_player, self._stream_url_play, self._cfg.disable_capabilities
         )
 
     def _on_stream_state(
@@ -1077,23 +1137,64 @@ class CoreBrain:
         for client in self._clients.values():
             client.url_playing(state)
 
+    def _sync_hello_caps(self) -> None:
+        self._hello_caps = _stream_hello_caps(
+            self._stream_player, self._stream_url_play, self._cfg.disable_capabilities
+        )
+        for client in self._clients.values():
+            client._hello_caps = {k: list(v) for k, v in self._hello_caps.items()}
+
+    def wire_transport(self, transport: Transport) -> None:
+        """Turn ``transport.capabilities()`` (minus ``[core] disable_capabilities``) into ``Hello.capabilities`` and wiring."""
+        if self._stream_state_binder is not None:
+            self._stream_state_binder(None)
+            self._stream_state_binder = None
+        caps = transport.capabilities()
+        self._hello_caps = apply_capabilities(self, caps, disabled=self._cfg.disable_capabilities)
+        stream_disabled = "stream" in self._cfg.disable_capabilities
+        self._stream_state_binder = (
+            caps.stream.bind_state
+            if isinstance(caps.stream, StreamUrlAdapter) and not stream_disabled
+            else None
+        )
+        for client in self._clients.values():
+            client._hello_caps = {k: list(v) for k, v in self._hello_caps.items()}
+
+    def unwire_transport(self) -> None:
+        """Clear capability handlers and state callbacks when ``VoiceCore.run`` exits."""
+        if self._stream_state_binder is not None:
+            self._stream_state_binder(None)
+            self._stream_state_binder = None
+        self._hello_caps = apply_capabilities(self, TransportCapabilities())
+        for client in self._clients.values():
+            client._hello_caps = {}
+
     def set_stream_sink(self, sink: SampleSink | None) -> None:
+        if sink is not None and "stream" in self._cfg.disable_capabilities:
+            log.warning("stream playback disabled by device setting ([core] disable_capabilities)")
+            sink = None
         if self._stream_player is not None:
             self._stream_player.close()
         self._stream_player = StreamPlayer(sink, on_state=self._on_stream_state) if sink is not None else None
         for client in self._clients.values():
             client._stream_player = self._stream_player
+        self._sync_hello_caps()
 
     def set_stream_url_handlers(
         self,
         play: StreamUrlPlayHandler | None,
         control: StreamUrlControlHandler | None = None,
     ) -> None:
+        if play is not None and "stream" in self._cfg.disable_capabilities:
+            log.warning("stream playback disabled by device setting ([core] disable_capabilities)")
+            play = None
+            control = None
         self._stream_url_play = play
         self._stream_url_control = control
         for client in self._clients.values():
             client._stream_url_play = play
             client._stream_url_control = control
+        self._sync_hello_caps()
 
     @property
     def sound_not_saved(self) -> bool:
@@ -1136,6 +1237,7 @@ class CoreBrain:
                 stream_player=self._stream_player,
                 stream_url_play=self._stream_url_play,
                 stream_url_control=self._stream_url_control,
+                hello_caps=self._hello_caps,
                 version=self._version,
                 stt_host=self._stt_host,
                 on_stt_hints=self._on_stt_hints,

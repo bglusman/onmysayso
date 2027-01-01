@@ -1198,64 +1198,296 @@ def _prove_talking_on(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, sat: str)
     assert given_up == ["tell me about the tides"] and brain.calls[-1]["text"] == "what time is it"
 
 
+class _HelloCaptureWS:
+    """In-memory fake aiohttp WebSocket capturing ``hello`` without opening any socket."""
+
+    def __init__(self, hellos: list[dict[str, Any]]) -> None:
+        self._hellos = hellos
+        self._q: asyncio.Queue[dict[str, Any] | None] = asyncio.Queue()
+        self.closed = False
+        self._response = SimpleNamespace(
+            history=(),
+            connection=SimpleNamespace(
+                transport=SimpleNamespace(get_extra_info=lambda name: ("127.0.0.1", 1234) if name == "peername" else None)
+            ),
+        )
+
+    async def send_str(self, raw: str) -> None:
+        import json
+
+        msg = json.loads(raw)
+        if msg.get("type") == "hello":
+            self._hellos.append(msg)
+            self._q.put_nowait({
+                "type": "hello.ok", "protocol": 1, "session": "s-test",
+                "mode": "normal", "guest": False, "child": False, "limits": {},
+                "features": ["speaker_attestation"],
+            })
+        elif msg.get("type") == "speaker.identify":
+            self._q.put_nowait({
+                "type": "speaker.state", "account": msg["account"],
+                "state": "identified", "reason": "identified",
+            })
+
+    async def receive(self) -> Any:
+        import json
+
+        import aiohttp
+
+        item = await self._q.get()
+        if item is None:
+            return SimpleNamespace(type=aiohttp.WSMsgType.CLOSE, data=None)
+        return SimpleNamespace(type=aiohttp.WSMsgType.TEXT, data=json.dumps(item))
+
+    async def close(self) -> None:
+        self.closed = True
+        self._q.put_nowait(None)
+
+
+class _HelloCaptureSession:
+    def __init__(self) -> None:
+        self.hellos: list[dict[str, Any]] = []
+        self.trust_env = False
+        self._default_proxy = None
+        self.closed = False
+
+    async def ws_connect(self, *_a: Any, **_kw: Any) -> _HelloCaptureWS:
+        return _HelloCaptureWS(self.hellos)
+
+    async def close(self) -> None:
+        self.closed = True
+
+
 def _prove_books_here(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, sat: str) -> None:
-    """The real brain of each satellite says to the core that it can play, and what it is given to play comes out of it. The whole
-    way from a book server: ``apps/livekit-agent/tests/test_call_media.py``."""
-    from livekit_agent.lk_transport import LiveKitTransport
-    from livekit_agent.room_agent import play_in_call
-    from onmysayso_client.settings import CoreConfig
+    """Drive each client's real entry point (for Matrix: ``CallSession.run``), check what ``hello.capabilities``
+    the core was told, and verify that stream output is actually wired and plays. The whole way from a book
+    server: ``apps/livekit-agent/tests/test_call_media.py``."""
+    from esphome_satellite import session as esp_mod
+    from livekit_agent import matrix_call, room_agent
+    from local_satellite import session as local_mod
+
+    orig_brain = CoreBrain
 
     async def run() -> None:
-        brain = CoreBrain(CoreConfig("ws://127.0.0.1:1/ws", "kitchen-voice", "T"), "tok")
+        ws_sess = _HelloCaptureSession()
+        created: list[CoreBrain] = []
+
+        def make_brain(*a: Any, **kw: Any) -> CoreBrain:
+            b = orig_brain(*a, session=ws_sess, **kw)  # type: ignore[arg-type]
+            created.append(b)
+            return b
+
         tone = np.full(4800, 9000, "<i2").tobytes()
+        valid_path = "/stream/" + "a" * 24
+
         if sat == "esphome":
-            session = _esp_session(tmp_path, brain)  # type: ignore[arg-type]
             told: list[str] = []
+            controls: list[tuple[str, int | None]] = []
             errors: list[tuple[str, str, str | None]] = []
-            session.device = SimpleNamespace(play_media_url=told.append)  # type: ignore[assignment]
-            client = brain._client_for(RINA_ACCT)
-            client.report_stream_state = lambda sid, st, _pos=None, _vol=None, detail=None: errors.append((sid, st, detail))  # type: ignore[method-assign]
-            assert client._stream_url_play is not None
-            # Loopback URL with no stream_url must be refused with a clear sentence.
-            valid_path = "/stream/" + "a" * 24
-            client._dispatch_stream_play({"type": "stream.play", "stream_id": "st-loop", "url": valid_path, "kind": "audiobook", "title": "The Quiet Harbour"})
-            assert told == []
-            assert errors and errors[-1][1] == "error" and "loopback" in (errors[-1][2] or "").lower()
-            assert "stream_url" in (errors[-1][2] or "")
-            # Configured reachable stream_url is handed to the device.
-            brain_lan = CoreBrain(CoreConfig("ws://127.0.0.1:1/ws", "kitchen-voice", "T", stream_url="http://192.0.2.10:18765"), "tok")
-            brain_lan.set_stream_url_handlers(
-                lambda _sid, url, _kind, _title, _seek, _vol: told.append(url),
-                lambda _sid, _act, _vol: None,
+
+            class FakeDevice:
+                muted = False
+                up = True
+
+                def __init__(self) -> None:
+                    self.on_media: Callable[[str], None] = lambda _s: None
+
+                async def run(self, transport: Any) -> None:
+                    await transport._over.wait()
+
+                async def wake_words_on(self, _on: bool) -> None:
+                    return None
+
+                def event(self, *_a: Any, **_kw: Any) -> None:
+                    return None
+
+                def play_media_url(self, url: str) -> None:
+                    told.append(url)
+
+                def control_media(self, action: str, vol: int | None = None) -> None:
+                    controls.append((action, vol))
+
+            monkeypatch.setattr(esp_mod, "CoreBrain", make_brain)
+            raw_esp: dict[str, Any] = {
+                "device": {"host": "127.0.0.1", "wake_word": "okay_nabu"},
+                "room": {"name": "kitchen", "kind": "private", "account": RINA_ACCT},
+                "core": {"url": "ws://127.0.0.1:1/ws", "device_id": "kitchen-voice", "token_env": "ESP_TOKEN"},
+                "stt": {"host": "127.0.0.1", "port": 1},
+                "tts": {"host": "127.0.0.1", "port": 2},
+            }
+            fake_dev = FakeDevice()
+            sess = EspSession(
+                parse_esphome(raw_esp), environ={"ESP_TOKEN": "tok"},
+                stt=StubTranscriber(), tts=RecordingTts(), vad_factory=_DummyVad, stand_in=fake_dev,
             )
-            client_lan = brain_lan._client_for(RINA_ACCT)
-            client_lan._dispatch_stream_play({"type": "stream.play", "stream_id": "st-lan", "url": valid_path, "kind": "audiobook", "title": "The Quiet Harbour"})
-            assert told == ["http://192.0.2.10:18765" + valid_path]
-            await brain_lan.close()
-            await brain.close()
+            task = asyncio.create_task(sess.run())
+            try:
+                await _wait_until(lambda: bool(ws_sess.hellos))
+                assert ws_sess.hellos[-1].get("capabilities") == {"audio_out": ["stream"]}
+                client = created[0]._client_for(RINA_ACCT)
+                client.report_stream_state = lambda sid, st, _pos=None, _vol=None, detail=None: errors.append((sid, st, detail))  # type: ignore[method-assign]
+                # Loopback URL with no stream_url must be refused with a clear sentence.
+                client._dispatch_stream_play({"type": "stream.play", "stream_id": "st-loop", "url": valid_path, "kind": "audiobook", "title": "The Quiet Harbour"})
+                assert told == []
+                assert errors and errors[-1][1] == "error" and "loopback" in (errors[-1][2] or "").lower()
+                assert "stream_url" in (errors[-1][2] or "")
+                # State callback was bound automatically by the shared wiring.
+                assert fake_dev.on_media == created[0].stream_url_state
+            finally:
+                sess.quit()
+                await asyncio.wait_for(task, 5)
+            # After Session.run() exits, state callback is unbound.
+            assert fake_dev.on_media != created[0].stream_url_state
+
+            # Configured reachable stream_url is handed to the device via the real Session.run() wiring.
+            ws_sess_lan = _HelloCaptureSession()
+            created_lan: list[CoreBrain] = []
+            monkeypatch.setattr(esp_mod, "CoreBrain", lambda *a, **kw: (b := orig_brain(*a, session=ws_sess_lan, **kw), created_lan.append(b))[0])  # type: ignore[arg-type]
+            raw_esp["core"]["stream_url"] = "http://192.0.2.10:18765"
+            fake_dev_lan = FakeDevice()
+            sess_lan = EspSession(
+                parse_esphome(raw_esp), environ={"ESP_TOKEN": "tok"},
+                stt=StubTranscriber(), tts=RecordingTts(), vad_factory=_DummyVad, stand_in=fake_dev_lan,
+            )
+            task_lan = asyncio.create_task(sess_lan.run())
+            try:
+                await _wait_until(lambda: bool(ws_sess_lan.hellos))
+                assert ws_sess_lan.hellos[-1].get("capabilities") == {"audio_out": ["stream"]}
+                client_lan = created_lan[0]._client_for(RINA_ACCT)
+                client_lan._dispatch_stream_play({"type": "stream.play", "stream_id": "st-lan", "url": valid_path, "kind": "audiobook", "title": "The Quiet Harbour", "volume": 55})
+                assert told == ["http://192.0.2.10:18765" + valid_path]
+                assert controls == [("volume", 55)]
+            finally:
+                sess_lan.quit()
+                await asyncio.wait_for(task_lan, 5)
             return
+
         if sat == "local":
-            session_l = _local_session(tmp_path, brain)  # type: ignore[arg-type]
-            audio = session_l.transport.audio
-            audio._up, audio._out_dev = True, type("Dev", (), {"rate": 24000})()
-            taken = lambda: audio._stream_playout.take(2400)
-        else:
-            core = _matrix_core(monkeypatch, tmp_path, brain)  # type: ignore[arg-type]
-            transport = LiveKitTransport(None, lambda _i: asyncio.sleep(0), agent_identity="agent")  # type: ignore[arg-type,return-value]
-            play_in_call(core, transport, 24000)
-            taken = lambda: bytes(transport._bg_buf)
-        client = brain._client_for(RINA_ID)
-        assert client._stream_player is not None
-        queue = client._stream_player.start("st-1", content_type="audio/pcm")
-        queue.push(tone)
-        queue.finish()
-        for _ in range(100):
-            await asyncio.sleep(0.01)
-            if any(taken()):
-                break
-        else:
-            raise AssertionError("no sound came out")
-        await brain.close()
+            from local_satellite.audio_io import DeviceInfo
+
+            class FakeAudioStream:
+                latency_s = 0.01
+                active = True
+
+                def close(self) -> None:
+                    self.active = False
+
+            class FakeAudioBackend:
+                def devices(self) -> list[DeviceInfo]:
+                    return [
+                        DeviceInfo(0, "Desk Mic", 1, 0, 24000),
+                        DeviceInfo(1, "Desk Speaker", 0, 2, 24000),
+                    ]
+
+                def open_input(self, *_a: Any, **_kw: Any) -> FakeAudioStream:
+                    return FakeAudioStream()
+
+                def open_output(self, *_a: Any, **_kw: Any) -> FakeAudioStream:
+                    return FakeAudioStream()
+
+            monkeypatch.setattr(local_mod, "CoreBrain", make_brain)
+            raw_loc: dict[str, Any] = {
+                "device": {"input": "Desk Mic", "output": "Desk Speaker"},
+                "room": {"name": "office", "kind": "private", "account": RINA_ACCT},
+                "core": {"url": "ws://127.0.0.1:1/ws", "device_id": "office-sat", "token_env": "SAT_TOKEN"},
+                "stt": {"host": "127.0.0.1", "port": 1},
+                "tts": {"host": "127.0.0.1", "port": 2},
+            }
+            sess_l = LocalSession(
+                parse_local(raw_loc), FakeAudioBackend(), environ={"SAT_TOKEN": "tok"},  # type: ignore[arg-type]
+                spotter=object(), stt=StubTranscriber(), tts=RecordingTts(), vad_factory=_DummyVad,  # type: ignore[arg-type]
+            )
+            task = asyncio.create_task(sess_l.run())
+            try:
+                await _wait_until(lambda: bool(ws_sess.hellos))
+                assert ws_sess.hellos[-1].get("capabilities") == {"audio_out": ["stream"]}
+                audio = sess_l.transport.audio
+                client = created[0]._client_for(RINA_ACCT)
+                assert client._stream_player is not None
+                queue = client._stream_player.start("st-1", content_type="audio/pcm")
+                queue.push(tone)
+                queue.finish()
+                await _wait_until(lambda: any(audio._stream_playout.take(2400)))
+            finally:
+                sess_l.quit()
+                await asyncio.wait_for(task, 5)
+            return
+
+        # matrix_call: drive CallSession.run() — the real Matrix call join path.
+        monkeypatch.setattr(room_agent, "CoreBrain", make_brain)
+        monkeypatch.setattr(room_agent, "WyomingSTT", lambda *a, **k: StubTranscriber())
+        monkeypatch.setattr(room_agent, "WyomingTTS", lambda *a, **k: StubSynthesizer())
+        monkeypatch.setattr(room_agent, "voice_gate_for", lambda _cfg: None)
+        monkeypatch.setenv("CORE_TOKEN", "tok")
+        cfg = _lk_cfg()
+        mcfg = parse_matrix({
+            "matrix": {
+                "homeserver_url": "https://m.example.test", "user_id": BOT_ID, "device_id": BOT_DEV,
+                "rooms": [ROOM_ID], "allow_unencrypted_rooms": True, "sfu_url": "ws://192.0.2.10:7880",
+            }
+        })
+
+        class CallMatrixClient:
+            async def room_state(self, _room_id: str) -> list[dict[str, Any]]:
+                return [{"type": "m.room.power_levels", "state_key": "", "content": {"users": {BOT_ID: 100}, "events": {}}}]
+
+            async def livekit_token(self, *_a: Any) -> str:
+                return "jwt"
+
+            async def supports_delayed_events(self) -> bool:
+                return False
+
+            async def send_state(self, *_a: Any) -> None:
+                return None
+
+        class FakeRoom:
+            def __init__(self) -> None:
+                self.remote_participants: dict[str, Any] = {}
+                self.local_participant = SimpleNamespace(publish_track=lambda *_a: asyncio.sleep(0))
+
+            def on(self, *_a: Any) -> None:
+                return None
+
+            def off(self, *_a: Any) -> None:
+                return None
+
+            async def disconnect(self) -> None:
+                return None
+
+        class FakeSource:
+            def __init__(self, _rate: int, _ch: int) -> None:
+                self.queued_duration = 0.0
+                self.sent = bytearray()
+
+            async def capture_frame(self, frame: Any) -> None:
+                self.sent += bytes(frame.data)
+
+            async def aclose(self) -> None:
+                return None
+
+        async def fake_connect(_url: str, _jwt: str, _enc: Any) -> FakeRoom:
+            return FakeRoom()
+
+        ids = matrix_call.MatrixIdentities(CallMatrixClient(), ROOM_ID, cfg.participants, (BOT_ID, BOT_DEV), 0.1)  # type: ignore[arg-type]
+        call = matrix_call.CallSession(
+            cfg, mcfg, CallMatrixClient(), ROOM_ID, ids, room_agent.build_core, connect=fake_connect,  # type: ignore[arg-type]
+        )
+        call._transport_kwargs = {"audio_source": FakeSource, "make_track": lambda _n, _s: None}
+        task = asyncio.create_task(call.run())
+        try:
+            await _wait_until(lambda: call.joined and bool(created))
+            assert await created[0].ensure_connected(RINA_ID) is None
+            assert ws_sess.hellos[-1].get("capabilities") == {"audio_out": ["stream"]}
+            client = created[0]._client_for(RINA_ID)
+            assert client._stream_player is not None
+            queue = client._stream_player.start("st-1", content_type="audio/pcm")
+            queue.push(tone)
+            queue.finish()
+            assert call._transport is not None
+            await _wait_until(lambda: any(call._transport._source.sent))
+        finally:
+            call.stop.set()
+            await asyncio.wait_for(task, 5)
 
     asyncio.run(run())
 
