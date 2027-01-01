@@ -606,3 +606,25 @@ def test_unrelated_low_self_consistency_voice_not_flagged_indistinguishable():
     store.enroll("beta", Role.ADULT, [b1, b2, b3])
     policy = Policy(threshold=0.5, margin=0.05)
     assert find_collisions(store, policy) == []
+
+
+def test_people_named_as_sounding_alike_need_twice_the_margin_though_their_saved_voices_look_apart(picker):
+    def made(**more):
+        return VoicePicker(embed, picker._store, ACCOUNTS, "room-someone", policy=Policy(threshold=0.4, margin=0.05), keep_s=0, **more)
+
+    narrow, wide = blend(3.0, alex=0.60, sam=0.52), blend(3.0, alex=0.65, sam=0.52)
+    plain, named = made(), made(sounds_alike=[("alex", "sam")])
+    assert plain.close_pairs == {} and picks(plain, narrow) == ["room-alex"]  # off unless it is asked for
+    assert named.close_pairs == {"alex": ("sam",), "sam": ("alex",)}
+    assert picks(named, narrow) == ["room-someone"]
+    assert named.known_by.why == "between_two" and named.known_by.between == ("alex", "sam")
+    assert picks(named, wide, blend(3.0, alex=0.60, kid=0.52)) == ["room-alex"] * 2  # clearly ahead; and the others as before
+
+
+def test_naming_people_as_alike_only_adds_to_what_the_saved_voices_show():
+    store = ProfileStore()
+    for name, v in (("parent", [1.0, 0, 0, 0]), ("junior", [0.99, 0.14, 0, 0]), ("guest", [0, 0, 1.0, 0])):
+        store.enroll(name, Role.ADULT, [np.array(v)] * 2)
+    accounts = {n: f"room-{n}" for n in ("parent", "junior", "guest")}
+    p = VoicePicker(embed, store, accounts, "room-someone", sounds_alike=[("parent", "guest", "not-saved-yet")])
+    assert p.close_pairs == {"guest": ("parent",), "junior": ("parent",), "parent": ("guest", "junior")}

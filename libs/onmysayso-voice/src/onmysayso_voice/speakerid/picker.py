@@ -10,7 +10,7 @@ import asyncio
 import hashlib
 import logging
 import time
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Collection, Mapping
 from dataclasses import dataclass, replace
 from pathlib import Path
 
@@ -84,6 +84,8 @@ class VoicePicker:
     A close call, with another saved voice within the margin of ``policy``, is still theirs, but not sure enough for ``nearest``, however high or low the scores.
     ``close_call_ends``: when the other one has fewer rights (a child after an adult) it ends the session.
     ``sessions``: whether anything but the turn itself may count now; the core must know what that means.
+    ``sounds_alike``: groups of people known to sound alike. They count as close pairs even when their saved voices do not show it, so
+    one must be ahead of the other by twice the margin. It only adds pairs, and never takes away one that the saved voices show.
 
     A turn that is unclear by itself is added to the one or two unclear turns before it, for ``JOIN_S``. Together they must pass ``joined``, which is
     never looser than ``policy``, and the turn alone must be at least ``short_threshold`` like that same person and ahead of everybody else by the margin of ``policy``: or a stranger would
@@ -92,7 +94,7 @@ class VoicePicker:
     def __init__(self, embed: Embed, store: ProfileStore, accounts: Mapping[str, str], unknown: str, *,
                  policy: Policy | None = None, keep_s: float = 180.0, stay_threshold: float = 0.15, judge_s: float = 2.5, close_call_ends: bool = False,
                  short_threshold: float = 0.3, joined: Policy | None = None, sessions: Callable[[], bool] = lambda: True,
-                 channel: VoiceChannel = VoiceChannel.HOUSE,
+                 channel: VoiceChannel = VoiceChannel.HOUSE, sounds_alike: Collection[Collection[str]] = (),
                  clock: Callable[[], float] = time.monotonic) -> None:
         if not accounts:
             raise ValueError("nobody to tell apart")
@@ -114,7 +116,12 @@ class VoicePicker:
         self.too_short = False  # the last turn was shorter than policy.min_seconds
         self.score = -1.0  # the last turn's best raw cosine score when accepted by voice alone
         self._saved = tuple(sorted(accounts))
-        self._close_pairs: dict[str, tuple[str, ...]] = {n: tuple(o) for n, o in close_map(store, self._policy, names=accounts, channel=self._channel).items()}
+        close = {n: set(o) for n, o in close_map(store, self._policy, names=accounts, channel=self._channel).items()}
+        for group in sounds_alike:
+            here = set(group) & set(accounts)
+            for n in here if len(here) > 1 else ():
+                close.setdefault(n, set()).update(here - {n})
+        self._close_pairs: dict[str, tuple[str, ...]] = {n: tuple(sorted(o)) for n, o in sorted(close.items())}
         self.known_by = KnownBy("none", "failed", saved=self._saved)  # about the last turn
 
     @property

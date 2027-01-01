@@ -86,6 +86,7 @@ _SATELLITE: dict[str, str] = {
     "room.name": "Room", "room.kind": "Kind of room", "room.account": "Who speaks here", "people.unknown_ceiling": "What an unknown voice may do",
     "people.newcomers": "Can be introduced aloud", "people.children": "Children", "people.accounts": "Known voices",
     "people.default_kind": "Default kind for new people", "people.change_kind_s": "Seconds to change a new person’s kind by voice",
+    "people.sounds_alike": "People who sound alike",
     "people.ask_kind": "Ask the kind when meeting someone new", "people.max_new_per_day": "New people allowed by voice per day",
     "people.sensitivity": "How sure it must be of a voice", "listening.wake": "Waits for its name", "listening.phrases": "Names it answers to",
     "listening.idle_s": "Seconds it keeps listening after an answer", "listening.listen_s": "Seconds it waits for somebody to speak",

@@ -46,6 +46,7 @@ account = "kitchen-voice"             # the account in this device's own entry i
 #                                       # judged together
 # stay_threshold = 0.15                 # clearly not theirs: less alike than this,
 # judge_s = 2.5                         # in a turn of at least this length, with about half a second of lead-in (0: any turn)
+# sounds_alike = [["alex", "sam"]]      # people known to sound alike (none by default): one must be ahead of the other by twice the margin
 # close_call_ends = false               # true: a turn that sounds about as much like a saved voice with fewer rights (a child after an adult) is
 #                                       # nobody's. false: it stays with the person if it fits them best, but nothing is remembered or deleted on it
 # joined_threshold = 0.5                # a turn that is unclear by itself is judged together with the one or two before it, for a minute: how

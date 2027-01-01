@@ -202,6 +202,28 @@ def test_the_settings_reach_the_picker(tmp_path, monkeypatch):
     assert (picker._joined.threshold, picker._joined.margin) == (0.8, 0.3)
 
 
+def test_people_who_sound_alike_are_named_in_the_settings_and_reach_the_picker(tmp_path, monkeypatch):
+    monkeypatch.setattr(people, "load_embedder", lambda model: lambda x: x)
+    store = ProfileStore()
+    store.enroll("alex", Role.ADULT, [np.array([1.0, 0.0])])
+    store.enroll("kid", Role.ADULT, [np.array([0.0, 1.0])])
+    store.save(tmp_path / "v.npz")
+
+    def at(**more):
+        return config(people=PEOPLE["people"] | {"profiles": str(tmp_path / "v.npz"), **more})
+
+    assert at().people.sounds_alike == () and people.load_picker(at().people).close_pairs == {}
+    named = at(sounds_alike=[["alex", "kid"]])
+    assert people.load_picker(named.people).close_pairs == {"alex": ("kid",), "kid": ("alex",)}
+    assert "Known to sound alike: alex and kid." in named.who_line() and "sound alike" not in at().who_line()
+
+
+@pytest.mark.parametrize("wrong", ["alex", ["alex", "kid"], [["alex"]], [["alex", "alex"]], [["alex", "nobody"]], [["alex", 3]], [[["alex"], "kid"]]])
+def test_a_mistake_in_who_sounds_alike_is_said(wrong):
+    with pytest.raises(ConfigError, match="sounds_alike must be a list of groups"):
+        config(people=PEOPLE["people"] | {"sounds_alike": wrong})
+
+
 async def test_a_session_tells_enrolled_voices_apart_by_itself(tmp_path, monkeypatch):
     monkeypatch.setattr(people, "load_embedder", lambda model: lambda x: np.array([1.0, 0.0] if np.abs(x).max() > 0.3 else [0.0, 1.0]))
     store = ProfileStore()
