@@ -32,7 +32,13 @@ _PIECES = {"LIBRARIAN": "\u2581LI B RA RI AN", "HEY LIBRARIAN": "\u2581HE Y \u25
 def keyword_lines(phrases: tuple[str, ...], score: float, threshold: float, bpe: Path) -> list[str]:
     pieces = dict(_PIECES)
     if other := [p for p in phrases if p not in pieces]:
-        import sentencepiece as spm  # pyright: ignore[reportMissingImports] - only for phrases outside _PIECES
+        try:
+            import sentencepiece as spm  # pyright: ignore[reportMissingImports] - only for phrases outside _PIECES
+        except ImportError as exc:
+            raise ImportError(
+                "sentencepiece is required for wake phrases outside the built-in table; "
+                "install onmysayso-voice[wake]"
+            ) from exc
         sp = spm.SentencePieceProcessor(model_file=str(bpe))
         pieces |= {p: " ".join(sp.encode(p, out_type=str)) for p in other}
     return [f"{pieces[p]} :{score} #{threshold} @{p.replace(' ', '_')}" for p in phrases]

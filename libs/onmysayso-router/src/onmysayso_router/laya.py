@@ -33,7 +33,10 @@ DEFAULT_PATH = os.path.expanduser(
 
 class LayaRouter:
     def __init__(self, mode: str = "head", path: str = DEFAULT_PATH) -> None:
-        import laya  # pyright: ignore[reportMissingImports] - eval-only, not a workspace dependency
+        try:
+            import laya  # pyright: ignore[reportMissingImports] - eval-only, not a workspace dependency
+        except ImportError as exc:
+            raise ImportError("laya is required for LayaRouter; run in the eval vendor venv") from exc
 
         self.mode = mode
         self.agent = laya.load(path)

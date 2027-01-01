@@ -24,7 +24,10 @@ class Backend:
 
 
 def make_whisper() -> Backend:
-    import mlx_whisper  # pyright: ignore[reportMissingImports] - not installed on Linux
+    try:
+        import mlx_whisper  # pyright: ignore[reportMissingImports] - not installed on Linux
+    except ImportError as exc:
+        raise ImportError("mlx-whisper is required for make_whisper; install onmysayso-voice[mlx]") from exc
     d = str(VENDOR / "mlx-whisper-turbo")
 
     def run(x, hints=None):
@@ -39,7 +42,10 @@ def make_whisper() -> Backend:
 
 
 def make_qwen3_asr(repo: str = "mlx-community/Qwen3-ASR-0.6B-8bit") -> Backend:
-    from mlx_audio.stt.utils import load_model  # pyright: ignore[reportMissingImports] - installed only on the STT host
+    try:
+        from mlx_audio.stt.utils import load_model  # pyright: ignore[reportMissingImports] - installed only on the STT host
+    except ImportError as exc:
+        raise ImportError("mlx-audio is required for make_qwen3_asr; install onmysayso-voice[mlx-audio]") from exc
     m = load_model(repo)
 
     def run(x, hints=None):

@@ -324,7 +324,10 @@ def make_tts(name: str = EMERGENCY_TTS, voice: str | None = None, style: str | N
     if reference is not None and name in NEEDS_REF_TEXT and not reference_text:
         raise ValueError(f"{name} clones only with the exact transcript of the reference (--voice-ref-text)")
     tts_kwargs(name, voice, style, exaggeration)  # validate flags before a slow load
-    from mlx_audio.tts.utils import load_model  # pyright: ignore[reportMissingImports] - optional runtime package
+    try:
+        from mlx_audio.tts.utils import load_model  # pyright: ignore[reportMissingImports] - optional runtime package
+    except ImportError as exc:
+        raise ImportError("mlx-audio is required for local MLX TTS; install ptt-demo[mlx]") from exc
     m = load_model(tts_repo(name, reference is not None))
     sr = int(getattr(m, "sample_rate", 24000))
     ref = cached_reference(Path(reference), sr, name) if reference is not None else None
