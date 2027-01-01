@@ -250,7 +250,7 @@ def extract_params(skill: str | None, text: str) -> dict[str, Any]:
             p["recipient"] = m.group(1)
             rest = text.strip().rstrip("?.!")[m.end():].lstrip(" ,:;-").strip()
             rest = re.sub(r"^a (?:text|message)\b\s*", "", rest, flags=re.IGNORECASE)
-            c = re.match(r"(?:saying|that|to)\s+(.+)$", rest, flags=re.IGNORECASE)
+            c = re.match(r"(?:saying|that|to)\s+(\S.*)$", rest, flags=re.IGNORECASE)
             body = c.group(1) if c else rest
             if body:
                 p["body"] = body

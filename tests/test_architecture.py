@@ -22,6 +22,7 @@ non-optional ``TurnAccess`` and ``NewType`` principals).
 import ast
 import re
 import subprocess
+import time
 from collections import Counter
 from pathlib import Path
 
@@ -340,8 +341,8 @@ def ha_write_violations(files: dict[str, str]) -> list[str]:
 
 
 PATCH_ARGS = {"-p", "-u", "--patch"}
-SHELL_GIT_DIFF = re.compile(r"\bgit\b(?:\s+-[cC]\s+\S+|\s+--?[\w-]+(?:=\S+)?)*\s+(?:diff|show)\b"
-                            r"|\bgit\b(?:\s+-[cC]\s+\S+|\s+--?[\w-]+(?:=\S+)?)*\s+log\b[^|;&\n]*\s(?:-p|-u|--patch)\b")
+SHELL_GIT_DIFF = re.compile(r"\bgit\b(?:\s+-[cC]\s+\S+|\s+(?!-[cC]\s)--?\w[\w-]*(?:=\S+)?)*\s+(?:diff|show)\b"
+                            r"|\bgit\b(?:\s+-[cC]\s+\S+|\s+(?!-[cC]\s)--?\w[\w-]*(?:=\S+)?)*\s+log\b[^|;&\n]*\s(?:-p|-u|--patch)\b")
 
 
 def _argv_is_patch(argv: list[str]) -> bool:
@@ -1993,3 +1994,18 @@ def test_voice_id_benchmark_and_cohort_store_boundaries():
         if isinstance(c, ast.Call)
     }
     assert "assert_outside_git" in calls
+
+
+def test_text_patterns_do_not_backtrack_on_long_input():
+    """Each took seconds before the fix; linear matching takes milliseconds, so the bound is wide."""
+    from ha_voice_shim.skills import Skills
+    from onmysayso_router.route import extract_params
+    from onmysayso_tools.logic import TimerManager
+
+    skills = Skills(None, TimerManager(lambda _: None))  # type: ignore[arg-type]  # a timer never calls HA
+    start = time.perf_counter()
+    assert SHELL_GIT_DIFF.search("git" + " --x" * 40 + " !") is None
+    assert SHELL_GIT_DIFF.search("git -C /tmp --no-pager diff --no-ext-diff")
+    assert skills.run("timer", {"action": "cancel"}, "cancel " + " " * 4000).ok
+    extract_params("send_message", "text sam that" + " " * 40000 + "x\ny")
+    assert time.perf_counter() - start < 2.0

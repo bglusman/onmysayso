@@ -129,7 +129,7 @@ class Skills:
             return SkillResult(True, "timer", say)
         action = a.params["action"]
         if action == "cancel":
-            if m := _CANCEL_NAMED.search(text):  # "cancel the pasta timer": only that one, never all of them
+            if m := _CANCEL_NAMED.search(" ".join(text.split())[:500]):  # "cancel the pasta timer": only that one, never all of them
                 n = self.timers.cancel_label(m["label"])
                 return SkillResult(True, "timer", f"Cancelled {n} timer{'s' if n != 1 else ''}." if n
                                    else "No matching timers were running.")
