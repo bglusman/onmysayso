@@ -39,6 +39,7 @@ MISSING_SWITCH_MSG = "this device's firmware has no 'Room recording' switch: fla
 MUTED_MSG = "the device is muted: unmute it before recording"
 NO_AUDIO_MSG = "no audio arrived from the device"
 _MUTE_WAIT_S = 0.2
+SHORT_BY_S = 5.0  # a recording missing more than this, unless the person ended it, is an error
 
 
 class _StrictWriter:
@@ -127,6 +128,7 @@ async def record_room(
     recording = False
     started_run = False
     stop_reason: str | None = None
+    by_person = False
     write_error: BaseException | None = None
     carry = b""
     frames_bytes = 0
@@ -205,11 +207,16 @@ async def record_room(
             stop_reason = stop_reason or "the device stopped streaming"
             stop.set()
 
+    def on_signal() -> None:
+        nonlocal by_person
+        by_person = not stop.is_set()  # Ctrl-C after the device already ended it changes nothing
+        stop.set()
+
     loop = asyncio.get_running_loop()
     installed: list[signal.Signals] = []
     for sig in (signal.SIGINT, signal.SIGTERM):
         with contextlib.suppress(NotImplementedError, RuntimeError):
-            loop.add_signal_handler(sig, stop.set)
+            loop.add_signal_handler(sig, on_signal)
             installed.append(sig)
 
     try:
@@ -311,5 +318,9 @@ async def record_room(
     if stop_reason:
         say(stop_reason)
     assert wav_path is not None
-    say(f"saved {frames_bytes / 2 / SAMPLE_RATE:.1f} s to {wav_path}")
+    secs = frames_bytes / 2 / SAMPLE_RATE
+    say(f"saved {secs:.1f} s to {wav_path}")
+    if not by_person and duration_s - secs > SHORT_BY_S:
+        raise ConfigError(f"the recording is too short: asked for {duration_s:.0f} s, recorded {secs:.1f} s, "
+                          f"{duration_s - secs:.1f} s missing ({stop_reason or 'audio stopped arriving'})")
     return wav_path

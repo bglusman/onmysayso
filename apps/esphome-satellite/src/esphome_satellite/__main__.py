@@ -21,6 +21,7 @@ from pathlib import Path
 
 from aioesphomeapi.client import APIClient
 from aioesphomeapi.core import APIConnectionError
+from onmysayso_protocol.messages import room_name_problem
 from onmysayso_client.core_brain import CoreBrain
 from onmysayso_client.playback import is_audio_input_format
 from onmysayso_client.recording import check_recording_creatable, check_recording_env
@@ -44,6 +45,9 @@ async def check(cfg: Config) -> int:
         nonlocal bad
         bad += not ok
         print(("ok       " if ok else "PROBLEM  ") + what)
+
+    if problem := room_name_problem(cfg.room):
+        print(f"note     [room] name of {cfg.core.device_id}: {problem}")
 
     try:
         address = await ipv4_address(cfg.host, cfg.port)

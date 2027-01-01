@@ -174,7 +174,7 @@ def _fit_hello_ok(msg: m.HelloOk, max_frame_bytes: int) -> m.HelloOk:
         return m.HelloOk(
             protocol=msg.protocol, session=msg.session, mode=msg.mode, guest=msg.guest, child=msg.child,
             user=msg.user, limits=msg.limits, features=msg.features, version=msg.version,
-            stt_names=names[:n_len] or None, stt_terms=terms[:t_len] or None,
+            stt_names=names[:n_len] or None, stt_terms=terms[:t_len] or None, english_replies=msg.english_replies,
         )
 
     def _fits(n_len: int, t_len: int) -> bool:
@@ -293,6 +293,9 @@ class Connection:
             raise Fatal("unauthorized", refusal)
         self.device, self.caps = dev, hello.capabilities
         self.room = hello.room if dev.gateway else None
+        # "!…" and "#…" are chat ids, which the assistant is never told as a room.
+        if self.room and not self.room.startswith(("!", "#")) and (problem := m.room_name_problem(self.room)):
+            log.warning("device %s: %s", dev.device_id, problem)
         self.smoke = bool(hello.smoke)
         self.in_house = self.room is not None and hello.in_house is True
         self.watch = list(hello.watch or []) if dev.gateway else []
@@ -322,7 +325,8 @@ class Connection:
             if dev.gateway else None,
             version=self.cfg.version,
             stt_names=stt_names or None,
-            stt_terms=stt_terms or None), frame_limit)
+            stt_terms=stt_terms or None,
+            english_replies=None if getattr(self.cfg.brain, "english_replies", True) else False), frame_limit)
         await self.send_msg(hello_ok)
         if self.cfg.brain is not None:
             self._brain_connected = True
