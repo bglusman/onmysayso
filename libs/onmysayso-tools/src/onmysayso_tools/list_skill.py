@@ -18,7 +18,7 @@ from onmysayso_tools.form import (
 )
 from onmysayso_tools.ha import Device, HaError
 from onmysayso_tools.list_parser import (
-    ParsedListTurn, is_full_list_request, is_generic_list_ref, norm_list_key, norm_list_text,
+    ParsedListTurn, is_full_list_request, is_generic_list_ref, is_pronoun_item, norm_list_key, norm_list_text,
     parse_list_choice_answer, parse_list_turn, parse_split_correction, parse_yes_no_answer,
 )
 from onmysayso_tools.outcome import Looked
@@ -144,6 +144,17 @@ class ListHistory:
 
     def clear(self, key: FormKey) -> None:
         self._store.clear(key)
+
+    def expire(self, key: FormKey, turn: int) -> None:
+        """Forget a change once another turn has come after the last one that was about lists."""
+        of = self._store.peek(key)
+        if of is not None and turn - of.values.get("turn", turn) not in (0, 1):
+            self._store.clear(key)
+
+    def mark(self, key: FormKey, turn: int) -> None:
+        """This turn was about lists: the change stays the last thing done. Its time limit is not extended."""
+        if (of := self._store.peek(key)) is not None:
+            cast(dict[str, Any], of.values)["turn"] = turn
 
 
 @dataclass(frozen=True)
@@ -740,7 +751,16 @@ class ListSkill:
 
     def execute_parsed(self, parsed: ParsedListTurn, env: ListTurnEnv, *, store: FormStore | None = None, handons: HandOnCounter | None = None) -> ListResponse:
         """Single validation and execution gate shared by both the plain parser and the chat-model tool."""
-        s, h, started = store or self.form_store, handons or self.handons, time.perf_counter()
+        s = store or self.form_store
+        turn = s.turns(env.key)
+        self.history.expire(env.key, turn)
+        resp = self._execute(parsed, env, s, handons or self.handons)
+        if resp.kind != "handon":
+            self.history.mark(env.key, turn)
+        return resp
+
+    def _execute(self, parsed: ParsedListTurn, env: ListTurnEnv, s: FormStore, h: HandOnCounter) -> ListResponse:
+        started = time.perf_counter()
         if parsed.action == "undo":
             if (entry := self.history.get(env.key)) is not None:
                 return self._do_undo(env, entry, started)
@@ -758,6 +778,8 @@ class ListSkill:
             return ListResponse("handon", handon_reason="ambiguous_items")
         parsed = resolved
         if parsed.action in ("add", "check", "tick", "remove"):
+            if parsed.from_model and any(is_pronoun_item(it) for it in parsed.items):
+                parsed = replace(parsed, items=())
             if not parsed.items:
                 return ListResponse("ask", {"add": "What would you like to add?", "check": "Which item would you like me to check?", "tick": "Which item would you like to tick off?", "remove": "Which item would you like to remove?"}[parsed.action])
             if parsed.from_model and (bad := [it for it in parsed.items if not _in_utt(it, parsed.raw)]):
@@ -788,7 +810,15 @@ class ListSkill:
         return ListResponse("handon", handon_reason="unknown_action")
 
     def handle_open(self, text: str, env: ListTurnEnv, *, store: FormStore | None = None, handons: HandOnCounter | None = None) -> ListResponse | None:
-        s, h = store or self.form_store, handons or self.handons
+        s = store or self.form_store
+        turn = s.turns(env.key)
+        self.history.expire(env.key, turn)
+        resp = self._answer_open(text, env, s, handons or self.handons)
+        if resp is not None and resp.kind != "handon":
+            self.history.mark(env.key, turn)
+        return resp
+
+    def _answer_open(self, text: str, env: ListTurnEnv, s: FormStore, h: HandOnCounter) -> ListResponse | None:
         if (ex := s.get(env.key)) is None or ex.form_name != "lists":
             return None
         started, eid, name = time.perf_counter(), str(ex.values.get("list_entity_id") or ""), str(ex.values.get("list_name") or "the list")
@@ -878,7 +908,10 @@ class ListSkill:
         s, h = store or self.form_store, handons or self.handons
         if (reply := self.handle_open(text, env, store=s, handons=h)) is not None:
             return reply
+        turn = s.turns(env.key)
+        self.history.expire(env.key, turn)
         if (corr := parse_split_correction(text)) is not None and (entry := self.history.get(env.key)) is not None and (fixed := self._do_correct_split(corr, entry, env, time.perf_counter())) is not None:
+            self.history.mark(env.key, turn)
             return fixed
         with self._known_lock:
             known = list(self._known_names)

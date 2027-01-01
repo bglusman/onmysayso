@@ -3838,6 +3838,9 @@ class HouseholdBrain:
             if turn_programs is not None:  # first: the rollback cancels whatever still belongs to the turn
                 turn_programs.turn_over(reply="".join(chunks), failed=outcome != "complete",
                                         ended=WITHDRAWN.said if not still_valid() else INTERRUPTED if outcome == "cancelled" else "")
+            # Something was said to us and answered: what was done before it is no longer the last thing (see "undo that").
+            if outcome != "ignored" and assistant.form_key is not None:
+                self._form_store.end_turn(assistant.form_key)
             if outcome != "complete" or not still_valid():
                 device_timers.rollback()
                 if turn_log.facts is not None:

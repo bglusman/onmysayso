@@ -354,6 +354,19 @@ class FormStore:
         self._clock = clock
         self._lock = threading.Lock()
         self._entries: OrderedDict[FormKey, OpenForm] = OrderedDict()
+        self._turns: OrderedDict[FormKey, int] = OrderedDict()
+
+    def end_turn(self, key: FormKey) -> None:
+        """Count one answered turn for ``key``, so a skill can tell whether anything was said since its own last turn."""
+        with self._lock:
+            self._turns[key] = self._turns.get(key, 0) + 1
+            self._turns.move_to_end(key)
+            while len(self._turns) > self._max_entries:
+                self._turns.popitem(last=False)
+
+    def turns(self, key: FormKey) -> int:
+        with self._lock:
+            return self._turns.get(key, 0)
 
     def peek(self, key: FormKey) -> OpenForm | None:
         now = self._clock()

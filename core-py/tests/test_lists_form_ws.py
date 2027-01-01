@@ -2479,3 +2479,80 @@ def test_what_can_you_do_names_the_lists_only_for_those_who_may_use_them(tmp_pat
             await cfg.brain.shutdown()
 
     asyncio.run(case())
+
+
+def _say(app: Any, cfg: Any, script: list[str]) -> list[str]:
+    replies: list[str] = []
+
+    async def go() -> None:
+        await cfg.brain.startup()
+        try:
+            async with _WSSession(app) as s:
+                await s.hello("personal-adult", "personal-secret-token")
+                for i, text in enumerate(script):
+                    await s.send({"type": "turn.start", "turn_id": f"t{i}", "input": "text", "text": text})
+                    replies.append(_text_of(await s.until("reply.done")))
+        finally:
+            await cfg.brain.shutdown()
+
+    asyncio.run(go())
+    return replies
+
+
+@pytest.mark.parametrize("between", [
+    "set a timer for ten minutes", "set an alarm for seven tomorrow morning", "announce dinner is ready",
+    "tell me about cats and dogs",
+])
+@pytest.mark.parametrize("fix", ["undo that", "no, that's one thing"])
+def test_a_list_change_is_left_alone_once_something_else_was_done(tmp_path: Path, between: str, fix: str) -> None:
+    ha = FakeTodoHa({"todo.shopping_list": ("Shopping List", [])})
+    app, cfg, _llm, ha, _handler = _make_app(
+        tmp_path, fake_ha=ha, routes=["lists", "timers", "alarms", "reminders", "announce"],
+        decision_client=_ListsDecisionClient(),
+    )
+    replies = _say(app, cfg, ["add milk and eggs to the shopping list", between, fix])
+    assert ha.active_summaries("todo.shopping_list") == ["milk", "eggs"]
+    assert "Undid" not in replies[-1] and "Fixed" not in replies[-1]
+
+
+@pytest.mark.parametrize(("fix", "left"), [("undo that", []), ("no, that's one thing", ["milk and eggs"])])
+def test_reading_the_list_does_not_end_the_undo(tmp_path: Path, fix: str, left: list[str]) -> None:
+    ha = FakeTodoHa({"todo.shopping_list": ("Shopping List", [])})
+    app, cfg, _llm, ha, _handler = _make_app(tmp_path, fake_ha=ha, decision_client=_ListsDecisionClient())
+    _say(app, cfg, ["add milk and eggs to the shopping list", "what is on the shopping list", fix])
+    assert ha.active_summaries("todo.shopping_list") == left
+
+
+@pytest.mark.parametrize(("question", "reply"), [
+    ("is there milk on the shopping list", "Yes, milk is on Shopping List."),
+    ("is there any milk on the shopping list", "Yes, milk is on Shopping List."),
+    ("are there any eggs on the shopping list", "No, eggs is not on Shopping List."),
+    ("is any milk on the shopping list", "Yes, milk is on Shopping List."),
+    ("is there anything on the shopping list", "On Shopping List: milk."),
+])
+def test_is_there_asks_about_the_item_not_there_item(tmp_path: Path, question: str, reply: str) -> None:
+    ha = FakeTodoHa({"todo.shopping_list": ("Shopping List", [("milk", "needs_action")])})
+    app, cfg, _llm, ha, _handler = _make_app(tmp_path, fake_ha=ha, decision_client=_ListsDecisionClient())
+    assert _say(app, cfg, [question]) == [reply]
+
+
+@pytest.mark.parametrize("words", [
+    "add it to the shopping list", "add that to the shopping list", "add them to the shopping list",
+    "put those on the shopping list", "add that too to the shopping list", "take it off the shopping list",
+])
+def test_a_pronoun_is_not_an_item_and_goes_to_the_chat_model(tmp_path: Path, words: str) -> None:
+    ha = FakeTodoHa({"todo.shopping_list": ("Shopping List", [("bread", "needs_action")])})
+    app, cfg, llm, ha, _handler = _make_app(tmp_path, fake_ha=ha, decision_client=_ListsDecisionClient())
+    _say(app, cfg, [words])
+    assert ha.write_ops() == []
+    assert llm.requests
+    assert isinstance(parse_list_turn(words), HandOn)
+
+
+def test_a_pronoun_from_the_chat_model_asks_what_to_add(tmp_path: Path) -> None:
+    ha = FakeTodoHa({"todo.shopping_list": ("Shopping List", [])})
+
+    app, cfg, _llm, ha, _handler = _make_app(tmp_path, fake_ha=ha, llm_client=FakeLLM(("lists", {"action": "add", "items": ["that"]})))
+    replies = _say(app, cfg, ["add that to the shopping list"])
+    assert ha.write_ops() == []
+    assert "What would you like to add?" in replies[0]
