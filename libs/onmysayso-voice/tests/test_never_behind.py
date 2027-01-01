@@ -513,7 +513,7 @@ def test_never_mind_takes_back_what_was_waiting():
 def test_what_came_of_an_adults_request_is_not_told_to_a_lower_voice():
     core = VoiceCore(transcriber=StubTranscriber("hello"), synthesizer=(tts := StubSynthesizer()), brain=StubBrain("Hi."), guard_s=0)
     from onmysayso_voice.speakerid.access import Cap
-    core._untold[CHILD.identity] = [("The front door is unlocked.", Cap.WEB_EGRESS | Cap.LOCKS, core._clock() + 60)]
+    core._untold[CHILD.identity] = [("The front door is unlocked.", Cap.WEB_EGRESS | Cap.LOCKS, core._clock() + 60, True)]
     t = FakeTransport()
 
     async def script():

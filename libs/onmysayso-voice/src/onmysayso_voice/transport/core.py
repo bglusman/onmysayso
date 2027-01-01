@@ -652,14 +652,14 @@ class VoiceCore:
         # This microphone hears a whole room (a television, people talking to each other), not one person's telephone: words
         # without the wake phrase end an answer being worked on only when the voice is clearly the asker's.
         self._open_room = open_room
-        self._untold: dict[str, list[tuple[str, Cap, float]]] = {}  # person -> [(reply, caps, expiry), ...] talked over while acting
+        self._untold: dict[str, list[tuple[str, Cap, float, bool]]] = {}  # person -> [(reply, caps, expiry, asked alone), ...] talked over while acting
         # Spoken-reply limits in words (None: no limit). The reply is only ever cut, never lengthened; see reply_budget.
         self._reply_target, self._reply_absolute, self._reply_detail = reply_target_words, reply_absolute_words, reply_detail_words
         self._abandoned = self._mic_closed = 0
         self._spoken_question: str | None = None
         self._ack_owed: dict[str, str] = {}  # identity -> a "Yes?" held back because more words seemed to follow
-        self._in_company = False  # the last turn was heard by others in the call, too
-        self._rest: dict[str, tuple[str, float, bool, Cap]] = {}  # identity -> (unspoken rest, expiry, detail, caps of the turn it came from): "go on" speaks it
+        # identity -> (unspoken rest, expiry, detail, caps of the turn it came from, whether that was alone): "go on" speaks it
+        self._rest: dict[str, tuple[str, float, bool, Cap, bool]] = {}
         self._speaker_streams: dict[str, SpeakerStream] = {}  # which stream registered each speaker (a rejoin replaces it)
         self._unfinished_wait_s = unfinished_wait_s  # how much longer to wait for the rest of a sentence that trails off (0: not)
         self._stream_first = stream_first_sentence  # speak the reply's first sentence while the brain writes the rest
@@ -1904,14 +1904,13 @@ class VoiceCore:
             self._gate.close_window(room_who.identity)
             self._gate.close_window(who.identity)
         others_listening = await self._others_listening(transport, room_who.identity)
-        if others_listening and not self._in_company:
-            self._rest.clear()  # somebody joined: the rest of a reply that began without them is not read out to them
-        self._in_company = others_listening
         held = self._rest.pop(who.identity, None)  # the rest of a long reply: "go on" speaks it, anything else drops it
         voice = await self._voice_id.identify(utt) if self._voice_id is not None else None
         # The account is the transport's authenticated identity (never what was said): the brain may name the speaker with it.
         access = replace(access_for(who.ceiling, voice), person=who.identity)
         held_go_on = False
+        if held is not None and held[4] and others_listening:
+            held = None  # somebody joined: the rest of a reply that began without them is not read out to them
         if held is not None and held[1] > time.monotonic() and is_continue(text):
             held_go_on = True
             if check is not None and (check.mixed or check.score is None or check.score < self._rest_min_score):
@@ -1919,7 +1918,7 @@ class VoiceCore:
                 # rest is dropped, and the turn goes to the core with the check, which counts a failed check.
                 log.info("held reply not spoken: the voice check did not pass")
             elif not held[3] & ~access.caps:  # a lower voice on the account is not read the rest of a higher turn's reply
-                return await self._speak_rest(transport, who, held[0], held[2], access.caps)
+                return await self._speak_rest(transport, who, held[0], held[2], access.caps, alone=held[4])
             else:
                 log.info("held reply not spoken: this voice holds fewer capabilities than the turn it came from")
         if is_superseded() and state is not None and state.pending:  # they went on speaking before anybody was asked
@@ -1960,7 +1959,7 @@ class VoiceCore:
                 if src == "followup" and spoken_q is not None and getattr(self._brain, "accepts_spoken_question", False):
                     kwargs["spoken_question"] = spoken_q
         told: str | None = None
-        taken_untold: list[tuple[str, Cap, float]] = []
+        taken_untold: list[tuple[str, Cap, float, bool]] = []
         untold_heard = False
 
         def with_untold(start: str) -> str:
@@ -1972,8 +1971,10 @@ class VoiceCore:
             entries = self._untold.get(who.identity)
             if entries:
                 now = self._clock()
-                ready = [e for e in entries if e[2] > now and not e[1] & ~access.caps]
-                kept = [e for e in entries if e[2] > now and (e[1] & ~access.caps)]
+                fresh = [e for e in entries if e[2] > now]
+                # What came of a request made alone waits until they are alone again.
+                ready = [e for e in fresh if not e[1] & ~access.caps and not (e[3] and others_listening)]
+                kept = [e for e in fresh if e not in ready]
                 if kept:
                     self._untold[who.identity] = kept
                 else:
@@ -2057,7 +2058,7 @@ class VoiceCore:
                     past.append(_Turn(access.caps, text, reply or None))
                     del past[:-HISTORY_TURNS]
                 if reply:
-                    self._untold.setdefault(who.identity, []).append((reply, access.caps, self._clock() + UNTOLD_S))
+                    self._untold.setdefault(who.identity, []).append((reply, access.caps, self._clock() + UNTOLD_S, not others_listening))
                 log.info("detached action turn finished for %s", who.identity)
                 return "superseded"
             if not reply:
@@ -2072,7 +2073,7 @@ class VoiceCore:
             notice_heard = False
             try:
                 reply = with_untold(reply) if told is None else told + reply
-                reply = self._fit(who.identity, reply, detail=detail, verbatim=verbatim, caps=access.caps)
+                reply = self._fit(who.identity, reply, detail=detail, verbatim=verbatim, caps=access.caps, alone=not others_listening)
                 defer_notice = last_question(plain_speech(reply)) is not None and who.identity not in self._rest
                 if not defer_notice and callable(take_notice := getattr(self._brain, "take_notice", None)):
                     notice_text = str(take_notice(who.identity))
@@ -2114,7 +2115,7 @@ class VoiceCore:
             del past[:-HISTORY_TURNS]
         return "heard" if heard else "cut"
 
-    def _fit(self, identity: str, reply: str, *, detail: bool, verbatim: bool, caps: Cap = Cap.NONE) -> str:
+    def _fit(self, identity: str, reply: str, *, detail: bool, verbatim: bool, caps: Cap = Cap.NONE, alone: bool = True) -> str:
         """The part of ``reply`` to speak now. A game ruling is spoken whole; otherwise a reply over the limit is cut at a
         sentence boundary with an offer to go on, and the rest is kept for "go on" (never lengthened, never padded)."""
         self._rest.pop(identity, None)
@@ -2123,13 +2124,13 @@ class VoiceCore:
         target = self._reply_detail if detail else self._reply_target
         fitted = budget(reply, target, absolute_for(target, None if detail else self._reply_absolute))
         if fitted.cut:
-            self._rest[identity] = (fitted.rest, time.monotonic() + REST_TTL_S, detail, caps)
+            self._rest[identity] = (fitted.rest, time.monotonic() + REST_TTL_S, detail, caps, alone)
             log.info("reply cut to its word limit (target %d)", target)
         return fitted.say
 
-    async def _speak_rest(self, transport: Transport, who: Speaker, rest: str, detail: bool, caps: Cap = Cap.NONE) -> str:
+    async def _speak_rest(self, transport: Transport, who: Speaker, rest: str, detail: bool, caps: Cap = Cap.NONE, *, alone: bool = True) -> str:
         """"Go on": speak the next chunk of the held reply without asking the model again."""
-        chunk = self._fit(who.identity, rest, detail=detail, verbatim=False, caps=caps)
+        chunk = self._fit(who.identity, rest, detail=detail, verbatim=False, caps=caps, alone=alone)
         async with self._floor:
             heard = await self._speak(transport, chunk)
         self._spoken_question = last_question(plain_speech(chunk)) if heard and who.identity not in self._rest else None

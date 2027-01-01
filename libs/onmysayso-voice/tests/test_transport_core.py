@@ -22,7 +22,7 @@ from onmysayso_voice.transport import (
 from onmysayso_voice.transport.fake import FakeTransport, StubBrain, StubSynthesizer, StubTranscriber
 from onmysayso_voice.transport import core as transport_core
 from onmysayso_voice.transport.child_training import ChildTraining
-from onmysayso_voice.transport.core import spoken_times
+from onmysayso_voice.transport.core import _SpeakerState, spoken_times
 from onmysayso_voice.transport.raw_audio import CallAudioLog
 from onmysayso_voice.transport.segment import LEAD_MS
 from onmysayso_voice.transport.types import TransportCapabilities, TurnCheck
@@ -3354,3 +3354,56 @@ def test_the_rest_of_a_long_reply_is_not_read_out_to_somebody_who_joined():
 
     assert run(go(False))[1] == [False]  # alone, "go on" reads the rest without asking again
     assert run(go(True))[1] == [False, True]  # with somebody else there the core is asked, and told so
+
+
+def test_a_rest_kept_after_somebody_joined_is_not_read_out_either():
+    """The long reply was asked for alone and came when a turn had already found somebody else there."""
+    class LongFirst(_ListenerBrain):
+        def __init__(self):
+            super().__init__()
+            self.begun, self.go_on = asyncio.Event(), asyncio.Event()
+
+        async def reply(self, text, history, access, *, others_listening=False):
+            self.others.append(others_listening)
+            if text == "tell me":
+                self.begun.set()
+                await self.go_on.wait()
+                return "One two three four five. Six seven eight nine ten. " * 3
+            return "ok"
+
+    async def go() -> None:
+        call, brain, tts = _CallTransport(), LongFirst(), StubSynthesizer()
+        call.roster_of = [ADULT]
+        voice = VoiceCore(transcriber=StubTranscriber("tell me", "hello", "go on"), synthesizer=tts, brain=brain,
+                          reply_target_words=8, reply_absolute_words=12)
+        first = asyncio.create_task(voice._turn(call, ADULT, LOUD(600)))
+        await brain.begun.wait()
+        call.roster_of = [ADULT, CHILD]
+        await voice._turn(call, CHILD, LOUD(600))
+        brain.go_on.set()
+        await first
+        assert voice._rest
+        await voice._turn(call, ADULT, LOUD(600))
+        assert brain.others == [False, True, True]  # asked anew, not read on
+
+    run(go())
+
+
+@pytest.mark.parametrize("asked_alone", [True, False])
+def test_what_came_of_a_request_made_alone_waits_until_they_are_alone_again(asked_alone):
+    async def go() -> list[str]:
+        call, tts = _CallTransport(), StubSynthesizer()
+        voice = VoiceCore(transcriber=StubTranscriber("dim the hall", "hello", "hello"), synthesizer=tts, brain=_ListenerBrain("The hall is dim."))
+        state = _SpeakerState()
+        state.active_gen = 1
+        state.superseded.add(1)  # talked over while it was being done
+        call.roster_of = [ADULT] if asked_alone else [ADULT, CHILD]
+        await voice._turn(call, ADULT, LOUD(600), state=state, gen=1)
+        assert tts.said == []
+        voice._brain = _ListenerBrain("Hi.")
+        for roster in ([ADULT, CHILD], [ADULT]):
+            call.roster_of = roster
+            await voice._turn(call, ADULT, LOUD(600))
+        return tts.said
+
+    assert run(go()) == (["Hi.", "The hall is dim. Hi."] if asked_alone else ["The hall is dim. Hi.", "Hi."])

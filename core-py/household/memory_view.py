@@ -19,7 +19,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from typing import Any
 
-from household.decisions import is_heard_by_others
+from household.decisions import is_heard_by_others, is_judged_by_private_records
 from household.forget import repeats
 from onmysayso_memory.memory import Event, MemoryPolicy, Viewer
 from onmysayso_voice.speakerid.access import Cap, TurnAccess
@@ -242,6 +242,9 @@ class TurnMemoryView:
         self._session = session_id
         self._access = access
         self.others_listening = is_heard_by_others(access.reason)  # nothing private to the speaker is read out or repeated
+        # Who may not hear them now would alone: the core still compares what they say with their private records.
+        self._judges_private = is_judged_by_private_records(access.reason) or (own_only and self.others_listening)
+        self._in_core = False
         self._no_store = no_store
         self._guest = guest
         self._open_items_fn = open_items_fn
@@ -250,6 +253,7 @@ class TurnMemoryView:
         # Tool implementations may request a local view on private turns. Both the capability and the model gate apply.
         return replace(viewer, local=viewer.local and self._allow_private_reads and (
             self._access.allows(Cap.READ_PRIVATE_MEMORY) or viewer.profile == self._private_reader
+            or (self._in_core and self._judges_private)
         ))
 
     def disallow_private_reads(self) -> None:
@@ -258,13 +262,14 @@ class TurnMemoryView:
 
     @contextmanager
     def allow_core_private(self) -> Iterator[None]:
-        """Temporarily lift the model read cap for core-internal actions."""
-        prev = self._allow_private_reads
-        self._allow_private_reads = True
+        """Temporarily lift the model read cap for core-internal actions. With others listening what is found here may only
+        decide something (whether the turn is private), never be shown or said."""
+        prev = self._allow_private_reads, self._in_core
+        self._allow_private_reads = self._in_core = True
         try:
             yield
         finally:
-            self._allow_private_reads = prev
+            self._allow_private_reads, self._in_core = prev
 
     def mark_private(self) -> None:
         """This turn turned out to hold private context after the view was built."""

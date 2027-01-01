@@ -561,7 +561,7 @@ def test_voice_core_uses_gate_decision_kind_and_exempts_engaged_and_held_go_on()
         assert "turn_source" not in seen[-1]
         # Held "go on" falling through because of caps check omits turn_source too.
         from onmysayso_voice.speakerid.access import Cap
-        core._rest[a.identity] = ("rest of reply", time.monotonic() + 60.0, False, Cap.LOCKS)
+        core._rest[a.identity] = ("rest of reply", time.monotonic() + 60.0, False, Cap.LOCKS, True)
         await core._turn_body(t, a, b"\x00\x00", None, 0.0, {}, (), [], heard_text="go on")
         assert "turn_source" not in seen[-1]
 

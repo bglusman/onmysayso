@@ -314,7 +314,7 @@ async def test_p2_3_untold_result_restored_when_superseded_without_stream() -> N
         guard_s=0,
         stream_first_sentence=False,
     )
-    core._untold[sp.identity] = [("I couldn't turn off the oven.", Cap.DEVICE_CONTROL, core._clock() + 60)]
+    core._untold[sp.identity] = [("I couldn't turn off the oven.", Cap.DEVICE_CONTROL, core._clock() + 60, True)]
 
     # Turn 1 calls with_untold (removing the entry), then gets superseded while waiting for _floor -> MUST restore.
     st1 = _SpeakerState(active_gen=1)
@@ -388,7 +388,7 @@ async def test_p2_3_untold_result_stream_mode_restored_on_cancel_and_not_doubled
         stream_first_sentence=True,
         wait_sign_s=0,
     )
-    core_a._untold[sp.identity] = [("I couldn't turn off the oven.", Cap.DEVICE_CONTROL, core_a._clock() + 60)]
+    core_a._untold[sp.identity] = [("I couldn't turn off the oven.", Cap.DEVICE_CONTROL, core_a._clock() + 60, True)]
     st_a = _SpeakerState(active_gen=1)
     st_a.superseded.add(1)
     with pytest.raises(asyncio.CancelledError):
@@ -427,7 +427,7 @@ async def test_p2_3_untold_result_stream_mode_restored_on_cancel_and_not_doubled
         stream_first_sentence=True,
         wait_sign_s=0,
     )
-    core_b._untold[sp.identity] = [("I couldn't turn off the oven.", Cap.DEVICE_CONTROL, core_b._clock() + 60)]
+    core_b._untold[sp.identity] = [("I couldn't turn off the oven.", Cap.DEVICE_CONTROL, core_b._clock() + 60, True)]
     st_b = _SpeakerState(active_gen=1)
     heard = await core_b._turn_body(
         FakeTransport(), sp, b"", None, core_b._clock(), {}, (), [],

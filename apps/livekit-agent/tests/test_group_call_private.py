@@ -14,7 +14,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from core_fixture import GW_DEVICE_ID, GW_TOKEN, CoreProcess, sha256_hex, utterance_pcm, wait_until
+from core_fixture import GW_DEVICE_ID, GW_TOKEN, CoreProcess, FakeLLM, sha256_hex, utterance_pcm, wait_until
 from lkhelpers import FakeRoom, FakeSource, FakeStream, audio, participant
 from onmysayso_client.core_brain import CoreBrain
 from onmysayso_voice.speakerid.livekit import ParticipantDirectory
@@ -166,3 +166,70 @@ async def test_forget_does_not_read_out_an_answer_given_while_alone(core: CorePr
         assert diary in await call.says(TEEN_2, "what was I planning")
         call.joins(BOB)
         assert diary not in await call.says(TEEN_2, "forget about the kite")
+
+
+async def _stored(core: CoreProcess, words: str) -> set[str]:
+    """For whom a sentence and the answer that repeats it are kept."""
+    def rows() -> set[str]:
+        with sqlite3.connect(core.tmp_path / "core_state" / "memory.sqlite") as db:
+            return {v for v, in db.execute("SELECT visibility FROM events WHERE session_id != 'earlier' AND text LIKE ?", (f"%{words}%",))}
+
+    await wait_until(lambda: bool(rows()))
+    return rows()
+
+
+@pytest.mark.parametrize("asker", [ALICE, TEEN])
+async def test_words_about_a_private_matter_stay_private_in_a_group_call(core: CoreProcess, asker: str) -> None:
+    """The private record is not read out or shown to the model, but it still tells that these words are about it."""
+    moved = "the clinic moved my visit to Tuesday"
+    core.llm.calls.append(("what moved", "memory_search", {"query": "Tuesday", "scope": "household"}))
+    async with group_call(core) as call:
+        call.joins(asker)
+        call.joins(BOB, microphone=False)
+        assert SECRET not in await call.says(asker, moved)
+        assert core.llm.requests and SECRET not in json.dumps(core.llm.requests)
+        assert "web_search" not in core.llm.requests[-1]["tools"]  # nor do they leave the house
+        assert await _stored(core, moved) == {"person"}
+    async with group_call(core) as call:
+        call.joins(BOB)
+        assert "Tuesday" not in await call.says(BOB, "what moved")
+
+
+async def test_other_words_in_a_group_call_are_for_the_household_as_before(core: CoreProcess) -> None:
+    async with group_call(core) as call:
+        call.joins(ALICE)
+        call.joins(BOB, microphone=False)
+        await call.says(ALICE, "the bananas are ripe")
+        assert "web_search" in core.llm.requests[-1]["tools"]
+        assert await _stored(core, "the bananas are ripe") == {"household"}
+
+
+async def test_what_goes_on_about_a_private_matter_once_somebody_joined_stays_private(core: CoreProcess) -> None:
+    async with group_call(core) as call:
+        call.joins(ALICE)
+        assert SECRET in await call.says(ALICE, "search memory for clinic")
+        call.joins(BOB)
+        await call.says(ALICE, "it was moved to Tuesday")  # no word of it names the matter
+        assert await _stored(core, "it was moved to Tuesday") == {"person"}
+
+
+@pytest.mark.parametrize("company", [False, True])
+async def test_a_hosted_model_gets_no_private_record_alone_or_in_company(tmp_path: Path, company: bool) -> None:
+    """A hosted model answers as before: the core does not look at private records for it, and keeps the words for the household."""
+    hosted = FakeLLM()
+    proc = CoreProcess(tmp_path, hosted={"url": hosted.url, "model": "stub-hosted", "prefer": True}, devices=[{
+        "device_id": GW_DEVICE_ID, "token_sha256": sha256_hex(GW_TOKEN), "user": None, "ceiling": "unknown", "gateway": True,
+        "attested_accounts": {ALICE: {"person": "Alice", "ceiling": "adult", "caps": "all"}}}])
+    proc.start()
+    try:
+        _remembered(proc, "Alice", SECRET, "person")
+        async with group_call(proc) as call:
+            call.joins(ALICE)
+            if company:
+                call.joins(BOB, microphone=False)
+            await call.says(ALICE, "the clinic moved my visit to Tuesday")
+            assert hosted.requests and not proc.llm.requests and SECRET not in json.dumps(hosted.requests)
+            assert await _stored(proc, "the clinic moved my visit to Tuesday") == {"household"}
+    finally:
+        proc.stop()
+        hosted.stop()

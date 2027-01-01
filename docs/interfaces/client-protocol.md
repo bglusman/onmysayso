@@ -139,7 +139,8 @@ client                                   server
   outside the house and a guest get no names. A `voice` block that the server does not understand is left out; the turn goes on.
   `others_listening: true` says that somebody else in the call hears the reply, too. For that turn the `turn_access` policy decision
   by default takes away what is private to the speaker: their private memory is not read, `forget` does not read it out, and what was said
-  while they were alone is not repeated to the model. What the speaker may do is unchanged. A call sends it for each turn; a room at home,
+  while they were alone is not repeated to the model. What they say is still compared with their private memory, unseen: words about a
+  private matter are kept for them alone, as when they are alone. What the speaker may do is unchanged. A call sends it for each turn; a room at home,
   where everybody present is trusted, does not.
 - `listening_mode`, `reply_max_words`, `turn_source`, `spoken_question`, `playing`: optional, additive, gateway voice clients. `listening_mode` is `always | wake_word`,
   the mode the call is in **now**; the server tells the model, so it never has to guess, and `set_listening_mode` asked

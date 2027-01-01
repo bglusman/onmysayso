@@ -130,7 +130,9 @@ class ForgetRequest:
         # Core-internal lookup uses the person's own read capability (enforced by TurnMemoryView._viewer),
         # only when the turn is NOT hosted (brain.py sets allow_core_private_lookup = not use_hosted).
         local = ctx.private or ctx.person_visibility or bool(getattr(ctx.memory, "allow_core_private_lookup", False))
-        core_ctx = getattr(ctx.memory, "allow_core_private", nullcontext)
+        others = bool(getattr(ctx.memory, "others_listening", False))
+        # What is found is read out, so with others listening it is looked up without the private records.
+        core_ctx = nullcontext if others else getattr(ctx.memory, "allow_core_private", nullcontext)
         try:
             with core_ctx():
                 found = ctx.memory.search(what, Viewer(ctx.user, local=local, guest=ctx.guest), scope="person", limit=50, strict=True)
@@ -144,7 +146,6 @@ class ForgetRequest:
             self.touched_private = True
         own = [e for e in found if e.said_by == ctx.user]
         texts = closest(what, own)
-        others = bool(getattr(ctx.memory, "others_listening", False))
         # Recent turns and marks say again what was said alone, and nothing tells which of it is private.
         extra = self._find_extra(ctx.user, what) if self._find_extra is not None and not others else []
         # Words only in a mark (its note) are a find of their own where memory has none, and are read out like one.

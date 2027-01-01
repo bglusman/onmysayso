@@ -25,6 +25,7 @@ LOWERED_TO_TEEN = "gateway_limit"
 LOWERED_TO_RESTRICTED = "gateway_restricted"  # the voice may well not be the account holder's
 
 OTHERS_LISTENING = "others_listening"  # the speaker's own account and rights, in a call where others hear the reply
+OTHERS_LISTENING_TO_READER = "others_listening_to_reader"  # the same, for somebody who alone would hear their private memory
 PLAYING_UNRECOGNIZED = "playing_unrecognized"  # a source plays here and nobody we know spoke: it may be the television
 
 T = TypeVar("T")
@@ -322,7 +323,13 @@ def is_lowered_adult(reason: str) -> bool:
 
 def is_heard_by_others(reason: str) -> bool:
     """Others in the call hear the reply: what is private to the speaker is not read out, all else stays as it is."""
-    return reason == OTHERS_LISTENING
+    return reason in (OTHERS_LISTENING, OTHERS_LISTENING_TO_READER)
+
+
+def is_judged_by_private_records(reason: str) -> bool:
+    """What the speaker says is compared with their private records, which are not shown: it may be about the same matter,
+    and is then as private as it is when they say it alone."""
+    return reason == OTHERS_LISTENING_TO_READER
 
 
 def is_lowered(reason: str) -> bool:
@@ -475,9 +482,10 @@ def _gateway_access(
                 if prof in (ProfileName.ADULT, ProfileName.TEEN, ProfileName.HOUSEHOLD):
                     prof, reason = ProfileName.CHILD, LOWERED_TO_RESTRICTED
             if others_listening:  # as on a shared speaker; what the speaker may do is not touched
-                caps &= ~Cap.READ_PRIVATE_MEMORY
                 if not is_lowered(reason):  # a lowered turn reads nothing private anyway
-                    reason = OTHERS_LISTENING
+                    reads = Cap.READ_PRIVATE_MEMORY in caps or prof == ProfileName.TEEN
+                    reason = OTHERS_LISTENING_TO_READER if reads else OTHERS_LISTENING
+                caps &= ~Cap.READ_PRIVATE_MEMORY
             restricted = limit == "restricted" or prof in (ProfileName.CHILD, ProfileName.UNKNOWN)
             dp = DeviceProfile.CHILD if restricted else DeviceProfile.SHARED
             if prof == ProfileName.TEEN:
