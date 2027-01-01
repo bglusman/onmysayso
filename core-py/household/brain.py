@@ -1869,7 +1869,9 @@ class HouseholdAgent(Agent):
                     turn_log.core_private_reply = True
                     if (mp := getattr(self.memory, "mark_private", None)) is not None:
                         mp()
-                if _direct_skill(c["name"]) is not None and not out.startswith("refused"):  # the model is told a refusal
+                # A call to a skill that was not offered is a refusal the model is told; an offered one's own refusal is said as it is.
+                if _direct_skill(c["name"]) is not None and (not out.startswith("refused") or any(
+                        (t.get("function") or t).get("name") == c["name"] for t in tools)):
                     called_direct.add(c["name"])
                     direct_outs.append((c["name"], out))
                 if c["name"] == "recipe" and cursors is not None and not out.startswith(("refused", "error: unknown")):
