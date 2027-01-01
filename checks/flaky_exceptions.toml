@@ -1,0 +1,10 @@
+# Explicit exceptions for tests that cannot be repeated across the full flaky cycle.
+# Each [[exception]] entry requires:
+#   - pattern: repo-relative folder prefix ending with "/", repo-relative file path,
+#              base selector ("path.py::test_name" or "path.py::Class::test_name"),
+#              or exact nodeid.
+#   - reason:  plain-language explanation printed by checks/flaky.py whenever matched.
+
+[[exception]]
+pattern = "apps/household-admin/tests/browser/"
+reason = "Needs Playwright browsers installed (covered by the admin-browser CI job in Chromium, Firefox, and WebKit)."

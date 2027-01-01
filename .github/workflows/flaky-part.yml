@@ -1,0 +1,61 @@
+name: flaky-part
+
+# Reusable job for one round shard of the flaky-new gate, called by ci.yml.
+# Kept in a local workflow so each shard returns its JSON report via job outputs with no unpinned action.
+on:
+  workflow_call:
+    inputs:
+      part:
+        required: true
+        type: string
+      plan:
+        required: true
+        type: string
+    outputs:
+      report:
+        description: JSON round report for this flaky part
+        value: ${{ jobs.run.outputs.report }}
+
+permissions:
+  contents: read
+
+env:
+  PYTHON_VERSION: "3.12"  # as in ci.yml: a called workflow does not see the caller's env
+
+jobs:
+  run:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      report: ${{ steps.run.outputs.report }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - id: pin
+        run: |
+          . scripts/uv-pin.env
+          printf 'uv=%s\n' "$UV_PIN" >> "$GITHUB_OUTPUT"
+      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        with:
+          version: ${{ steps.pin.outputs.uv }}
+          python-version: ${{ env.PYTHON_VERSION }}
+          enable-cache: false
+      # node: tests of the web page's JavaScript.
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "26"
+      - id: run
+        env:
+          PART: ${{ inputs.part }}
+          PLAN_JSON: ${{ inputs.plan }}
+        run: |
+          printf '%s\n' "$PLAN_JSON" > "$RUNNER_TEMP/flaky-plan.json"
+          if python3 -c 'import json, sys; p = json.load(open(sys.argv[1])); sys.exit(0 if p.get("expected_nodeids") and not p.get("errors") else 1)' "$RUNNER_TEMP/flaky-plan.json"; then
+            uv sync --locked --quiet
+            uv run python -m checks.flaky part "$PART" --plan "$RUNNER_TEMP/flaky-plan.json" --out "$RUNNER_TEMP/flaky-part.json" --budget 300
+          else
+            python3 -m checks.flaky part "$PART" --plan "$RUNNER_TEMP/flaky-plan.json" --out "$RUNNER_TEMP/flaky-part.json" --budget 300
+          fi
+          printf 'report=%s\n' "$(cat "$RUNNER_TEMP/flaky-part.json")" >> "$GITHUB_OUTPUT"

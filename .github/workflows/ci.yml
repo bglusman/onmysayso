@@ -18,6 +18,7 @@ env:
   PYTHON_VERSION: "3.12"
   UV_VERSION: "0.14.0"
   PYTEST_PARTS: "8"
+  FLAKY_PARTS: "4"
   # gitleaks: latest release as of 2026-12-08 (v8.30.1, 2026-03-21); sha256 from its checksums.txt.
   GITLEAKS_VERSION: "8.30.1"
   GITLEAKS_SHA256: "551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb"  # linux_x64
@@ -209,11 +210,14 @@ jobs:
           path: traces/
           retention-days: 7
 
-  # Help against new flaky tests on pull requests (~6 min budget). No retry, no allowed-to-fail list.
-  flaky:
-    name: flaky (changed tests)
+  # Every new or changed test must pass required rounds covering every flaky kind, split across 4 parallel parts.
+  # No retry, no allowed-to-fail list; explicit exceptions live in checks/flaky_exceptions.toml.
+  flaky-plan:
+    name: flaky plan
     runs-on: ubuntu-latest
-    timeout-minutes: 8
+    timeout-minutes: 10
+    outputs:
+      plan: ${{ steps.plan.outputs.plan }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -224,22 +228,48 @@ jobs:
           version: ${{ env.UV_VERSION }}
           python-version: ${{ env.PYTHON_VERSION }}
           enable-cache: false
-      # node: tests of the web page's JavaScript.
-      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
-        with:
-          node-version: "26"
-      - name: Repeat changed test files under varied conditions
-        if: github.event_name == 'pull_request'
+      - name: Select new and changed tests
+        id: plan
         env:
+          EVENT: ${{ github.event_name }}
           BASE: ${{ github.event.pull_request.base.sha }}
-        run: ./scripts/check --flaky --base "$BASE" --budget 300
-      - name: Non-PR note
-        if: github.event_name != 'pull_request'
-        run: echo "flaky check runs on pull requests; nightly-flaky.yml runs the full suite on main"
+          FLAKY_PARTS: ${{ env.FLAKY_PARTS }}
+        run: |
+          if [ "$EVENT" = "pull_request" ]; then
+            uv sync --locked --quiet
+            uv run python -m checks.flaky plan --base "$BASE" --parts "$FLAKY_PARTS" --out "$RUNNER_TEMP/flaky-plan.json"
+          else
+            python3 -m checks.flaky plan --empty --parts "$FLAKY_PARTS" --out "$RUNNER_TEMP/flaky-plan.json"
+          fi
+          printf 'plan=%s\n' "$(cat "$RUNNER_TEMP/flaky-plan.json")" >> "$GITHUB_OUTPUT"
+
+  flaky-1:
+    name: flaky (1/4)
+    needs: [flaky-plan]
+    uses: ./.github/workflows/flaky-part.yml
+    with: { part: "1/4", plan: "${{ needs.flaky-plan.outputs.plan }}" }
+
+  flaky-2:
+    name: flaky (2/4)
+    needs: [flaky-plan]
+    uses: ./.github/workflows/flaky-part.yml
+    with: { part: "2/4", plan: "${{ needs.flaky-plan.outputs.plan }}" }
+
+  flaky-3:
+    name: flaky (3/4)
+    needs: [flaky-plan]
+    uses: ./.github/workflows/flaky-part.yml
+    with: { part: "3/4", plan: "${{ needs.flaky-plan.outputs.plan }}" }
+
+  flaky-4:
+    name: flaky (4/4)
+    needs: [flaky-plan]
+    uses: ./.github/workflows/flaky-part.yml
+    with: { part: "4/4", plan: "${{ needs.flaky-plan.outputs.plan }}" }
 
   # Closing gate required by branch protection (exact name: check). Always runs so a skipped or cancelled part fails here.
   check:
-    needs: [checks, pytest-count, pytest-1, pytest-2, pytest-3, pytest-4, pytest-5, pytest-6, pytest-7, pytest-8, core, rest, admin-browser, flaky]
+    needs: [checks, pytest-count, pytest-1, pytest-2, pytest-3, pytest-4, pytest-5, pytest-6, pytest-7, pytest-8, core, rest, admin-browser, flaky-plan, flaky-1, flaky-2, flaky-3, flaky-4]
     if: always()
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -265,7 +295,11 @@ jobs:
           R_core: ${{ needs.core.result }}
           R_rest: ${{ needs.rest.result }}
           R_admin_browser: ${{ needs.admin-browser.result }}
-          R_flaky: ${{ needs.flaky.result }}
+          R_flaky_plan: ${{ needs.flaky-plan.result }}
+          R_flaky_1: ${{ needs.flaky-1.result }}
+          R_flaky_2: ${{ needs.flaky-2.result }}
+          R_flaky_3: ${{ needs.flaky-3.result }}
+          R_flaky_4: ${{ needs.flaky-4.result }}
         run: |
           python3 -c '
           import json, os, subprocess, sys
@@ -298,6 +332,29 @@ jobs:
               p.write_text(os.environ[f"COUNT_PART_{i}"], encoding="utf-8")
               parts.append(str(p))
           sys.exit(subprocess.call([sys.executable, "-m", "checks.pytest_parts", "verify", "--full", str(tmp / "full.json"), "--parts", str(n), *parts]))
+          '
+      - name: Every selected flaky test completed required rounds
+        env:
+          FLAKY_PARTS: ${{ env.FLAKY_PARTS }}
+          FLAKY_PLAN: ${{ needs.flaky-plan.outputs.plan }}
+          FLAKY_REPORT_1: ${{ needs.flaky-1.outputs.report }}
+          FLAKY_REPORT_2: ${{ needs.flaky-2.outputs.report }}
+          FLAKY_REPORT_3: ${{ needs.flaky-3.outputs.report }}
+          FLAKY_REPORT_4: ${{ needs.flaky-4.outputs.report }}
+        run: |
+          python3 -c '
+          import os, pathlib, subprocess, sys
+          n = int(os.environ["FLAKY_PARTS"])
+          tmp = pathlib.Path(os.environ["RUNNER_TEMP"]) / "flaky-reports"
+          tmp.mkdir(parents=True, exist_ok=True)
+          plan = tmp / "plan.json"
+          plan.write_text(os.environ["FLAKY_PLAN"], encoding="utf-8")
+          parts = []
+          for i in range(1, n + 1):
+              p = tmp / f"part-{i}.json"
+              p.write_text(os.environ[f"FLAKY_REPORT_{i}"], encoding="utf-8")
+              parts.append(str(p))
+          sys.exit(subprocess.call([sys.executable, "-m", "checks.flaky", "verify", "--plan", str(plan), "--parts", str(n), *parts]))
           '
       - name: Direct push to main detection
         if: success() && github.event_name == 'push' && github.ref == 'refs/heads/main' && !github.event.created
