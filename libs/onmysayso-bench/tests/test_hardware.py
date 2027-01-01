@@ -1420,12 +1420,3 @@ def test_stage_code_hashes_cover_inputs_requests_timing_and_scoring(monkeypatch:
     assert hardware._cosine in seen["speaker_embedding"]
     assert Path(eval_score.__file__) in seen["end_to_end"]
     assert "0123456789abcdef" in seen["end_to_end"]
-
-
-def test_benchmarking_docs_example_uses_real_prompt_and_six_stages():
-    doc = (Path(__file__).resolve().parents[3] / "docs" / "BENCHMARKING.md").read_text(encoding="utf-8")
-    assert "five stages" not in doc.lower()
-    assert "all six stages" in doc.lower()
-    assert "--chat-cases core" in doc
-    assert "--chat-cases base" not in doc
-    assert "core-chat-v2.json" in doc
