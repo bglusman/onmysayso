@@ -152,7 +152,7 @@ class ForgetRequest:
         if not merged and unsure:
             # Said whether or not there is a private one: it must not tell.
             return Untried(f"Nothing matched {what!r}. Private notes were not searched, because it is not certain whose voice this is.",
-                           "I couldn't tell whose voice that was, so I didn't look through private notes, and I found nothing else like that to forget")
+                           "I couldn't tell whose voice that was, so I didn't look through private notes, and I found nothing else like that")
         if not merged:
             return Untried(f"Nothing matched {what!r}.", "I found nothing like that to forget", among="I found nothing to forget for {n} of those",
                            name=what, named=f"I found nothing about {what} to forget")
