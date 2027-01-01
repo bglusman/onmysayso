@@ -153,3 +153,41 @@ def test_reply_probe_repeats_and_reports_p95(monkeypatch):
     monkeypatch.setattr(local_bench, "chat", lambda *_a, **_k: {"ttft_ms": 5.0, "completion_tokens": 20})
     out = local_bench.reply_probe("http://x", "m", "off", {}, runs=4)
     assert out["reply_runs"] == 4 and out["reply_total_ms_p95"] is not None
+
+
+def test_stream_metrics_decode_tps_credibility_boundaries():
+    # Just below token limit (7 < 8) -> None; at limit (8) -> value.
+    ev_7 = [(0.0, _d(content="a")), (0.2, _d(content="b")), (0.2, {"choices": [], "usage": {"completion_tokens": 7}})]
+    ev_8 = [(0.0, _d(content="a")), (0.2, _d(content="b")), (0.2, {"choices": [], "usage": {"completion_tokens": 8}})]
+    assert stream_metrics(ev_7, t0=0.0)["decode_tps"] is None
+    assert stream_metrics(ev_8, t0=0.0)["decode_tps"] == 35.0
+
+    # Just below span limit (0.049 < 0.05) -> None; at limit (0.05) -> value.
+    ev_fast = [(0.0, _d(content="a")), (0.049, _d(content="b")), (0.049, {"choices": [], "usage": {"completion_tokens": 11}})]
+    ev_ok = [(0.0, _d(content="a")), (0.05, _d(content="b")), (0.05, {"choices": [], "usage": {"completion_tokens": 11}})]
+    assert stream_metrics(ev_fast, t0=0.0)["decode_tps"] is None
+    assert stream_metrics(ev_ok, t0=0.0)["decode_tps"] == 200.0
+
+
+def test_stream_metrics_treats_error_object_in_200_stream_as_error():
+    import pytest
+
+    from onmysayso_bench import local_bench
+
+    ev = [(0.1, _d(content="hi")), (0.2, {"error": {"message": "secret server error", "code": 500}})]
+    with pytest.raises(ValueError, match="stream_error"):
+        stream_metrics(ev, t0=0.0)
+
+    # Through local_bench.run, an error object in a 200 stream counts in errors (not correct/missed).
+    def bad_chat(*_a, **_k):
+        return stream_metrics(ev, t0=0.0)
+
+    orig_chat = local_bench.chat
+    local_bench.chat = bad_chat  # type: ignore[assignment]
+    try:
+        out = local_bench.run("http://x", "m", "off", 64, {}, convos={"c": [("t1", "hi", [None])]})
+    finally:
+        local_bench.chat = orig_chat
+    assert out["errors"] == 1
+    assert out["correct_rate"] == 0.0
+    assert "secret server error" not in str(out["error_samples"])

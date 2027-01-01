@@ -52,15 +52,24 @@ def openai_tools(decls: list[dict] = TOOL_DECLS) -> list[dict]:
     return [{"type": "function", "function": d} for group in decls for d in group["function_declarations"]]
 
 
+MIN_DECODE_TOKENS = 8
+MIN_DECODE_SPAN_S = 0.05
+
+
 def stream_metrics(events: Iterable[tuple[float, dict]], t0: float) -> dict[str, Any]:
     """Fold (timestamp, SSE chunk) pairs into timing, text, reasoning and tool calls.
 
     TTFT counts the first visible content, reasoning or tool-call delta. Decode tok/s uses the server's
-    usage.completion_tokens when present, else the number of deltas, over first-to-last delta time."""
+    usage.completion_tokens when present, else the number of deltas, over first-to-last delta time, and is
+    omitted (``None``) when too few tokens or too short a span make the estimate unreliable."""
     first = last = None
     n_deltas, text, reasoning, usage = 0, [], [], None
     calls: dict[int, dict] = {}
     for ts, ch in events:
+        if not isinstance(ch, dict):
+            raise ValueError("stream_error")
+        if ch.get("error"):
+            raise ValueError("stream_error")
         if ch.get("usage"):
             usage = ch["usage"]
         for c in ch.get("choices") or []:
@@ -82,10 +91,11 @@ def stream_metrics(events: Iterable[tuple[float, dict]], t0: float) -> dict[str,
                 slot["arguments"] += fn.get("arguments") or ""
     toks = (usage or {}).get("completion_tokens") or n_deltas
     span = (last - first) if first is not None and last is not None else 0.0
+    credible = toks >= MIN_DECODE_TOKENS and span >= MIN_DECODE_SPAN_S
     return {
         "ttft_ms": None if first is None else round((first - t0) * 1000, 1),
         "completion_tokens": toks,
-        "decode_tps": round((toks - 1) / span, 1) if span > 0 and toks > 1 else None,
+        "decode_tps": round((toks - 1) / span, 1) if credible else None,
         "text": "".join(text),
         "reasoning_chars": len("".join(reasoning)),
         "tool_calls": [calls[i] for i in sorted(calls)],

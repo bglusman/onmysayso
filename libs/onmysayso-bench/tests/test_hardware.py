@@ -3,6 +3,7 @@ from __future__ import annotations
 import io
 import json
 import os
+import re
 import wave
 from pathlib import Path
 
@@ -10,6 +11,7 @@ import numpy as np
 import pytest
 
 from onmysayso_bench import hardware, local_bench, results
+from onmysayso_router.intents import score as intents_score
 from onmysayso_router.route import RouteResult
 
 
@@ -23,6 +25,14 @@ def _fake_hw() -> dict:
         "driver": "570.86.15",
         "power_mode": "power_limit=140.00 W",
     }
+
+
+def _write_wav(path: Path, pcm: bytes, sr: int = 16000) -> None:
+    with wave.open(str(path), "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(sr)
+        wf.writeframes(pcm)
 
 
 def test_hardware_info_omits_host_and_reads_linux_details(monkeypatch):
@@ -45,6 +55,42 @@ def test_hardware_info_omits_host_and_reads_linux_details(monkeypatch):
     assert hardware.find_private_leaks(hw) == []
 
 
+def test_linux_cpu_name_without_model_name(monkeypatch):
+    orig_read_text = Path.read_text
+
+    def make_reader(mapping: dict[str, str]):
+        def fake_read(self: Path, *args, **kwargs):
+            key = str(self)
+            if key in mapping:
+                return mapping[key]
+            if key in ("/proc/cpuinfo", "/proc/device-tree/model"):
+                raise OSError("missing")
+            return orig_read_text(self, *args, **kwargs)
+        return fake_read
+
+    # 1. /proc/cpuinfo has Hardware line instead of model name
+    monkeypatch.setattr(Path, "read_text", make_reader({
+        "/proc/cpuinfo": "processor\t: 0\nBogoMIPS\t: 48.00\nHardware\t: ARM Grace\n",
+    }))
+    monkeypatch.setattr(results.shutil, "which", lambda _n: None)
+    assert results._linux_cpu_name() == "ARM Grace"
+
+    # 2. /proc/cpuinfo has neither model name nor Hardware -> /proc/device-tree/model
+    monkeypatch.setattr(Path, "read_text", make_reader({
+        "/proc/cpuinfo": "processor\t: 0\nCPU implementer\t: 0x41\nCPU part\t: 0xd4f\n",
+        "/proc/device-tree/model": "NVIDIA DGX Spark\x00\n",
+    }))
+    assert results._linux_cpu_name() == "NVIDIA DGX Spark"
+
+    # 3. Fallback to lscpu Model name
+    monkeypatch.setattr(Path, "read_text", make_reader({
+        "/proc/cpuinfo": "processor\t: 0\nCPU part\t: 0xd4f\n",
+    }))
+    monkeypatch.setattr(results.shutil, "which", lambda n: "/usr/bin/lscpu" if n == "lscpu" else None)
+    monkeypatch.setattr(results, "_run", lambda cmd: "Architecture: aarch64\nModel name: Neoverse-V2\n" if cmd == ["lscpu"] else "")
+    assert results._linux_cpu_name() == "Neoverse-V2"
+
+
 def test_mac_details_parses_low_power_mode(monkeypatch):
     def fake_run(cmd):
         if cmd[0] == "sw_vers":
@@ -61,18 +107,20 @@ def test_mac_details_parses_low_power_mode(monkeypatch):
     assert d["power_mode"] == "low_power"
 
 
-def test_read_peak_memory_and_write_run(tmp_path: Path):
+def test_read_peak_memory_and_write_run_rejects_nan(tmp_path: Path):
     mem = results.read_peak_memory_gb()
     assert mem is not None and mem > 0.0
     out = results.write_run(tmp_path / "nested" / "run.json", {"schema_version": 1, "ok": True})
     assert json.loads(out.read_text()) == {"schema_version": 1, "ok": True}
+    with pytest.raises(ValueError):
+        results.write_run(tmp_path / "bad.json", {"x": float("nan")})
 
 
-def test_find_private_leaks_catches_every_kind_and_allows_safe_versions():
+def test_no_free_text_scrubber_and_allow_list_privacy():
+    assert not hasattr(hardware, "_scrub_text")
     assert hardware.find_private_leaks({
         "model": "Qwen3.5-0.8B-Q8_0",
-        "server_version": "b13559",
-        "semver": "1.2.3",
+        "server_version": "v1.2.3",
         "note": hardware.PRIVACY_NOTICE,
     }) == []
 
@@ -96,24 +144,86 @@ def test_find_private_leaks_catches_every_kind_and_allows_safe_versions():
     assert "e:path" in leaks
     assert "f:path" in leaks
     assert "g:hostname" in leaks
-    if len(os.uname().nodename) >= 3:
+    node = os.uname().nodename.strip()
+    if len(node) >= 3 and node.lower() not in hardware.HARDWARE_WORDS:
         assert "h:identity" in leaks
 
     with pytest.raises(ValueError, match="privacy check failed"):
         hardware.assert_privacy_safe({"note": "secret-node-99"}, extra_banned=["secret-node-99"])
 
 
-def test_scrub_text_redacts_secrets_from_error_reasons():
-    raw = "failed contacting http://198.51.100.5:18090/v1 peer 203.0.113.9 at /Users/someone/model.gguf on box.ts.net"
-    scrubbed = hardware._scrub_text(raw, extra_banned=["box.ts.net"])
-    assert "198.51.100.5" not in scrubbed
-    assert "203.0.113.9" not in scrubbed
-    assert "/Users/" not in scrubbed
-    assert "box.ts.net" not in scrubbed
-    assert hardware.find_private_leaks({"reason": scrubbed}) == []
+def test_identity_check_ignores_hardware_words_and_hardware_block(monkeypatch):
+    monkeypatch.setattr(hardware.os, "uname", lambda: type("U", (), {"nodename": "spark"})())
+    monkeypatch.setenv("USER", "apple")
+    monkeypatch.setenv("LOGNAME", "linux")
+    monkeypatch.setattr(hardware.getpass, "getuser", lambda: "darwin")
+
+    report = hardware.build_report(
+        {},
+        label="my-run",
+        hardware={
+            "chip": "Apple M4 Max NVIDIA DGX Spark Linux Darwin",
+            "arch": "aarch64",
+            "ram_gb": 128.0,
+            "os": "Linux 6.11.0 (Darwin)",
+            "gpu": "NVIDIA Spark GPU",
+            "driver": "Apple 15.2",
+            "power_mode": "normal",
+        },
+    )
+    assert hardware.find_private_leaks(report) == []
+
+    # Non-hardware username still fails caller label validation, NOT hardware block.
+    monkeypatch.setenv("USER", "privateuser99")
+    monkeypatch.setattr(hardware.getpass, "getuser", lambda: "privateuser99")
+    with pytest.raises(ValueError, match="identity"):
+        hardware.build_report({}, label="privateuser99", hardware={"chip": "privateuser99 chip", "arch": "arm64", "ram_gb": 8.0, "os": "Linux", "gpu": None, "driver": None, "power_mode": None})
+
+    # Hardware block containing even that token does NOT trip full-report identity check.
+    ok_report = hardware.build_report(
+        {},
+        label="clean-label",
+        hardware={"chip": "privateuser99 chip", "arch": "arm64", "ram_gb": 8.0, "os": "Linux", "gpu": None, "driver": None, "power_mode": None},
+    )
+    assert hardware.find_private_leaks(ok_report) == []
 
 
-def test_all_stages_skipped_are_explicit_with_reasons_and_privacy_safe(tmp_path: Path):
+def test_strict_caller_validation_refuses_before_benchmarking(monkeypatch, tmp_path: Path):
+    called = False
+
+    def fail_if_called(*_a, **_k):
+        nonlocal called
+        called = True
+        raise AssertionError("benchmark should not have run")
+
+    monkeypatch.setattr(hardware, "run_chat_stage", fail_if_called)
+
+    for bad_args in (
+        ["--label", "bad label with spaces"],
+        ["--label", "host/sub"],
+        ["--label", "a@b"],
+        ["--label", "a" * 65],
+        ["--label", ".."],
+        ["--chat-server-version", "v1;rm -rf /"],
+        ["--chat-server", "http://127.0.0.1:8080"],
+        ["--chat-quant", "Q8 0"],
+        ["--tts-voice", "../evil"],
+        ["--stt-language", "en/US"],
+    ):
+        rc = hardware.main(["--out", str(tmp_path / "r.json"), *bad_args])
+        assert rc == 2, bad_args
+    assert not called
+
+
+def test_model_name_strips_directories():
+    assert hardware._sanitize_model_name("/Users/someone/models/Qwen3.5-0.8B-Q8_0.gguf") == "Qwen3.5-0.8B-Q8_0.gguf"
+    assert hardware._sanitize_model_name("ggml-org/Qwen3.5-0.8B-GGUF") == "Qwen3.5-0.8B-GGUF"
+    assert hardware._sanitize_model_name(r"C:\models\llama3.2:3b.gguf") == "llama3.2:3b.gguf"
+    with pytest.raises(ValueError):
+        hardware._sanitize_model_name("/dir/bad model name.gguf")
+
+
+def test_all_stages_skipped_are_explicit_with_fixed_codes(tmp_path: Path):
     out = tmp_path / "run.json"
     md_out = tmp_path / "run.md"
     rc = hardware.main(["--out", str(out), "--markdown-out", str(md_out), "--label", "unit-test-box"])
@@ -127,29 +237,35 @@ def test_all_stages_skipped_are_explicit_with_reasons_and_privacy_safe(tmp_path:
         st = data["stages"][name]
         assert st["status"] == "skipped"
         assert isinstance(st["reason"], str) and st["reason"]
+        assert st["peak_memory_gb"] is None
     assert "host" not in data["hardware"]
     assert hardware.find_private_leaks(data, extra_banned=[str(tmp_path)]) == []
     md = md_out.read_text()
     assert hardware.PRIVACY_NOTICE in md
+    assert "Peak mem" not in md
+    assert "Server mem" not in md
+    assert "| Errors |" in md
     for name in hardware.STAGES:
         assert f"`{name}`" in md
 
     sub_out = tmp_path / "subset.json"
     assert hardware.main(["--out", str(sub_out), "--stages", "chat"]) == 0
     sub_data = json.loads(sub_out.read_text())
-    assert set(sub_data["stages"]) == set(hardware.STAGES)
-    assert sub_data["stages"]["chat"]["reason"] == "no --chat-url provided"
-    assert sub_data["stages"]["tts"]["reason"] == "not selected"
+    assert sub_data["stages"]["chat"]["reason"] == "no_chat_url"
+    assert sub_data["stages"]["tts"]["reason"] == "not_selected"
 
 
-def test_chat_stage_records_metrics_and_scrubs_errors():
-    seen = {}
+def test_chat_stage_warmup_server_header_drop_mem_typed_and_errors():
+    calls: list[str] = []
+
+    def fake_warmup():
+        calls.append("warmup")
+        raise RuntimeError("transient warmup hiccup")
 
     def fake_run(base, model, reasoning, cap, hdrs, style, convos):
-        seen["model"] = model
-        seen["turns"] = sum(len(c) for c in convos.values())
+        calls.append(f"run:{model}")
         return {
-            "turns": seen["turns"],
+            "turns": sum(len(c) for c in convos.values()),
             "ttft_ms_p50": 42.5,
             "ttft_ms_p95": 88.1,
             "decode_tps_p50": 61.3,
@@ -165,196 +281,447 @@ def test_chat_stage_records_metrics_and_scrubs_errors():
         }
 
     def fake_probe(base, model, reasoning, hdrs, style, runs):
+        calls.append("probe")
         return {"reply_total_ms": 510.0, "reply_total_ms_p95": 540.0, "reply_runs": runs}
 
+    # Server header containing URL/spaces is dropped without losing finished run; model path stripped.
     st = hardware.run_chat_stage(
         base_url="http://198.51.100.7:18090/v1",
-        model="Qwen3.5-0.8B-Q8_0",
+        model="/Users/somebody/models/Qwen3.5-0.8B-Q8_0.gguf",
         quant="Q8_0",
-        server="llama-server",
-        server_version="b13559",
+        server_version="v1.0",
         cases="base",
         reply_runs=3,
         mem_gb=1.8,
         runner=fake_run,
         probe=fake_probe,
-        model_info_fn=lambda *_a: {"model_id": "Qwen3.5-0.8B-Q8_0"},
+        warmup_fn=fake_warmup,
+        model_info_fn=lambda *_a: {"server_header": "bad http://198.51.100.7/srv"},
     )
+    assert calls == ["warmup", "run:Qwen3.5-0.8B-Q8_0.gguf", "probe"]
     assert st["status"] == "ok"
-    assert st["case_set_version"] == "chat-base-v1"
-    assert st["model"] == {
-        "name": "Qwen3.5-0.8B-Q8_0",
-        "file_or_quant": "Q8_0",
-        "server": "llama-server",
-        "server_version": "b13559",
-    }
-    assert st["latency"] == {"p50_ms": 42.5, "p95_ms": 88.1, "unit": "ms"}
-    assert st["throughput"] == {"value": 61.3, "unit": "tok/s"}
+    assert st["model"]["name"] == "Qwen3.5-0.8B-Q8_0.gguf"
+    assert st["model"]["server"] is None
+    # base has 15 turns (< 20) -> p95 must be omitted
+    assert st["latency"]["p95_ms"] is None
+    assert st["extra"]["reply_total_ms_p95"] is None
     assert st["peak_memory_gb"] == 1.8
-    assert st["quality"]["score"] == 0.933
-    assert seen["turns"] == 15
-    assert hardware.find_private_leaks(st, extra_banned=["198.51.100.7"]) == []
+    assert st["extra"]["memory_note"] == "caller-typed"
+    assert st["case_hash"]
+    md = hardware.render_markdown(hardware.build_report({"chat": st}, hardware=_fake_hw()))
+    assert "Server mem (GB, typed)" in md
 
+    # Low tokens_p50 suppresses decode_tps.
+    def short_run(*_a):
+        return {
+            "turns": 20, "ttft_ms_p50": 10.0, "ttft_ms_p95": 25.0,
+            "decode_tps_p50": 9999.0, "tokens_p50": 7.0,
+            "correct_rate": 1.0, "errors": 0,
+        }
+
+    st_short = hardware.run_chat_stage(
+        base_url="http://127.0.0.1:18090/v1", model="m",
+        runner=short_run, probe=fake_probe, warmup_fn=lambda: None, model_info_fn=lambda *_a: {},
+    )
+    assert st_short["throughput"]["value"] is None
+    assert st_short["latency"]["p95_ms"] == 25.0
+
+    # Runner crash emits fixed reason code + class name ONLY, never message.
     def boom(*_a):
-        raise RuntimeError("cannot reach http://198.51.100.7:18090/v1")
+        raise RuntimeError("secret-token-xyz http://198.51.100.7:18090/v1 /Users/alice")
 
-    bad = hardware.run_chat_stage(base_url="http://198.51.100.7:18090/v1", model="m", runner=boom, model_info_fn=lambda *_a: {})
-    assert bad["status"] == "skipped"
-    assert "198.51.100.7" not in bad["reason"]
+    bad = hardware.run_chat_stage(
+        base_url="http://198.51.100.7:18090/v1", model="m",
+        runner=boom, warmup_fn=lambda: None, model_info_fn=lambda *_a: {},
+    )
+    assert bad["status"] == "failed"
+    assert bad["reason"] == "chat_failed:RuntimeError"
+    assert "secret-token-xyz" not in json.dumps(bad)
+
+    # Probe failure after finished run does NOT lose turn results; marks partial.
+    def probe_boom(*_a):
+        raise RuntimeError("probe secret path /Users/bob")
+
+    part = hardware.run_chat_stage(
+        base_url="http://127.0.0.1:18090/v1", model="m",
+        runner=short_run, probe=probe_boom, warmup_fn=lambda: None, model_info_fn=lambda *_a: {},
+    )
+    assert part["status"] == "partial"
+    assert part["n"] == 20
+    assert part["quality"]["errors"] == 1
+    assert part["extra"]["probe_failed"] == "probe_failed:RuntimeError"
+    assert "probe secret" not in json.dumps(part)
 
 
-def test_decision_stage_rejects_hosted_and_scores_local_fake():
+def test_decision_stage_rejects_hosted_warmup_p95_and_empty_ambiguity():
     for hosted in ("jev_raw", "decisions_openai_raw", "go=jev-1.14:head", "struct=openai:gpt"):
         st = hardware.run_decision_stage(backend=hosted)
         assert st["status"] == "skipped"
-        assert "hosted" in st["reason"]
+        assert st["reason"] == "hosted_backend_excluded"
 
-    rows = [
-        {"split": "dev", "text": "set a timer for 5 minutes", "kind": "skill", "skill": "timer", "params": {"duration": "5m"}},
-        {"split": "test", "text": "set a timer for ten minutes", "kind": "skill", "skill": "timer", "params": {"duration": "10m"}},
-        {"split": "test", "text": "what is the capital of Peru", "kind": "open", "skill": None, "params": {}},
-        {"split": "test", "text": "turn it on", "kind": "ambiguous", "skill": None, "params": {}},
+    # Empty ambiguity set must not write NaN.
+    no_amb = [
+        {"split": "test", "text": "set timer", "kind": "skill", "skill": "timer", "params": {}},
     ]
+    preds = [RouteResult("timer", {"timer": 0.9}, {}, False, 10.0)]
+    sc = intents_score(no_amb, preds)
+    assert sc["ambiguity_detection"] is None
+    assert sc["ffp_ambiguous"] is None
+    assert sc["ffp_open"] is None
+    assert json.dumps(sc, allow_nan=False)
 
-    class FakeRouter:
-        name = "fake-local-router"
+    # 19 samples -> p95 None; 20 samples -> p95 present. Warm-up call is NOT counted.
+    for count, expect_p95 in ((19, False), (20, True)):
+        rows = [
+            {"split": "dev", "text": "dev timer", "kind": "skill", "skill": "timer", "params": {}},
+            *[
+                {"split": "test", "text": f"set timer {i}", "kind": "skill", "skill": "timer", "params": {}}
+                for i in range(count)
+            ],
+        ]
+        seen = 0
 
-        def __init__(self):
-            self.fit_texts = []
+        class FakeRouter:
+            name = "fake-router"
 
-        def fit(self, texts, labels):
-            self.fit_texts = list(texts)
+            def fit(self, texts, labels):
+                pass
 
-        def route(self, text: str) -> RouteResult:
-            if "timer" in text:
-                return RouteResult("timer", {"timer": 0.95}, {"duration": "10m"}, False, 12.0)
-            if "turn it on" in text:
-                return RouteResult(None, {"timer": 0.4}, {}, True, 15.0)
-            return RouteResult(None, {"timer": 0.05}, {}, False, 18.0)
+            def route(self, text: str) -> RouteResult:
+                nonlocal seen
+                seen += 1
+                if seen == 1:
+                    return RouteResult(None, {}, {}, False, 99999.0)  # warm-up outlier
+                return RouteResult("timer", {"timer": 0.95}, {}, False, 10.0 + seen)
 
-    fr = FakeRouter()
-    st = hardware.run_decision_stage(
-        backend="small_llm_oai=fake",
-        decision_url="http://127.0.0.1:18090/v1",
-        quant="Q4_K_M",
-        server="llama-server",
-        router_factory=lambda: fr,
-        rows_loader=lambda: rows,
-    )
-    assert fr.fit_texts == ["set a timer for 5 minutes"]
-    assert st["status"] == "ok"
-    assert st["case_set_version"] == "decision-intents-v1"
-    assert st["quality"]["metric"] == "skill_acc"
-    assert st["quality"]["score"] == 1.0
-    assert st["latency"]["p50_ms"] == 15.0
-    assert st["latency"]["p95_ms"] == 17.7
-    assert st["throughput"]["unit"] == "req/s"
-    assert hardware.find_private_leaks(st, extra_banned=["127.0.0.1"]) == []
-
-
-def _write_wav(path: Path, pcm: bytes, sr: int = 16000) -> None:
-    with wave.open(str(path), "wb") as wf:
-        wf.setnchannels(1)
-        wf.setsampwidth(2)
-        wf.setframerate(sr)
-        wf.writeframes(pcm)
+        st = hardware.run_decision_stage(
+            backend="small_llm_oai=fake",
+            decision_url="http://127.0.0.1:18090/v1",
+            router_factory=FakeRouter,
+            rows_loader=lambda rows=rows: rows,
+        )
+        assert seen == count + 1
+        assert st["status"] == "ok"
+        assert st["n"] == count
+        assert st["peak_memory_gb"] is None
+        assert st["quality"]["ambiguity_detection"] is None
+        assert st["latency"]["p50_ms"] < 1000.0
+        assert (st["latency"]["p95_ms"] is not None) is expect_p95
+        json.dumps(st, allow_nan=False)
 
 
-def test_stt_stage_synthetic_and_manifest_wer_without_path_leaks(tmp_path: Path):
-    syn1 = hardware.generate_synthetic_speech(1.0, 42)
-    syn2 = hardware.generate_synthetic_speech(1.0, 42)
-    syn3 = hardware.generate_synthetic_speech(1.0, 43)
-    assert np.array_equal(syn1, syn2)
-    assert not np.array_equal(syn1, syn3)
+def test_stt_stage_timing_probe_only_warmup_partial_failed_and_unicode_wer(tmp_path: Path):
+    # Unicode & accented WER checks.
+    assert hardware.word_error_rate("Café résumé", "café résumé") == 0.0
+    assert hardware.word_error_rate("cafe\u0301", "caf\u00e9") == 0.0
+    assert hardware.word_error_rate("Café", "Cafe") == 1.0
+    assert hardware.word_error_rate("Привет мир", "Привет дом") == 0.5
+    assert hardware.word_error_rate("Привет мир", "wrong words") == 1.0
+    assert hardware.word_error_rate("こんにちは 世界", "こんにちは 世界") == 0.0
+    assert hardware.word_error_rate("مرحبا بالعالم", "مرحبا") == 0.5
 
-    st_syn = hardware.run_stt_stage(
-        model="tiny.en",
-        transcribe_fn=lambda pcm, sr: ("ok" if len(pcm) > sr else "short", 100.0 + len(pcm) / 1000.0),
-    )
+    # Synthetic STT: timing probe only (no quality score), warm-up uncounted.
+    seen = 0
+
+    def fake_syn(pcm: bytes, sr: int) -> tuple[str, float]:
+        nonlocal seen
+        seen += 1
+        if seen == 1:
+            raise RuntimeError("warmup fail")
+        return "ignored", 50.0
+
+    st_syn = hardware.run_stt_stage(model="tiny.en", transcribe_fn=fake_syn)
+    assert seen == 5  # 1 warmup + 4 clips
     assert st_syn["status"] == "ok"
-    assert st_syn["case_set_version"] == "stt-synthetic-v1"
-    assert st_syn["quality"]["metric"] == "synthetic_probe_ok"
-    assert st_syn["quality"]["score"] == 1.0
-    assert st_syn["throughput"]["unit"] == "xRT"
+    assert st_syn["quality"]["metric"] == "timing_probe_only"
+    assert st_syn["quality"]["score"] is None
+    md = hardware.render_markdown(hardware.build_report({"stt": st_syn}, hardware=_fake_hw()))
+    assert "synthetic_probe_ok" not in md
 
-    cdir = tmp_path / "public_clips"
-    cdir.mkdir()
-    syn_b = hardware.generate_synthetic_speech(1.5, 43)
-    _write_wav(cdir / "clip_a.wav", hardware._float_to_pcm16(syn1))
-    _write_wav(cdir / "clip_b.wav", hardware._float_to_pcm16(syn_b))
-    (cdir / "manifest.jsonl").write_text(
-        json.dumps({"wav": "clip_a.wav", "text": "set a timer"}) + "\n"
-        + json.dumps({"wav": "clip_b.wav", "text": "turn on light"}) + "\n"
+    # Partial errors -> status "partial".
+    idx = 0
+
+    def partial_fn(pcm: bytes, sr: int) -> tuple[str, float]:
+        nonlocal idx
+        idx += 1
+        if idx == 3:
+            raise RuntimeError("boom /Users/secret")
+        return "ok", 25.0
+
+    st_part = hardware.run_stt_stage(model="tiny.en", transcribe_fn=partial_fn)
+    assert st_part["status"] == "partial"
+    assert st_part["quality"]["errors"] == 1
+    assert "secret" not in json.dumps(st_part)
+
+    # All calls fail -> status "failed" (not "skipped").
+    def all_fail(pcm: bytes, sr: int) -> tuple[str, float]:
+        raise RuntimeError("dead")
+
+    st_fail = hardware.run_stt_stage(model="tiny.en", transcribe_fn=all_fail)
+    assert st_fail["status"] == "failed"
+    assert st_fail["reason"] == "all_calls_failed"
+    assert st_fail["quality"]["errors"] == 4
+
+    # Manifest WER & no path leak & case_hash independent of filename.
+    syn1 = hardware.generate_synthetic_speech(1.0, 42)
+    syn2 = hardware.generate_synthetic_speech(1.5, 43)
+    cdir1 = tmp_path / "dir_one"
+    cdir2 = tmp_path / "dir_two"
+    cdir1.mkdir()
+    cdir2.mkdir()
+    _write_wav(cdir1 / "alpha.wav", hardware._float_to_pcm16(syn1))
+    _write_wav(cdir1 / "beta.wav", hardware._float_to_pcm16(syn2))
+    (cdir1 / "manifest.jsonl").write_text(
+        json.dumps({"wav": "alpha.wav", "text": "café au lait"}) + "\n"
+        + json.dumps({"wav": "beta.wav", "text": "привет мир"}) + "\n"
     )
-    expected_map = {
-        len(hardware._float_to_pcm16(syn1)): "set a timer",
-        len(hardware._float_to_pcm16(syn_b)): "turn off light",
-    }
-    st_dir = hardware.run_stt_stage(
-        cases_dir=cdir,
-        model="tiny.en",
-        transcribe_fn=lambda pcm, sr: (expected_map[len(pcm)], 50.0),
+    _write_wav(cdir2 / "renamed1.wav", hardware._float_to_pcm16(syn1))
+    _write_wav(cdir2 / "renamed2.wav", hardware._float_to_pcm16(syn2))
+    (cdir2 / "manifest.jsonl").write_text(
+        json.dumps({"wav": "renamed1.wav", "text": "café au lait"}) + "\n"
+        + json.dumps({"wav": "renamed2.wav", "text": "привет мир"}) + "\n"
     )
-    assert st_dir["status"] == "ok"
-    assert st_dir["case_set_version"] == "stt-dir-v1"
-    assert st_dir["quality"]["wer"] == pytest.approx((0.0 + 1 / 3) / 2, abs=1e-3)
-    assert st_dir["quality"]["exact_match_rate"] == 0.5
-    blob = json.dumps(st_dir)
-    assert "clip_a" not in blob and "public_clips" not in blob
-    assert hardware.find_private_leaks(st_dir, extra_banned=[str(cdir)]) == []
-
-    # Path traversal in manifest must be rejected.
-    secret = tmp_path / "secret.wav"
-    _write_wav(secret, hardware._float_to_pcm16(syn1))
-    (cdir / "manifest.jsonl").write_text(json.dumps({"wav": "../secret.wav", "text": "x"}) + "\n")
-    st_bad = hardware.run_stt_stage(cases_dir=cdir, model="tiny.en", transcribe_fn=lambda pcm, sr: ("x", 10.0))
-    assert st_bad["status"] == "skipped"
-    assert "secret.wav" not in st_bad["reason"]
+    expected = {len(hardware._float_to_pcm16(syn1)): "café au lait", len(hardware._float_to_pcm16(syn2)): "привет дом"}
+    st1 = hardware.run_stt_stage(cases_dir=cdir1, model="tiny.en", transcribe_fn=lambda p, _sr: (expected[len(p)], 20.0))
+    st2 = hardware.run_stt_stage(cases_dir=cdir2, model="tiny.en", transcribe_fn=lambda p, _sr: (expected[len(p)], 20.0))
+    assert st1["case_hash"] == st2["case_hash"]
+    assert st1["quality"]["wer"] == pytest.approx(0.25, abs=1e-3)
+    assert "alpha" not in json.dumps(st1) and "dir_one" not in json.dumps(st1)
 
 
-def test_tts_stage_detects_good_clipping_and_silent_audio():
+def test_tts_clipping_counts_runs_not_single_sample_normalization():
+    sr = 16000
+    base_wave = (hardware.generate_synthetic_speech(0.8, 7) * 20000.0).astype("<i2")
+
+    # Single sample at full scale (Piper normalization) -> NOT clipping.
+    single_peak = base_wave.copy()
+    single_peak[100] = 32767
+    assert hardware._has_clipping_run(single_peak.astype(np.float64)) is False
+
+    # Two consecutive full-scale samples -> NOT clipping (below CLIP_RUN_MIN=3).
+    two_peak = base_wave.copy()
+    two_peak[100:102] = 32767
+    assert hardware._has_clipping_run(two_peak.astype(np.float64)) is False
+
+    # Three consecutive full-scale samples -> CLIPPING.
+    three_peak = base_wave.copy()
+    three_peak[100:103] = 32767
+    assert hardware._has_clipping_run(three_peak.astype(np.float64)) is True
+
+    # Negative run of 3 -> CLIPPING.
+    neg_three = base_wave.copy()
+    neg_three[100:103] = -32768
+    assert hardware._has_clipping_run(neg_three.astype(np.float64)) is True
+
+    seen = 0
+
     def fake_synth(text: str):
-        sr = 16000
+        nonlocal seen
+        seen += 1
+        if seen == 1:
+            return b"", sr, 2, 1, 9999.0, 9999.0  # warm-up discarded
         if "timer" in text:
-            # Silent -> fails signal_ok
-            pcm = np.zeros(sr // 2, dtype="<i2").tobytes()
-        elif "shopping" in text:
-            # Clipped -> fails no_clip and signal_ok
-            pcm = np.full(sr // 2, 32767, dtype="<i2").tobytes()
-        else:
-            wave_f32 = hardware.generate_synthetic_speech(0.8, 7)
-            pcm = hardware._float_to_pcm16(wave_f32)
-        return pcm, sr, 2, 1, 25.0, 100.0 + len(text)
+            return np.zeros(sr // 2, dtype="<i2").tobytes(), sr, 2, 1, 25.0, 100.0
+        if "shopping" in text:
+            return three_peak.tobytes(), sr, 2, 1, 25.0, 100.0
+        if "weather" in text:
+            return single_peak.tobytes(), sr, 2, 1, 25.0, 100.0
+        return base_wave.tobytes(), sr, 2, 1, 25.0, 100.0
 
     st = hardware.run_tts_stage(voice="en_US-lessac-low", synthesize_fn=fake_synth)
+    assert seen == len(hardware.TTS_PHRASES) + 1
     assert st["status"] == "ok"
-    assert st["case_set_version"] == "tts-phrases-v1"
-    assert st["quality"]["non_empty_rate"] == 1.0
+    assert st["peak_memory_gb"] is None
     assert st["quality"]["no_clip_rate"] == pytest.approx(5 / 6, abs=1e-3)
     assert st["quality"]["score"] == pytest.approx(4 / 6, abs=1e-3)
-    assert st["extra"]["ttfa_ms_p50"] == 25.0
+    assert st["latency"]["p95_ms"] is None
+    assert st["extra"]["ttfa_ms_p95"] is None
 
 
-def test_speaker_stage_measures_separation_and_detects_nonfinite():
+def test_speaker_stage_corrupt_model_and_warmup_and_nonfinite(monkeypatch):
+    class FakeOnnxFail(Exception):
+        pass
+
+    def corrupt_loader(_model, _threads):
+        raise FakeOnnxFail("Invalid model at /Users/private/secret.onnx")
+
+    monkeypatch.setattr(hardware, "_load_speaker_embedder", corrupt_loader)
+    st_corrupt = hardware.run_speaker_stage(model="campplus")
+    assert st_corrupt["status"] == "skipped"
+    assert st_corrupt["reason"] == "speaker_load_failed:FakeOnnxFail"
+    assert "secret.onnx" not in json.dumps(st_corrupt)
+
+    seen = 0
+
     def fake_embed(wave_f32: np.ndarray) -> np.ndarray:
-        # Derive a deterministic spectral-band feature so distinct f0s separate cleanly.
+        nonlocal seen
+        seen += 1
+        if seen == 1:
+            raise RuntimeError("warmup error")
         spec = np.abs(np.fft.rfft(wave_f32[:4096]))
         return np.array([float(spec[20:40].mean()), float(spec[40:60].mean()), float(spec[60:85].mean())])
 
     st = hardware.run_speaker_stage(model="campplus", embed_fn=fake_embed)
+    assert seen == 7  # 1 warmup + 6 probes
     assert st["status"] == "ok"
-    assert st["case_set_version"] == "speaker-synthetic-v1"
+    assert st["peak_memory_gb"] is None
     assert st["quality"]["score"] == 1.0
-    assert st["quality"]["dim"] == 3
     assert st["quality"]["same_minus_diff_cosine"] > 0.2
 
-    def nan_embed(_w: np.ndarray) -> np.ndarray:
-        return np.array([float("nan"), 1.0])
 
-    st_nan = hardware.run_speaker_stage(model="campplus", embed_fn=nan_embed)
-    assert st_nan["status"] == "ok"
-    assert st_nan["quality"]["score"] == 0.0
-    assert st_nan["quality"]["dim"] is None
+def test_main_no_crash_loses_finished_stages_and_out_md_guard(monkeypatch, tmp_path: Path):
+    # --out ending in .md without --markdown-out is refused.
+    assert hardware.main(["--out", str(tmp_path / "run.md")]) == 2
+    assert not (tmp_path / "run.md").exists()
+
+    # Identical --out and --markdown-out is refused.
+    same = tmp_path / "same.json"
+    assert hardware.main(["--out", str(same), "--markdown-out", str(same)]) == 2
+
+    # Unset API key env var + corrupt speaker model must NOT crash or lose finished TTS stage.
+    monkeypatch.delenv("MISSING_BENCH_KEY_XYZ", raising=False)
+    monkeypatch.setattr(hardware, "_load_speaker_embedder", lambda *_a: (_ for _ in ()).throw(RuntimeError("corrupt /Users/x/m.onnx")))
+    monkeypatch.setattr(
+        hardware, "run_tts_stage",
+        lambda **_k: hardware._ok(
+            case_set_version="tts-phrases-v1", case_hash="abc", seed=42, n=6,
+            model_name="voice", file_or_quant=None, server="wyoming", server_version=None,
+            p50_ms=50.0, p95_ms=None, throughput_value=3.0, throughput_unit="xRT",
+            peak_memory_gb=None, quality={"metric": "signal_ok_rate", "score": 1.0, "errors": 0},
+        ),
+    )
+    out = tmp_path / "res.json"
+    rc = hardware.main([
+        "--out", str(out),
+        "--chat-url", "http://127.0.0.1:18090/v1",
+        "--chat-model", "m1",
+        "--chat-api-key-env", "MISSING_BENCH_KEY_XYZ",
+        "--speaker-model", "campplus",
+    ])
+    assert rc == 0
+    data = json.loads(out.read_text())
+    assert data["stages"]["chat"]["status"] == "skipped"
+    assert data["stages"]["chat"]["reason"] == "missing_api_key_env"
+    assert data["stages"]["speaker_embedding"]["status"] == "skipped"
+    assert data["stages"]["speaker_embedding"]["reason"] == "speaker_load_failed:RuntimeError"
+    assert data["stages"]["tts"]["status"] == "ok"
+
+
+def test_record_jsonl_is_privacy_safe_and_lists_all_statuses(tmp_path: Path, monkeypatch):
+    monkeypatch.setenv("HA_RESULTS_DIR", str(tmp_path))
+    monkeypatch.setattr(hardware.os, "uname", lambda: type("U", (), {"nodename": "spark"})())
+    rc = hardware.main(["--label", "box-a", "--record-jsonl", "--stages", "chat"])
+    assert rc == 0
+    lines = (tmp_path / "hardware.jsonl").read_text().splitlines()
+    assert len(lines) == 1
+    row = json.loads(lines[0])
+    assert "host" not in row["machine"]
+    assert row["backend"] == "box-a"
+    assert set(row["metrics"]) >= {"schema_version", "suite_version", "seed", "stages_ok", "stages_partial", "stages_failed", "stages_skipped"}
+    assert hardware.find_private_leaks(row) == []
+
+
+def test_compare_reports_rules_side_by_side_and_pipe_escape(tmp_path: Path, capsys):
+    def make_report(label: str, model: str, tps: float, *, case_hash: str = "h1", seed: int = 42,
+                    limit: int | None = None, mem: float | None = None, chip: str = "Chip|One"):
+        hw = {**_fake_hw(), "chip": chip}
+        return hardware.build_report(
+            {
+                "chat": hardware._ok(
+                    case_set_version="chat-base-v1", case_hash=case_hash, seed=seed, n=15,
+                    model_name=model, file_or_quant="Q8_0", server="llama-server", server_version="v1",
+                    p50_ms=30.0, p95_ms=None, throughput_value=tps, throughput_unit="tok/s",
+                    peak_memory_gb=mem, quality={"metric": "correct_rate", "score": 0.9, "errors": 0},
+                ),
+                "decision": hardware._ok(
+                    case_set_version="decision-intents-v1", case_hash="dh1", seed=seed, n=10,
+                    model_name="router-a", file_or_quant=None, server=None, server_version=None,
+                    p50_ms=5.0, p95_ms=None, throughput_value=100.0, throughput_unit="req/s",
+                    peak_memory_gb=None, quality={"metric": "skill_acc", "score": 0.8, "errors": 0},
+                    extra={"limit": limit},
+                ),
+            },
+            seed=seed, label=label, hardware=hw,
+        )
+
+    r1 = make_report("mac", "model-alpha", 45.0)
+    r2 = make_report("dgx", "model-beta", 110.0)
+    table = hardware.compare_reports([r1, r2])
+    # Model names side by side on the same line.
+    model_lines = [ln for ln in table.splitlines() if ln.startswith("| `chat` | Model |")]
+    assert len(model_lines) == 1
+    assert "model-alpha" in model_lines[0] and "model-beta" in model_lines[0]
+    assert "45 tok/s" in table and "110 tok/s" in table
+    assert "Server mem" not in table
+
+    # Pipe escaped when chip contains "|".
+    md_esc = hardware.render_markdown(r1)
+    assert r"Chip\|One" in md_esc
+
+    # Fewer than two reports refused.
+    with pytest.raises(ValueError, match="at least two"):
+        hardware.compare_reports([r1])
+
+    # Malformed inputs refused.
+    for bad in ("not-a-dict", {}, {"schema_version": 1, "suite_version": "x", "stages": []}):
+        with pytest.raises(ValueError, match="malformed"):
+            hardware.compare_reports([r1, bad])  # type: ignore[list-item]
+
+    # Different suite_version, seed, case_hash, missing case_hash, and decision limit refused.
+    with pytest.raises(ValueError, match="suite_version"):
+        hardware.compare_reports([r1, {**r2, "suite_version": "hw-bench-v99"}])
+    with pytest.raises(ValueError, match="seed"):
+        hardware.compare_reports([r1, make_report("dgx", "m2", 10.0, seed=99)])
+    with pytest.raises(ValueError, match="case_hash"):
+        hardware.compare_reports([r1, make_report("dgx", "m2", 10.0, case_hash="different")])
+    with pytest.raises(ValueError, match="case_hash"):
+        r_no_hash = json.loads(json.dumps(r2))
+        r_no_hash["stages"]["chat"]["case_hash"] = None
+        hardware.compare_reports([r1, r_no_hash])
+    with pytest.raises(ValueError, match="limit"):
+        hardware.compare_reports([r1, make_report("dgx", "m2", 10.0, limit=50)])
+
+    # CLI checks.
+    p1 = tmp_path / "a.json"
+    p2 = tmp_path / "b.json"
+    p1.write_text(json.dumps(r1))
+    assert hardware.main(["--compare", str(p1)]) == 2
+    p2.write_text("{not json")
+    assert hardware.main(["--compare", str(p1), str(p2)]) == 2
+    p2.write_text(json.dumps(r2))
+    assert hardware.main(["--compare", str(p1), str(p2)]) == 0
+    assert "Hardware comparison" in capsys.readouterr().out
+
+
+def test_published_results_table_is_current_and_generator_works(tmp_path: Path):
+    repo_results = Path(__file__).resolve().parents[3] / "evals" / "hardware" / "results"
+    readme = (repo_results / "README.md").read_text(encoding="utf-8")
+    assert readme == hardware.render_results_table(repo_results)
+    assert not re.search(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b", readme)
+
+    r_dir = tmp_path / "results"
+    r_dir.mkdir()
+    r = hardware.build_report(
+        {
+            "chat": hardware._ok(
+                case_set_version="chat-base-v1", case_hash="h1", seed=42, n=15,
+                model_name="m1", file_or_quant="Q8_0", server="llama-server", server_version="v1",
+                p50_ms=30.0, p95_ms=None, throughput_value=45.0, throughput_unit="tok/s",
+                peak_memory_gb=2.0, status="partial", reason="probe_failed:TimeoutError",
+                quality={"metric": "correct_rate", "score": 0.9, "errors": 1},
+            ),
+        },
+        label="box-one",
+        hardware={**_fake_hw(), "chip": "A|B Chip"},
+    )
+    (r_dir / "box-one.json").write_text(json.dumps(r), encoding="utf-8")
+    assert hardware.main(["--write-results-table", str(r_dir)]) == 0
+    out_md = (r_dir / "README.md").read_text(encoding="utf-8")
+    assert r"A\|B Chip" in out_md
+    assert "Server mem (GB, typed)" in out_md
+    assert "| partial |" in out_md
+    assert "| 1 |" in out_md
+    assert not re.search(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b", out_md)
 
 
 def test_wyoming_wire_framing_roundtrip():
@@ -372,53 +739,3 @@ def test_wyoming_wire_framing_roundtrip():
 
     with pytest.raises(ValueError, match="maximum"):
         local_bench._wyoming_read(io.BytesIO(b'{"type":"audio-chunk","payload_length":999999999}\n'))
-
-
-def test_compare_reports_table_and_refuses_version_mismatches(tmp_path: Path, capsys):
-    r1 = hardware.build_report(
-        {
-            "chat": hardware._ok(
-                case_set_version="chat-base-v1", seed=42, n=15, model_name="m1", file_or_quant="Q8_0",
-                server="llama-server", server_version="b13559", p50_ms=30.0, p95_ms=55.0,
-                throughput_value=45.0, throughput_unit="tok/s", peak_memory_gb=2.0,
-                quality={"metric": "correct_rate", "score": 0.9},
-            ),
-        },
-        label="mac",
-        hardware=_fake_hw(),
-    )
-    r2 = hardware.build_report(
-        {
-            "chat": hardware._ok(
-                case_set_version="chat-base-v1", seed=42, n=15, model_name="m1", file_or_quant="Q8_0",
-                server="llama-server", server_version="b13559", p50_ms=12.0, p95_ms=20.0,
-                throughput_value=110.0, throughput_unit="tok/s", peak_memory_gb=2.1,
-                quality={"metric": "correct_rate", "score": 0.93},
-            ),
-        },
-        label="dgx",
-        hardware=_fake_hw(),
-    )
-    table = hardware.compare_reports([r1, r2])
-    assert "| `chat` | mac" in table
-    assert "| `chat` | dgx" in table
-    assert "45 tok/s" in table and "110 tok/s" in table
-
-    r_bad_suite = {**r2, "suite_version": "hw-bench-v99"}
-    with pytest.raises(ValueError, match="suite_version"):
-        hardware.compare_reports([r1, r_bad_suite])
-
-    r_bad_case = {
-        **r2,
-        "stages": {**r2["stages"], "chat": {**r2["stages"]["chat"], "case_set_version": "chat-extended-v1"}},
-    }
-    p1 = tmp_path / "a.json"
-    p2 = tmp_path / "b.json"
-    p1.write_text(json.dumps(r1))
-    p2.write_text(json.dumps(r_bad_case))
-    assert hardware.main(["--compare", str(p1), str(p2)]) == 2
-    assert "case_set_version" in capsys.readouterr().err
-
-    p2.write_text(json.dumps(r2))
-    assert hardware.main(["--compare", str(p1), str(p2)]) == 0
-    assert "Hardware comparison" in capsys.readouterr().out

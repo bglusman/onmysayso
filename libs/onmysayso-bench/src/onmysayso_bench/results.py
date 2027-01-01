@@ -28,16 +28,41 @@ def _mac_info() -> tuple[str, float]:
     return chip, int(mem) / 2**30 if mem.isdigit() else 0.0
 
 
-def _linux_info() -> tuple[str, float]:
-    chip = ""
-    ram_gb = 0.0
+def _linux_cpu_name() -> str:
+    fallback = ""
     try:
         for line in Path("/proc/cpuinfo").read_text().splitlines():
-            if line.startswith("model name"):
-                chip = line.split(":", 1)[1].strip()
-                break
+            key, sep, val = line.partition(":")
+            if not sep:
+                continue
+            k = key.strip().lower()
+            v = val.strip()
+            if k == "model name" and v:
+                return v
+            if not fallback and k in ("hardware", "model") and v:
+                fallback = v
     except OSError:
         pass
+    if fallback:
+        return fallback
+    try:
+        dt_model = Path("/proc/device-tree/model").read_text(errors="ignore").replace("\x00", "").strip()
+        if dt_model:
+            return dt_model
+    except OSError:
+        pass
+    if shutil.which("lscpu"):
+        for line in _run(["lscpu"]).splitlines():
+            if line.lower().startswith("model name:"):
+                v = line.split(":", 1)[1].strip()
+                if v and v != "-":
+                    return v
+    return ""
+
+
+def _linux_info() -> tuple[str, float]:
+    chip = _linux_cpu_name()
+    ram_gb = 0.0
     try:
         for line in Path("/proc/meminfo").read_text().splitlines():
             if line.startswith("MemTotal:"):
@@ -144,9 +169,9 @@ def read_peak_memory_gb() -> float | None:
 
 
 def write_run(path: Path, payload: dict[str, Any]) -> Path:
-    """Write one standalone JSON run file (creates parent directories)."""
+    """Write one standalone JSON run file (creates parent directories, forbids NaN/Infinity)."""
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(payload, indent=2, default=str) + "\n")
+    path.write_text(json.dumps(payload, indent=2, allow_nan=False) + "\n")
     return path
 
 

@@ -6,6 +6,8 @@ body:
   - type: markdown
     attributes:
       value: |
+        Fallback submission when you cannot open a pull request adding `evals/hardware/results/<name>.json`
+        and regenerating `evals/hardware/results/README.md`.
         Submit results produced by `uv run python -m onmysayso_bench.hardware --out run.json`.
         See `docs/BENCHMARKING.md` for reference models and server instructions.
         **Do not paste host names, user names, file paths, IP addresses, or API keys.**
