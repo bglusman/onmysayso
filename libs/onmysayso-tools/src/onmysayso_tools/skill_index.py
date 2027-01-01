@@ -198,6 +198,8 @@ def spoken_abilities(available: Iterable[str]) -> list[str]:
         label = entry.spoken_label
         if entry.id == "lights" and "lists" in names:  # a skill with no tool of the core, so no row of its own here
             labels.append("keep shopping and to-do lists")
+        if entry.id == "lights" and "calendar" in names:
+            labels.append("read your calendar")
         if entry.id == "timers":
             kinds = [kind for kind, there in (("timers", names & set(entry.tools)), ("alarms", "alarms" in names), ("reminders", "reminders" in names)) if there]
             label = "set " + (", ".join(kinds[:-1]) + " and " + kinds[-1] if len(kinds) > 1 else "".join(kinds))

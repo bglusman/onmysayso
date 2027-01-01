@@ -160,6 +160,22 @@ def leaves_house_text(egress: bool, note: str = "") -> str:
     return "Data may leave the house." if egress else "No extra data sent by this ability."
 
 
+@dataclass(frozen=True)
+class Listener:
+    """Who is taken to be asking on this turn, and who may hear the answer, for a skill that reads out what is somebody's."""
+
+    person: str  # "": nobody is taken to be asking
+    voice_sure: bool  # this turn itself showed that it is them; a name assumed from the device or an earlier turn is not
+    profile: str
+    lowered: bool
+    guest: bool
+    perhaps_the_tv: bool
+    shared_room: bool
+
+
+UNKNOWN_LISTENER = Listener("", voice_sure=False, profile="unknown", lowered=True, guest=True, perhaps_the_tv=True, shared_room=True)
+
+
 class SkillStatus(enum.Enum):
     """Closed vocabulary of outcomes returned by a skill action."""
 

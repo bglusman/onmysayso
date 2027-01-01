@@ -705,6 +705,10 @@ def tool_decisions() -> tuple[ToolDecision, ...]:
     from onmysayso_tools.books_skill import (
         BOOKS_DECISION, BOOKS_FALLBACK, BooksFacts, BooksOutcome, decide_books,
     )
+    from onmysayso_tools.calendar_skill import (
+        CALENDAR_ACCESS_DECISION, CALENDAR_ACCESS_FALLBACK, CalendarAccessFacts, CalendarAccessOutcome,
+        decide_calendar_access,
+    )
     from onmysayso_tools.list_skill import (
         LIST_ACCESS_DECISION, LIST_ACCESS_FALLBACK, ListAccessFacts, ListAccessOutcome, decide_list_access,
     )
@@ -722,6 +726,8 @@ def tool_decisions() -> tuple[ToolDecision, ...]:
                      lambda _f: BOOKS_FALLBACK),
         ToolDecision(LISTENING_DECISION, ListeningMediaFacts, ListeningMediaOutcome, decide_listening_media,
                      lambda _f: LISTENING_MEDIA_FALLBACK),
+        ToolDecision(CALENDAR_ACCESS_DECISION, CalendarAccessFacts, CalendarAccessOutcome, decide_calendar_access,
+                     lambda _f: CALENDAR_ACCESS_FALLBACK),
         ToolDecision(LIST_ACCESS_DECISION, ListAccessFacts, ListAccessOutcome, decide_list_access,
                      lambda _f: LIST_ACCESS_FALLBACK),
         ToolDecision(MEDIA_ROOM_DECISION, MediaRoomFacts, MediaRoomOutcome, decide_media_room,

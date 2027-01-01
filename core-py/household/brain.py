@@ -48,11 +48,11 @@ from onmysayso_tools.alarm_time import local_zone_name, now_in_zone
 from onmysayso_tools.announce_skill import (
     ANNOUNCE_DECISION, ANNOUNCE_SKILL, AnnounceFacts, AnnounceOutcome, AnnounceRateLimiter, normalize_room,
 )
-from onmysayso_tools.skill_spec import Asker
+from onmysayso_tools.skill_spec import UNKNOWN_LISTENER, Asker, Listener
 from onmysayso_tools.ha import OFFICE_LIGHT, OFFICE_LIGHTS, WEATHER_ENTITY, HaClient, HaError
 from onmysayso_tools.ha import Device as HomeDevice
 from onmysayso_tools.audiobookshelf import AbsClient
-from onmysayso_tools.builtin_routes import load_builtin_routes
+from onmysayso_tools.builtin_routes import load_builtin_routes, unconfigured_routes
 from onmysayso_tools.form import OPEN_FORM_TTL_S, FormKey, FormStore, HandOnCounter
 from onmysayso_tools.home import HOME_TOOL, NO_HOME_PROMPT, NO_HOME_REPLY, HomeTool, asks_home_control
 from onmysayso_tools.media import CallerTarget, HEARD_AFTER_S, MEDIA_TOOL, MediaTool, say_stopped
@@ -69,7 +69,7 @@ from web_client.server import Config, InterimText
 from household.action_facts import CHOOSE, NO_ACTION, NO_ACTION_SCHEMA, READ_NOW, ASKS, CHOICE_TEXT_CHARS, TurnFacts, declines, says_any
 from household.authority import (
     TOOL_CAP, cap_for_tool, dispatch_tool, has_forecast, has_home_control, may_change, may_set_listening,
-    mcp_refusal, offered_tools, permitted_skills, ProfileName, select_turn_models, validate_skills,
+    mcp_refusal, offered_tools, permitted_skills, ProfileName, select_turn_models, validate_skills, is_chat_tool,
 )
 from household.config import (
     DEFAULT_FOREGROUND_S, DEFAULT_PLACE, AnnounceMode, DeviceRecord, HouseholdConfig, MemoryConfig,
@@ -325,6 +325,7 @@ class _AssistantAdapter:
         skills: SkillRegistry | None = None, skill_router: SkillRouter | None = None,
         skill_settings: Mapping[str, Any] | None = None, policy: PolicyDispatcher | None = None,
         turn_profile: str = "unknown", turn_lowered: bool = False, turn_perhaps_the_tv: bool = False, shared_room: bool = False,
+        listener: Listener = UNKNOWN_LISTENER,
         form_store: FormStore | None = None, form_handons: HandOnCounter | None = None, form_key: FormKey | None = None,
         offer_store: OfferStore | None = None, offer_key: OfferKey | None = None,
         skill_order: tuple[str, ...] = (), skill_words: Mapping[str, str] | None = None,
@@ -357,6 +358,7 @@ class _AssistantAdapter:
         self.core_private_reply = False
         self.turn_profile, self.turn_lowered = turn_profile, turn_lowered
         self.turn_perhaps_the_tv, self.shared_room = turn_perhaps_the_tv, shared_room
+        self.listener = listener
         self.pending_before, self.room_blocked, self.followup_rooms = pending_before, set[str](), followup_rooms
         self.pending_offer: tuple[str, str, Any, str] | None = None
         self.asked_rooms: tuple[str, ...] = ()
@@ -1683,7 +1685,7 @@ class HouseholdAgent(Agent):
             if skills_reg is None or name in TOOL_CAP:
                 return None
             sk = skills_reg.get(name)
-            return sk if sk is not None and sk.tool is None and sk.direct_reply else None
+            return sk if sk is not None and is_chat_tool(sk) and sk.direct_reply else None
 
         filler_done = told_started = False
         told_changed: list[Changed] = []
@@ -2227,7 +2229,8 @@ class HouseholdBrain:
 
     def _init_skill_router(self, cfg: HouseholdConfig, *, decision_client: Any = None, local_decision_client: Any = None) -> None:
         dec = cfg.decisions
-        active_routes = tuple(r for r in dec.routes if r != "books" or cfg.books is not None)
+        not_set_up = unconfigured_routes(dec.routes, cfg.skills)
+        active_routes = tuple(r for r in dec.routes if (r != "books" or cfg.books is not None) and r not in not_set_up)
         if "books" in dec.routes and cfg.books is None:
             log.info("books: off (no books server configured)")
             if "books" in self._skills:
@@ -3546,6 +3549,11 @@ class HouseholdBrain:
             turn_lowered=decision.lowered,
             turn_perhaps_the_tv=decision.perhaps_the_tv,
             shared_room=is_shared_room(decision),
+            listener=Listener(
+                decision.person or "", voice_sure=named and not m.voice_is_assumed(voice), profile=decision.profile.value,
+                lowered=decision.lowered, guest=decision.guest, perhaps_the_tv=decision.perhaps_the_tv,
+                shared_room=is_shared_room(decision),
+            ),
             form_store=self._form_store,
             form_handons=self._form_handons,
             form_key=FormKey(

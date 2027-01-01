@@ -25,6 +25,7 @@ import os
 import re
 import subprocess
 import urllib.error
+import urllib.parse
 import urllib.request
 from collections.abc import Sequence
 from dataclasses import dataclass, field
@@ -181,6 +182,8 @@ def check_todo(path: str) -> None:
     if m is None or m.group(1) not in TODO_SERVICES:
         raise AllowlistError(f"{path!r} is not a to-do service call")
 
+
+_CALENDAR_ENTITY = re.compile(r"calendar\.[a-z0-9_]{1,80}")
 
 CONVERSATION_PATH = "/api/conversation/process"
 CONVERSATION_AGENT = "conversation.home_assistant"
@@ -627,6 +630,16 @@ class HaClient:
     def todo_remove_item(self, entity_id: str, item: str) -> dict[str, Any]:
         """Remove ``item`` from ``todo.<name>`` via ``todo.remove_item``."""
         return self.todo_call("todo/remove_item", entity_id, {"item": item})
+
+    def calendar_events(self, entity_id: str, start: str, end: str) -> list[dict[str, Any]]:
+        """The events of one ``calendar.<name>`` that overlap ``start`` to ``end`` (ISO times with offset). A GET: read only."""
+        if not _CALENDAR_ENTITY.fullmatch(entity_id or ""):
+            raise AllowlistError(f"{entity_id!r} is not a calendar entity")
+        query = urllib.parse.urlencode({"start": start, "end": end})
+        out = self._req("GET", f"/api/calendars/{entity_id}?{query}")
+        if not isinstance(out, list):
+            raise HaError("calendar did not return a list", "Home Assistant gave an answer I couldn't use")
+        return [event for event in out if isinstance(event, dict)]
 
     def _announce(self, path: str, body: dict[str, Any]) -> dict[str, Any]:
         check_announce(path)

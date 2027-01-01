@@ -26,6 +26,7 @@ from onmysayso_tools.media import MEDIA_TOOL, BookOffer, MediaTool
 from onmysayso_tools.media import changes as media_changes
 from onmysayso_tools.outcome import Changed, Failed, Looked, LookupFailed, Malformed, Outcome, went_wrong
 from onmysayso_tools.recipes import RECIPE_TOOL, RecipeTool
+from onmysayso_tools.skill_spec import SkillLlm
 from onmysayso_tools.tools import BY_NAME, RESULT_MAX_CHARS, Tool, ToolContext, dispatch, offered
 from onmysayso_voice.speakerid.access import HIGH_HARM, Cap, TurnAccess
 
@@ -379,7 +380,7 @@ def offered_tools(
         out = [t for t in out if not _closed_by_data(t.name, mcp)]
         out += [o for o in mcp.offers() if mcp_refusal(o.server, o.tool, decision=decision, place=mcp.place) is None]
     if skills is not None:
-        out += [_SkillOffer(s) for s in permitted_skills(skills, decision=decision, mcp=mcp, has_home=has_home, has_open_forecast=has_open_forecast) if s.tool is None]
+        out += [_SkillOffer(s) for s in permitted_skills(skills, decision=decision, mcp=mcp, has_home=has_home, has_open_forecast=has_open_forecast) if is_chat_tool(s)]
     return out
 
 
@@ -411,6 +412,11 @@ def target_context(
         if offer.name == tool_name and isinstance(offer, _HomeToolOffer):
             return offer.target_context()
     return {}
+
+
+def is_chat_tool(skill: Skill) -> bool:
+    """Whether a chat model may be offered ``skill`` and call it. One declared to use no chat model never is."""
+    return skill.tool is None and skill.llm is not SkillLlm.NEVER
 
 
 def skill_refusal(
@@ -690,7 +696,7 @@ def _checked_dispatch(
         return prog.run(code, ctx=ctx, decision=decision, still_valid=still_valid)
     if name not in BY_NAME:
         skills: SkillRegistry | None = getattr(ctx.assistant, "skills", None)
-        if skills is not None and name not in TOOL_CAP and (skill := skills.get(name)) is not None and skill.tool is None:
+        if skills is not None and name not in TOOL_CAP and (skill := skills.get(name)) is not None and is_chat_tool(skill):
             result = dispatch_skill(skill, args, ctx, decision=decision, still_valid=still_valid)
             if result.private and result.status is not SkillStatus.REFUSED:  # a refusal holds nothing of the list
                 ctx.assistant.core_private_reply = True
