@@ -49,7 +49,7 @@ Verified by automated tests and live household use (as of 2026-12-28):
   - **Optional hosted LLM (`hosted` in `household.json`)**: A second OpenAI-compatible endpoint used only on non-private, non-guest, non-child turns.
   - **Speech servers (for voice)**: A Wyoming STT server (e.g., `apps/mlx-stt-server` on Apple silicon or `deploy/wyoming-faster-whisper`) and a Wyoming TTS server (e.g., `apps/ha-chatterbox-tts` or `deploy/wyoming-piper`).
 
-## Renting the models: about 10 dollars a month
+## Renting the models
 
 No big computer is needed for the models if you rent them: about 10 dollars a month plus tax for the decision model (OpenCode Go), plus the chat model by use (not tried by us), with hearing and speaking still on your own computer. Rented, more natural voices such as ElevenLabs are not supported. [\* Details and cautions](docs/HOSTED-MODELS.md)
 
