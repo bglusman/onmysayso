@@ -61,6 +61,7 @@ _REFUSALS = (
     ("error: unknown tool", "unknown_tool"),
     ("refused: only an identified adult", "refused_listening"),
     ("refused: game requires", "refused_game"),
+    ("is not available to guests", "refused_caps"),
     ("is not permitted for this turn", "refused_caps"),
     ("not allowed on a private turn", "refused_private"),
     ("not available on a private or off-the-record turn", "refused_private"),
@@ -112,8 +113,9 @@ def observe(d: TurnDecision, *, prefer_hosted: bool, monkeypatch: pytest.MonkeyP
     from household.skill_spec import SkillRegistry
     from onmysayso_tools.alarm_skills import ALARM_SKILL, REMINDER_SKILL
     from onmysayso_tools.announce_skill import ANNOUNCE_SKILL
+    from onmysayso_tools.list_skill import LISTS_SKILL
 
-    skills = SkillRegistry((ANNOUNCE_SKILL, ALARM_SKILL, REMINDER_SKILL))
+    skills = SkillRegistry((ANNOUNCE_SKILL, ALARM_SKILL, REMINDER_SKILL, LISTS_SKILL))
     offers = offered_tools(decision=d, home=home, programs=ProgramLimits(), questions=game,  # type: ignore[arg-type]
                            listening=listening, media=media, recipes=recipes, skills=skills)  # type: ignore[arg-type]
     for t in offers:
@@ -140,7 +142,7 @@ def observe(d: TurnDecision, *, prefer_hosted: bool, monkeypatch: pytest.MonkeyP
     tool_names = [*BY_NAME, "home_assistant", "run_program", "questions_game", "set_listening_mode", "media", "recipe"]
     assert set(tool_names) == set(TOOL_CAP), "a tool was added: give it a row in spec/dafny/Policy.dfy"
     skill_map = {s.name: replace(s, run=lambda _a, _c: SkillResult(SkillStatus.OK, value="OK")) for s in skills.all()}
-    skill_names = ("announce", "alarms", "reminders")
+    skill_names = ("announce", "alarms", "reminders", "lists")
     names = [*tool_names, *skill_names, "no_such_tool"]
 
     def call(name: str, *, valid: bool) -> str:

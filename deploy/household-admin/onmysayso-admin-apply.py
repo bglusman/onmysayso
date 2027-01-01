@@ -55,6 +55,7 @@ SAFE_NAME = re.compile(r"[A-Za-z0-9_-]+")
 PathKey = tuple[str | int, ...]
 KNOWN_KEYS: dict[str, frozenset[str]] = {
     "": frozenset({
+        "skills",
         "version", "state_dir", "turn_deadline_s", "time_scale", "devices", "llm", "hosted", "ha", "places",
         "gateway", "memory", "announce", "programs", "language", "people", "questions_judge",
         "questions_stop", "questions_allow_children", "decisions", "policy", "debug", "gathering",

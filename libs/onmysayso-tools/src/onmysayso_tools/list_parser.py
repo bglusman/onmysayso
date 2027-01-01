@@ -8,6 +8,7 @@ they are one item or two; code never guesses from a built-in word list.
 from __future__ import annotations
 
 import re
+import unicodedata
 from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Literal
@@ -19,7 +20,7 @@ ListAction = Literal["add", "read", "check", "tick", "remove", "clear", "names",
 _LEAD_POLITE = re.compile(r"^(?:(?:please|hey|hi|ok|okay|just|can\s+you|could\s+you|would\s+you|will\s+you)[ ,]+)+", re.I)
 _TAIL_POLITE = re.compile(r"(?:[ ,]+(?:please|thanks|thank\s+you|for\s+me|right\s+now|now))+[.!?]*$", re.I)
 _BLOCK_RES = (
-    (re.compile(r"^(?:no[, ]+)?(?:don't|do\s+not|didn't|did\s+not|never\s+mind|nevermind)\b|\b(?:don't|do\s+not)\s+(?:add|put|take|read|remove|delete|clear|make|create)\b", re.I), "negated"),
+    (re.compile(r"^(?:no[, ]+)?(?:don't|do\s+not|didn't|did\s+not|never\s+mind|nevermind)\b|\b(?:don't|do\s+not)\s+(?:add|put|take|read|remove|delete|clear|make|create|tick|check|cross|mark)\b", re.I), "negated"),
     (re.compile(r"\b(?:tomorrow|tonight|yesterday|today|later|whenever|remind\s+me|every\s+(?:day|morning|night|evening|week|monday|tuesday|wednesday|thursday|friday|saturday|sunday)|(?:on|this|next)\s+(?:monday|tuesday|wednesday|thursday|friday|saturday|sunday|week|month|weekend)|when\s+(?:i|we)\s+|if\s+(?:i|we)\s+|until\s+|after\s+we\s+|before\s+we\s+|in\s+(?:\d+|one|two|three|four|five|ten|fifteen|twenty|thirty)\s+(?:seconds?|minutes?|hours?|days?))\b", re.I), "timed_or_conditional"),
     (re.compile(r"\s+(?:and\s+then|then|and\s+also|also|plus|and)\s+(?:turn|switch|dim|brighten|set|play|stop|pause|skip|cancel|start|open|close|lock|unlock|remind|tell|ask|call|send|cook|make|check\s+the\s+weather|what(?:'s|\s+is)\s+the)\b", re.I), "compound_non_list"),
 )
@@ -39,6 +40,14 @@ _NON_LIST_ITEMS = frozenset(
 )
 _CLEAR_BAD_WORDS = frozenset("on from off out ticked checked completed done finished".split())
 _BAD_TARGET_WORDS = frozenset("from for off on onto in into out back what what's new with about".split())
+_TICKED_PHRASE_RE = re.compile(r"^(?:the\s+|all(?:\s+the)?\s+)?(?:ticked|checked|completed|done|finished)(?:\s+off)?(?:\s+(?:ones|items|things|entries))?$", re.I)
+_CLEAR_TICKED_RE = re.compile(
+    r"^(?:clear|remove|delete|empty|clean\s+up)\s+(?:(?:the|all(?:\s+the)?)\s+)?(?:ticked|checked|completed|done|finished)(?:\s+off)?(?:\s+(?:ones|items|things|entries))?(?:\s+(?:from|off(?:\s+of)?|on|in)\s+(?P<list>.+))?$",
+    re.I,
+)
+_TICK_PREFIX_RE = re.compile(r"^(?:tick|check|cross)\s+off\s+(?P<body>.+)$", re.I)
+_TICK_SUFFIX_RE = re.compile(r"^(?:tick|check|cross)\s+(?P<items>.+?)\s+off(?:\s+(?:of\s+|on\s+|from\s+|in\s+)(?P<list>.+))?$", re.I)
+_MARK_DONE_RE = re.compile(r"^mark\s+(?P<items>.+?)\s+(?:as\s+)?(?:done|completed|complete|ticked(?:\s+off)?|checked(?:\s+off)?|finished)(?:\s+(?:on|from|in)\s+(?P<list>.+))?$", re.I)
 _SINGLE_SUFFIX = re.compile(r"\s+(?:as\s+(?:one|a\s+single)\s+(?:item|thing)|all\s+together|together)\s*$", re.I)
 _UNDO_RE = re.compile(r"^undo(?:\s+(?:that|it))?$", re.I)
 _NAMES_RE = re.compile(r"^(?:(?:what|which)\s+(?:are\s+)?(?:all\s+)?(?:the\s+|my\s+|our\s+)?lists(?:\s+(?:do\s+(?:we|i)\s+have|are\s+there))?|(?:list|show|name)\s+(?:all\s+)?(?:the\s+|my\s+|our\s+)?lists)$", re.I)
@@ -53,8 +62,14 @@ _ALL_PREFIX_RE = re.compile(r"^(?:all|every)\s+\S", re.I)
 _CORR_ONE_RE = re.compile(r"^(?:no[, ]+)?(?:that's|that\s+is|it's|it\s+is|make\s+that|make\s+it|keep\s+(?:it|them)\s+as)\s+(?:one|a\s+single)\s+(?:thing|item)(?:\s+together)?$|^(?:no[, ]+)?keep\s+(?:it|them)\s+together$", re.I)
 _CORR_TWO_RE = re.compile(r"^(?:no[, ]+)?(?:that's|that\s+is|those\s+are|they're|they\s+are|make\s+(?:that|them|it)|split\s+(?:that|it|them)\s+into)\s+(?:two|separate)\s+(?:things|items)$|^(?:no[, ]+)?split\s+(?:that|it|them)$", re.I)
 _CONTINUE_EXTRA = frozenset({"go on", "more", "next", "continue", "keep going", "read more", "read the rest", "keep reading", "yes please"})
-_YES_EXTRA = frozenset({"yes please", "go ahead", "do it", "clear them", "clear it"})
-_NO_WORDS = frozenset({"no", "nope", "nah", "cancel", "never mind", "nevermind", "no thanks", "don't", "do not", "that's enough", "thats enough", "that's all", "thats all", "stop", "leave them", "leave it"})
+_CONFIRM_YES = frozenset({"yes", "yeah", "yep", "yup", "yes please", "go ahead", "do it", "clear them", "clear it", "sure"})
+_NO_WORDS = frozenset({
+    "no", "nope", "nah", "cancel", "never mind", "nevermind", "no thanks", "no thank you",
+    "don't", "do not", "no don't", "no do not", "wait", "no wait", "hold on", "not yet",
+    "don't clear", "don't delete", "don't remove", "don't do it",
+    "that's enough", "thats enough", "that's all", "thats all", "stop", "leave them", "leave it",
+})
+_NEGATION_RE = re.compile(r"\b(?:no|nope|nah|don't|do\s+not|wait|hold\s+on|cancel|never\s*mind|stop|leave\s+(?:it|them)|not\s+yet)\b", re.I)
 _ORD_RE = re.compile(r"^(?:the\s+)?(first|second|third|last)(?:\s+(?:one|list))?$", re.I)
 _ORD_IDX = {"first": 0, "second": 1, "third": 2, "last": -1}
 _NOT_CHOICE_RE = re.compile(r"^(?:no[, ]+)?not\s+(?:the\s+)?(.+)$", re.I)
@@ -75,9 +90,14 @@ class ParsedListTurn:
     raw_phrase: str = ""
 
 
+def _keep_char(ch: str) -> bool:
+    return ch in ("'", "-") or ch.isspace() or unicodedata.category(ch)[0] in ("L", "M", "N")
+
+
 def norm_list_text(text: str) -> str:
     t = text.replace("\u2019", "'").replace("\u2018", "'").replace("\u201c", '"').replace("\u201d", '"')
-    return " ".join(re.sub(r"[^a-z0-9'\s-]+", " ", t.lower()).split())
+    t = unicodedata.normalize("NFC", t).casefold()
+    return " ".join("".join(ch if _keep_char(ch) else " " for ch in t).split())
 
 
 def norm_list_key(name: str) -> str:
@@ -104,8 +124,8 @@ def split_items_with_ambiguity(raw: str, *, keep_together: Sequence[str] = ()) -
         return ((inner,) if inner else ()), (), text
     holders: dict[str, str] = {}
     prot = text
-    for idx, phrase in enumerate(sorted({p.strip().lower() for p in keep_together if p and p.strip()}, key=len, reverse=True)):
-        pat = re.compile(rf"(?<![a-z0-9]){re.escape(phrase)}(?![a-z0-9])", re.I)
+    for idx, phrase in enumerate(sorted({norm_list_text(p): p.strip() for p in keep_together if p and p.strip()}.values(), key=len, reverse=True)):
+        pat = re.compile(rf"(?<!\w){re.escape(phrase)}(?!\w)", re.I)
 
         def _repl(match: re.Match[str], _i: int = idx) -> str:
             tok = f"__keep{_i}_{len(holders)}__"
@@ -121,8 +141,8 @@ def split_items_with_ambiguity(raw: str, *, keep_together: Sequence[str] = ()) -
         for tok, orig in holders.items():
             restored = restored.replace(tok, orig)
         restored = " ".join(restored.strip(" ,\"'").split())
-        if restored and restored.lower() not in seen:
-            seen.add(restored.lower())
+        if restored and (rk := norm_list_text(restored)) not in seen:
+            seen.add(rk)
             items.append(restored)
             if re.search(r"\band\b", seg, re.I):
                 amb.append(restored)
@@ -150,12 +170,27 @@ def _bad_items(raw_items: str) -> bool:
     return bool(set(re.findall(r"[a-z]+", raw_items.lower())) & _NON_LIST_ITEMS)
 
 
-def _item_turn(action: ListAction, raw_items: str, raw_list: str, raw: str, known: set[str], priv: set[str], kt: Sequence[str], *, reject_all: bool = False) -> ParsedListTurn | HandOn:
-    ok, ln = _list_target(raw_list, known, priv)
-    if not ok or _bad_items(raw_items) or (reject_all and _ALL_PREFIX_RE.match(raw_items.strip())):
+def _item_turn(action: ListAction, raw_items: str, raw_list: str | None, raw: str, known: set[str], priv: set[str], kt: Sequence[str], *, reject_all: bool = False) -> ParsedListTurn | HandOn:
+    ln: str | None = None
+    if raw_list is not None:
+        ok, ln = _list_target(raw_list, known, priv)
+        if not ok:
+            return HandOn("not_a_list_request")
+    if _bad_items(raw_items) or (reject_all and (_ALL_PREFIX_RE.match(raw_items.strip()) or _TICKED_PHRASE_RE.fullmatch(raw_items.strip()))):
         return HandOn("not_a_list_request")
     items, amb, rp = split_items_with_ambiguity(raw_items, keep_together=kt)
     return ParsedListTurn(action, items, ln, raw, False, "ticked", amb, rp) if items else HandOn("missing_item")
+
+
+def _tick_turn(body: str, raw: str, known: set[str], priv: set[str], kt: Sequence[str]) -> ParsedListTurn | HandOn:
+    for match in reversed(list(re.finditer(r"\s+(?:on|from|in|off(?:\s+of)?)\s+", body, re.I))):
+        left, right = body[: match.start()].strip(), body[match.end() :].strip()
+        if left and right:
+            if _list_target(right, known, priv)[0]:
+                return _item_turn("tick", left, right, raw, known, priv, kt, reject_all=True)
+            if set(norm_list_text(right).split()) & (_NON_LIST_TARGETS | _NON_LIST_LIST_WORDS):
+                return HandOn("not_a_list_request")
+    return _item_turn("tick", body, None, raw, known, priv, kt, reject_all=True)
 
 
 def parse_list_turn(
@@ -186,6 +221,16 @@ def parse_list_turn(
         return ParsedListTurn("read", list_name=ln, raw=raw) if ok else HandOn("not_a_list_request")
     if m := _CHECK_RE.fullmatch(cleaned):
         return _item_turn("check", m.group("items"), m.group("list"), raw, known, priv, keep_together)
+    if m := _CLEAR_TICKED_RE.fullmatch(cleaned):
+        rl = m.group("list")
+        if rl is None:
+            return ParsedListTurn("clear", list_name=None, raw=raw, scope="ticked")
+        ok, ln = _list_target(rl, known, priv)
+        return ParsedListTurn("clear", list_name=ln, raw=raw, scope="ticked") if ok else HandOn("not_a_list_request")
+    if m := _TICK_PREFIX_RE.fullmatch(cleaned):
+        return _tick_turn(m.group("body").strip(), raw, known, priv, keep_together)
+    if m := (_TICK_SUFFIX_RE.fullmatch(cleaned) or _MARK_DONE_RE.fullmatch(cleaned)):
+        return _item_turn("tick", m.group("items"), m.group("list"), raw, known, priv, keep_together, reject_all=True)
     if m := _CLEAR_ALL_RE.fullmatch(cleaned):
         l2 = m.group("l2")
         if l2 and (set(norm_list_text(l2).split()) & _CLEAR_BAD_WORDS):
@@ -215,9 +260,13 @@ def parse_yes_no_answer(text: str, *, mode: Literal["continue", "confirm"]) -> L
     cleaned = norm_list_text(text)
     if not cleaned:
         return None
+    if cleaned in _NO_WORDS or _NEGATION_RE.search(cleaned):
+        return "no"
+    if mode == "confirm":
+        return "yes" if cleaned in _CONFIRM_YES else None
     if (b := parse_bool_text(cleaned)) is not None:
         return "yes" if b else "no"
-    return "yes" if cleaned in (_CONTINUE_EXTRA if mode == "continue" else _YES_EXTRA) else ("no" if cleaned in _NO_WORDS else None)
+    return "yes" if cleaned in _CONTINUE_EXTRA else None
 
 
 def parse_list_choice_answer(text: str, candidates: Sequence[tuple[str, str]]) -> str | Literal["cancel"] | None:

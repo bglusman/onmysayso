@@ -243,6 +243,7 @@ class Executed:
     changed: bool = False
     failed: bool = False
     must_hear: bool = False
+    private: bool = False
 
 
 FormOutcome = Ready | Ask | HandOn

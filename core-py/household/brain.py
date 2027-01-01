@@ -354,6 +354,7 @@ class _AssistantAdapter:
         self.skill_extra = skill_extra or {}
         self.mcp, self.skills, self.skill_router = mcp, skills, skill_router
         self.skill_settings, self.policy = skill_settings or {}, policy
+        self.core_private_reply = False
         self.turn_profile, self.turn_lowered = turn_profile, turn_lowered
         self.turn_perhaps_the_tv, self.shared_room = turn_perhaps_the_tv, shared_room
         self.pending_before, self.room_blocked, self.followup_rooms = pending_before, set[str](), followup_rooms
@@ -1828,6 +1829,11 @@ class HouseholdAgent(Agent):
                     out = dispatch_tool(c["name"], c["args"], ctx, decision=decision, still_valid=still_valid)
                 finally:
                     on_tool(False)
+                if getattr(self.assistant, "core_private_reply", False):
+                    turn_log.private_context = True
+                    turn_log.core_private_reply = True
+                    if (mp := getattr(self.memory, "mark_private", None)) is not None:
+                        mp()
                 if _direct_skill(c["name"]) is not None:
                     called_direct.add(c["name"])
                     direct_outs.append((c["name"], out))
@@ -1850,7 +1856,7 @@ class HouseholdAgent(Agent):
                 note_devices(c["name"], c["args"], out)
                 turn_log.running = None
                 messages.append({"role": "tool", "tool_call_id": c["id"], "name": c["name"], "content": out})
-            if direct_outs and len(direct_outs) == len(calls) and not dup_direct:
+            if direct_outs and (len(direct_outs) == len(calls) or (turn_log.core_private_reply and not viewer.local)) and not dup_direct:
                 spoken_parts: list[str] = []
                 for _dn, dout in direct_outs:
                     if isinstance(dout, Failed):

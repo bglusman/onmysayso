@@ -261,6 +261,7 @@ class SkillResult:
     status: SkillStatus
     value: Any = None
     reason: str = ""
+    private: bool = False
 
 
 @dataclass(frozen=True)
