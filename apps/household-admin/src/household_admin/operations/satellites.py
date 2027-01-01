@@ -5,6 +5,7 @@ from __future__ import annotations
 import tomllib
 from typing import Any
 
+from onmysayso_protocol.messages import room_name_problem
 from onmysayso_voice.turn_config import DEFAULT_TURN_SILENCE_S, MAX_TURN_SILENCE_S, MIN_TURN_SILENCE_S
 
 from household_admin import pairing
@@ -66,6 +67,11 @@ def _describe(draft: Draft, device: dict[str, Any], now: dict[str, Any]) -> dict
     return out
 
 
+def _refuse_room_name(room: str) -> None:
+    if problem := room_name_problem(room):
+        raise Refused(f"Choose another room name, because {problem}.", code="bad_input", status=400)
+
+
 @registry.read("satellites.list", "Lists every satellite: its room, who speaks there, how it listens and what is known of it now. When it last heard somebody is told only to those who may read what people said.",
                gives=thing({"satellites": listing(_ONE), "rooms": listing(STR), "places": listing(_PLACE), "gaps": thing({}, more=True)}))
 def satellites_list(ctx: Context, args: dict[str, Any]) -> dict[str, Any]:
@@ -123,6 +129,7 @@ def set_room(ctx: Context, draft: Draft, args: dict[str, Any]) -> str:
         if device_id not in draft.satellites and not draft.device(device_id).get("gateway"):
             draft.label(device_id)["room"] = room
             return f"{name} is in the {room}"
+        _refuse_room_name(room)
         changes[("room", "name")] = room
     if "kind" in args:
         changes[("room", "kind")] = args["kind"]
@@ -269,6 +276,7 @@ def _add(ctx: Context, draft: Draft, args: dict[str, Any], digest: str) -> str:
         return f"Add {args['name'].strip()}"
     if not room:
         raise Refused("Say which room it is in.", code="bad_input", status=400)
+    _refuse_room_name(room)
     private = args.get("room_kind") == "private"
     people = {p["name"].strip(): p["role"] for p in args.get("people", ())}
     if private:

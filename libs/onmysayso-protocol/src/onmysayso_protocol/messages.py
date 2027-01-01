@@ -51,6 +51,27 @@ ERROR_CODES = ("bad_message", "unsupported_protocol", "unauthorized", "too_large
 CLOSE_CODES = {"normal": 1000, "too_large": 1009, "bad_message": 4400, "unauthorized": 4401,
                "hello_timeout": 4408, "unsupported_protocol": 4426, "rate_limited": 4429}
 
+# A room name is put into the chat model's instructions, so it must be a name and never a sentence.
+ROOM_NAME_MAX_WORDS = 5
+ROOM_NAME_MAX_CHARS = 40
+_ROOM_NAME = re.compile(r"\w[\w '’\-]*")  # letters of any language; no punctuation that could end the sentence
+
+
+def spoken_room_name(raw: str) -> str:
+    return " ".join(raw.replace("_", " ").split())
+
+
+def room_name_problem(raw: str) -> str | None:
+    """Why the assistant is not told this room name, in words for the household; None when it is told (or there is none)."""
+    name = spoken_room_name(raw)
+    control = any(ord(c) < 32 or ord(c) == 127 or c in "\u0085\u2028\u2029" for c in raw)
+    if not control and (not name or (len(name.split()) <= ROOM_NAME_MAX_WORDS and len(name) <= ROOM_NAME_MAX_CHARS
+                                     and _ROOM_NAME.fullmatch(name))):
+        return None
+    return (f"the assistant is not told the room name: use at most {ROOM_NAME_MAX_WORDS} words and {ROOM_NAME_MAX_CHARS} characters, "
+            "with only letters, digits, spaces, apostrophes, hyphens and underscores, starting with a letter or digit")
+
+
 # Defaults both sides apply; the server states its own in hello.ok.limits and a client must obey those.
 LIMITS: dict[str, float] = {
     "hello_timeout_s": 5.0,        # connect to hello

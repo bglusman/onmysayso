@@ -68,14 +68,15 @@ async def check(mcfg: MatrixConfig, client: MatrixClient) -> list[str]:
         try:
             state = await client.room_state(room)
         except MatrixError as e:
-            note = "not joined yet: `run` accepts an invite to this room, or join it once as the agent account" if e.status == 403 \
-                else f"FAIL cannot read the room ({e})"
-            out.append(f"{room}: {note}")
+            if e.status == 403:
+                out.append(f"{room}: not joined yet: `run` accepts an invite to this room, or join it once as the agent account")
+            else:
+                out.append(f"FAIL {room}: cannot read the room ({e})")
             continue
         d = await decide_join(room, rtc_rules.is_encrypted(state), mcfg.allow_unencrypted_rooms, NoKeyProvider())
         power = rtc_rules.can_send_state(state, mcfg.user_id)
-        out.append(f"{room}: {'would join' if d.join else 'would NOT join'} ({d.reason}); "
-                   f"{'can' if power else 'FAIL cannot'} send {rtc_rules.CALL_MEMBER}")
+        out.append(f"{'' if power else 'FAIL '}{room}: {'would join' if d.join else 'would NOT join'} ({d.reason}); "
+                   f"{'can' if power else 'cannot'} send {rtc_rules.CALL_MEMBER}")
     return out
 
 
