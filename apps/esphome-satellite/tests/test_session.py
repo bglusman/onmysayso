@@ -214,7 +214,7 @@ async def test_a_reply_the_device_never_fetched_is_an_error_not_an_answer(caplog
     async with running(dev, Stt("one")) as s:
         await dev.wake()
         await dev.say(SPEECH)
-        await until(lambda: bool(dev.urls) and not s.transport._turns)
+        await until(lambda: bool(dev.urls) and "turn from kitchen-voice failed" in caplog.text)  # logged after the turn leaves the list
         assert "turn from kitchen-voice failed" in caplog.text
 
 
@@ -1384,6 +1384,9 @@ async def test_press_after_muted_reply_and_tv_start_is_not_refused_as_stale_foll
     from test_scenes import InMemoryAudioServer, SceneDevice
 
     class MuteAwareDevice(SceneDevice):
+        async def wake_words_on(self, on: bool) -> None:
+            pass  # the session turns them off while a follow-up plays
+
         async def _playback(self, url: str) -> None:
             await self._sound(url)
             self.state = "IDLE"
@@ -1427,7 +1430,8 @@ async def test_press_after_muted_reply_and_tv_start_is_not_refused_as_stale_foll
     # Control: when NOT muted, a follow-up granted before playback began IS still refused once playback starts.
     s2 = Session(cfg, stt=Stt(), tts=Tts(), brain=Brain(), picker=_Recognized(), vad_factory=EnergyVad,
                  stand_in=type("D", (), {"muted": False, "up": True, "wants_flac": False, "can_listen_while_playing": False,
-                                         "event": lambda *a, **kw: None, "wake_words_active": ["okay_nabu"]})())
+                                         "event": lambda *a, **kw: None, "wake_words_active": ["okay_nabu"],
+                                         "wake_words_on": lambda self, on: asyncio.sleep(0)})())
     s2.transport._going_on = True
     s2._playback_heard(True)
     assert await s2.transport.on_start(None) is False
