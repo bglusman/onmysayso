@@ -134,10 +134,8 @@ def _prompt_room_line(raw_room: object) -> str:
     if raw_room.startswith(("!", "#")):  # a chat's id, never shown: it says where the words came from, not where somebody is
         return ("\n\nThis turn is from a chat, not from a room of the home: the person may be anywhere. "
                 "If where they are matters, ask.")
-    if any(ord(c) < 32 or ord(c) == 127 or c in "\u0085\u2028\u2029" for c in raw_room):
-        return ""
-    room_name = " ".join(raw_room.replace("_", " ").split())
-    if not room_name or len(room_name.split()) > 5 or not _PROMPT_ROOM_RE.fullmatch(room_name):  # a name, not a sentence
+    room_name = m.spoken_room_name(raw_room)
+    if not room_name or m.room_name_problem(raw_room):  # a name, not a sentence
         return ""
     return f"\n\nThis turn is from the {room_name}."
 
@@ -2004,6 +2002,9 @@ class HouseholdBrain:
         cfg.state_dir.mkdir(parents=True, exist_ok=True)
         self._records: dict[str, DeviceRecord] = cfg.device_records()
         self._language, self._people = cfg.language, dict(cfg.people)
+        if self._language is None or not self.english_replies:
+            log.warning('"private" and "off the record" are recognised only in English: said in another language, a turn is '
+                        'remembered and sent as a normal one (a device with "default_mode": "private" needs no phrase)')
         self._household_words: tuple[str, ...] = cfg.words
         n_private = sum(1 for p in cfg.people.values() if p.words)
         if self._household_words or n_private:
@@ -2326,6 +2327,11 @@ class HouseholdBrain:
     def voice_newcomers_can_manage(self) -> bool:
         """Whether people introduced by voice may introduce others, change kinds, or remove voices."""
         return self._cfg.gateway.voice_newcomers_can_manage
+
+    @property
+    def english_replies(self) -> bool:
+        """False only when a language other than English is named: voice clients then leave replies as written."""
+        return self._language is None or "english" in self._language.lower().split()
 
     @property
     def router_features(self) -> tuple[str, ...]:

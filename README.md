@@ -221,6 +221,7 @@ The repository uses Python 3.12 (`>=3.12,<3.13`) and `uv` pinned to `0.14.0` (`s
   - **Turn off raw audio recording**: Unset `ONMYSAYSO_RAW_AUDIO_DIR`, `ONMYSAYSO_RAW_AUDIO_ACCOUNT`, and `ONMYSAYSO_DEBUG_AUDIO`, and remove `[recording]` (or set `enabled = false`).
   - **Turn off core request logging**: Omit `"debug"` or set `"save_requests": false` in `household.json`.
   - **Keep speech off hosted models**: point `llm` at a model on your own network, leave `hosted` out, set `decisions.router` to `"local"` or `"off"`, and keep `questions_judge` `"local"`. Saying `"private"` or `"off the record"` does not change which `llm` answers.
+  - **Private words are English.** The core recognises "private" and "off the record" (and "keep this private", "privately") **in English only**, and has no setting for other words. Said in another language, the turn is an ordinary one: it is remembered and sent like any other. For a microphone where that matters, set `"default_mode": "private"` (or `"off_the_record"`) on its device in `household.json`.
 
 ## Reporting a problem safely
 
