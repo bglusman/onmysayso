@@ -25,6 +25,7 @@ from wyoming.audio import AudioChunk, AudioStart, AudioStop
 from wyoming.event import async_read_event, async_write_event
 
 from livekit_agent.config import CoreConfig
+from livekit_agent import room_agent  # noqa: F401 - loaded with the file: the libraries behind it set loggers and warning filters
 from livekit_agent.lk_transport import CallStream, LiveKitTransport
 
 RINA = "@alice:example.org"  # the adult of the made-up core
@@ -292,3 +293,26 @@ async def test_a_reply_ends_while_a_book_goes_on_under_it() -> None:
         await wait_until(lambda: len(transport._source.sent) > before + RATE, 5)  # and the book goes on
     finally:
         await transport.leave()
+
+
+async def test_a_matrix_call_can_be_played_into_before_its_core_starts():
+    from test_matrix import FakeHomeserver, StubCore, serve, session_for
+
+    seen = []
+
+    class PlayingCore(StubCore):
+        def __init__(self):
+            super().__init__()
+            self._brain = SimpleNamespace(set_stream_sink=seen.append)
+
+        async def run(self, transport):
+            seen.append("run")
+            await transport.join()
+
+    hs = FakeHomeserver()
+    async with serve(hs) as url:
+        session, _, _, _, client = session_for(url, hs, allow_unencrypted_rooms=True)
+        session._build_core = lambda _cfg, **_: PlayingCore()
+        await asyncio.wait_for(session.run(), 5)
+        await client.close()
+    assert [type(x).__name__ for x in seen] == ["CallStream", "str"]  # the sink first: a core connected without one cannot play
