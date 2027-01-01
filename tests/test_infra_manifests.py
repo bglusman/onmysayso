@@ -1158,7 +1158,7 @@ def test_household_takes_a_local_decision_key_only_with_a_site_endpoint(tmp_path
 
 def test_a_service_of_this_repository_has_a_home_of_its_own():
     """Under DynamicUser, Python finds no home directory on a system without nss-systemd (Debian 12), and the core stopped at its start."""
-    ours = [p for p in (ROOT / "deploy").glob("*/*.service.tmpl") if "${app_dir}/.venv" in p.read_text() and "DynamicUser=yes" in p.read_text()]
-    assert {p.parent.name for p in ours} == {"core", "esphome-satellite"}
+    ours = [p for p in (ROOT / "deploy").glob("*/*.service.tmpl") if ("${app_dir}/.venv" in p.read_text() or "${venv_dir}" in p.read_text()) and "DynamicUser=yes" in p.read_text()]
+    assert {p.parent.name for p in ours} == {"core", "esphome-satellite", "nightly-replay"}
     for p in ours:
         assert "\nEnvironment=HOME=${state_dir}\n" in p.read_text(), p

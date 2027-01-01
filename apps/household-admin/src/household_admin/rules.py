@@ -67,6 +67,11 @@ def _room(**facts: Any) -> dict[str, Any]:
     return {"room_known": True, "room_has_speaker": False, "has_default_room": True, "private_room": False, "action_kind": "start", "single_speaker": False, "outside": False, **facts}
 
 
+def _mistake(**facts: Any) -> dict[str, Any]:
+    return {"profile": "adult", "guest": False, "lowered": False, "voice_known": True, "perhaps_the_tv": False,
+            "private_turn": False, "no_store": False, "count_today": 0, "room": "kitchen", "place": "home", **facts}
+
+
 RULES: tuple[Rule, ...] = (
     Rule("unsure_wake", "Not sure it was meant", "It heard something like its name, and is not sure that it was meant. What now?",
          "It asks “did you mean me?” when it is in doubt, and stays silent when it was most likely not meant.",
@@ -175,6 +180,16 @@ RULES: tuple[Rule, ...] = (
                  'function decide(facts)\n    if facts.own then\n        return delegate("builtin", facts)\n    end\n    return { action = "quiet" }\nend\n'),
           Choice("anybody", "Any voice at all", "Also what may be the television ends it.",
                  'function decide(facts)\n    return { action = "end" }\nend\n')), everyday=True),
+    Rule("mistake_capture", "Saving a marked moment", "Somebody says “that was wrong”. Save the turn before so the house can learn from it?",
+         "Known adults and teens are saved with their words; children are counted and saved without words; guests and unknown voices are not saved. Private and off-the-record turns are never saved whatever this rule says.",
+         (("An adult says that was wrong", _mistake()),
+          ("A child says that was wrong", _mistake(profile="child")),
+          ("A guest says that was wrong", _mistake(profile="guest", guest=True, voice_known=False)),
+          ("Off the record", _mistake(no_store=True))),
+         (Choice("never", "Never save marked moments", "Disables saving moments for everybody.",
+                 'function decide(facts)\n    return { mode = "none", daily_limit = 0 }\nend\n'),
+          Choice("adults_only", "Only adults, never children or teens", "Only known adults may save moments.",
+                 'function decide(facts)\n    if facts.profile == "adult" then\n        return delegate("builtin", facts)\n    end\n    return { mode = "none", daily_limit = 0 }\nend\n'))),
 )
 BY_NAME = {r.name: r for r in RULES}
 # These decide who may do what, what is kept and which model hears it. A script for them is the owner's, on the page.

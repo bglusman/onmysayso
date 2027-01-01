@@ -51,6 +51,7 @@ class HistoryTurn:
     core_private_reply: bool = False  # the core read out something from a private record into the reply
     seen_by: EndpointKey | None = None  # the LLM endpoint that was already sent user_text and reply_text
     private_since: float | None = None  # when the private matter it belongs to was last named; turns beside it take that time over
+    mark_tainted: bool = False  # True when private content beyond a person's own normal turns touched this turn
 
 
 def _event(t: HistoryTurn, session_id: str, kind: str, text: str) -> Event:
@@ -84,6 +85,13 @@ class ConnectionHistory:
     def may_be_traced_for_everyone(self) -> bool:
         """False while a turn said off the record, or one a memory zone refused, is in the window: the next prompts repeat it."""
         return not any(turn.no_store or turn.refused for turn in self._turns)
+
+    def has_taint(self) -> bool:
+        """True while any turn in the window is off the record, private, tainted by private context, or refused by a zone."""
+        return any(
+            turn.no_store or turn.private_turn or turn.core_private_reply or turn.refused or turn.mark_tainted
+            for turn in self._turns
+        )
 
     def just_offered_books(self) -> bool:
         return bool(self._turns) and self._turns[-1].offered_books

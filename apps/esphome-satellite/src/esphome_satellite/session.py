@@ -81,6 +81,7 @@ class Session:
         transcriber = stt or WyomingTranscriber(cfg.stt.host, cfg.stt.port, language=cfg.stt_language)
         hint_cb = getattr(transcriber, "set_hints", None)
         self._brain = brain or CoreBrain(replace(cfg.core, heartbeat_s=HEARTBEAT_S), token or "", room=cfg.room, in_house=True,
+                                          satellite_kind="room_speaker",
                                           records_all=records_everyone(env, [s.identity for s in cfg.speakers()]),
                                           watch=cfg.playback.sources, on_playback=self._playback_heard,
                                           is_playing=(lambda: self.playback.active) if cfg.playback.sources else None,

@@ -1387,6 +1387,10 @@ class RoomQuestions:
     def _takes_part(self) -> bool:
         return self.games.takes_part((self.device, self.room), self.player)
 
+    def is_appeal(self, text: str) -> bool:
+        """Whether ``text`` is this player's appeal against the last ruling."""
+        return self._takes_part() and self._is_appeal(text)
+
     def _is_appeal(self, text: str) -> bool:
         """Said straight after a fault against a person. "Fault" is always about the other side's move; "challenge" is too when
         it gives a reason and there is such a move."""

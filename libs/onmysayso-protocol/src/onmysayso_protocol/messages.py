@@ -20,6 +20,7 @@ PROTOCOL_VERSION = 1
 SUPPORTED_VERSIONS = (1,)
 
 CLIENT_KINDS = ("web", "ios", "watch", "satellite")
+SATELLITE_KINDS = ("room_speaker", "computer", "matrix_call", "matrix_chat")
 INPUTS = ("audio", "text", "game_timeout")
 MODES = ("normal", "private", "off_the_record")  # least to most restrictive (same order as onmysayso_memory)
 # A gateway's own ceiling for the speaker, sent with the turn: it lowers what the server grants and never raises it.
@@ -326,6 +327,7 @@ class Hello:
     in_house: bool | None = None  # True: ``room`` is a room of the house and this device speaks in it (a satellite; never a chat or a call)
     version: BuildVersion | None = None  # optional running commit (short sha) and ISO date
     stt_host: str | None = None  # optional STT server host/IP used for stt_hints policy (never credentials or path)
+    satellite_kind: str | None = None  # informational: which kind of satellite connected
     type: str = "hello"
 
 
@@ -610,6 +612,7 @@ def _watch(value: Any) -> list[str]:
 _CLIENT: dict[str, tuple[type, dict[str, Check]]] = {
     "hello": (Hello, {"protocol": _int("protocol", 1, 1000), "device_id": _ident_check("device_id"),
                       "token": _token, "client_kind": _enum("client_kind", CLIENT_KINDS), "capabilities": _caps,
+                      "satellite_kind": _opt(_enum("satellite_kind", SATELLITE_KINDS)),
                       "room": _opt(_room), "watch": _opt(_watch), "smoke": _opt(_bool("smoke")),
                       "in_house": _opt(_bool("in_house")), "version": _opt(_build_version),
                       "stt_host": _opt(_stt_host)}),

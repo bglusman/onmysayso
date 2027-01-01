@@ -159,6 +159,7 @@ class Session:
             if token is None:
                 raise ConfigError(f"set {cfg.core.token_env} in the environment (this device's own token for the core)")
             brain = CoreBrain(replace(cfg.core, heartbeat_s=HEARTBEAT_S), token, room=cfg.room, in_house=True,
+                              satellite_kind="computer",
                               records_all=records_everyone(env, [s.identity for s in speakers]),
                               stt_host=cfg.stt.host,
                               on_stt_hints=hint_cb if callable(hint_cb) else None)

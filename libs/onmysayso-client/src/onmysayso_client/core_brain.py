@@ -144,6 +144,7 @@ class _CoreClient:
         version: BuildVersion | None = None,
         stt_host: str | None = None,
         on_stt_hints: Callable[[tuple[str, ...], tuple[str, ...]], Any] | None = None,
+        satellite_kind: str | None = None,
     ) -> None:
         self._watch, self._on_playback, self._is_playing = watch, on_playback, is_playing
         self._version = version if version is not None else read_version()
@@ -151,6 +152,7 @@ class _CoreClient:
         self._on_stt_hints = on_stt_hints
         self.stt_names: tuple[str, ...] = ()
         self.stt_terms: tuple[str, ...] = ()
+        self._satellite_kind = satellite_kind
         self.core_version: BuildVersion | None = None
         self._stream_player = stream_player
         self._stream_url_play = stream_url_play
@@ -266,7 +268,7 @@ class _CoreClient:
             hello = m.Hello(protocol=1, device_id=self._cfg.device_id, token=self._token,
                             client_kind="satellite", capabilities=caps, room=self._room or None, watch=list(self._watch) or None,
                             smoke=True if self._smoke else None, in_house=True if self._in_house else None,
-                            version=self._version, stt_host=self._stt_host)
+                            version=self._version, stt_host=self._stt_host, satellite_kind=self._satellite_kind)
             await asyncio.wait_for(ws.send_str(m.encode(hello)), timeout=timeout_s)
 
             raw_msg = await asyncio.wait_for(ws.receive(), timeout=timeout_s)
@@ -931,6 +933,7 @@ class CoreBrain:
         version: BuildVersion | None = None,
         stt_host: str | None = None,
         on_stt_hints: Callable[[tuple[str, ...], tuple[str, ...]], Any] | None = None,
+        satellite_kind: str | None = None,
     ) -> None:
         """``watch``: media players this device can hear; ``on_playback`` is told whether any of them plays.
         ``records_all``: this device saves the sound of everyone who speaks here. If not, it says so while the core debugs.
@@ -942,6 +945,7 @@ class CoreBrain:
         self._on_stt_hints = on_stt_hints
         self.stt_names: tuple[str, ...] = ()
         self.stt_terms: tuple[str, ...] = ()
+        self._satellite_kind = satellite_kind
         self.core_version: BuildVersion | None = None
         self._records_all = records_all
         self._smoke, self._in_house = smoke, in_house
@@ -1061,6 +1065,7 @@ class CoreBrain:
                 version=self._version,
                 stt_host=self._stt_host,
                 on_stt_hints=self._on_stt_hints,
+                satellite_kind=self._satellite_kind,
             )
             self._clients[account_key] = client
 
