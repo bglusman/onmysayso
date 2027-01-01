@@ -6,6 +6,8 @@ import ast
 import asyncio
 import io
 import logging
+import os
+import signal
 import stat
 import wave
 from collections.abc import Callable
@@ -172,6 +174,10 @@ class FakeRoomDevice:
             self._rec_state_cb(SwitchState(key=10, state=False))
 
 
+# A recording that runs its full time: 1.2 s, well above a loaded machine's pause, as the fake sends its audio only while the loop runs.
+FULL_MINUTES = 0.02
+
+
 async def _resolve(host: str, port: int) -> str:
     return "192.0.2.10"
 
@@ -197,7 +203,7 @@ def test_records_owner_only_16khz_mono_wav_and_switches_off(tmp_path: Path) -> N
     path = asyncio.run(
         record_room(
             "voice.local",
-            minutes=0.003,
+            minutes=FULL_MINUTES,
             out_dir=tmp_path,
             make_client=fake.factory,
             resolve_host=_resolve,
@@ -237,7 +243,7 @@ def test_collision_never_overwrites_existing_wav(tmp_path: Path) -> None:
     path = asyncio.run(
         record_room(
             "voice.local",
-            minutes=0.002,
+            minutes=FULL_MINUTES,
             out_dir=tmp_path,
             make_client=fake.factory,
             resolve_host=_resolve,
@@ -373,7 +379,7 @@ def test_initial_switch_off_echo_after_command_does_not_abort_recording(tmp_path
 
     fake.switch_command = delayed_echo  # type: ignore[method-assign]
     path = asyncio.run(
-        record_room("voice.local", minutes=0.003, out_dir=tmp_path, make_client=fake.factory, resolve_host=_resolve, say=said.append)
+        record_room("voice.local", minutes=FULL_MINUTES, out_dir=tmp_path, make_client=fake.factory, resolve_host=_resolve, say=said.append)
     )
 
     assert not any("turned off on the device" in line for line in said)
@@ -395,6 +401,72 @@ def test_stops_and_saves_audio_when_device_disconnects(tmp_path: Path) -> None:
     with wave.open(str(path), "rb") as w:
         assert w.readframes(w.getnframes()) == pcm
     assert any("disconnected" in line for line in said)
+
+
+@pytest.mark.parametrize("how", ["turn_off_recording", "mute", "stalled"])
+def test_recording_that_ends_far_too_early_is_an_error_naming_both_lengths(
+    tmp_path: Path, how: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    three_seconds = b"\x01\x00" * 48000
+    said: list[str] = []
+
+    def stop_soon(dev: FakeRoomDevice) -> None:
+        dev._stream_task = asyncio.create_task(dev._stream())
+        if how != "stalled":
+            asyncio.get_running_loop().call_later(0.02, getattr(dev, how))
+
+    fake = FakeRoomDevice(on_switch_on=stop_soon, audio_chunks=[three_seconds])
+    minutes = 10.0
+    if how == "stalled":  # nothing says it stopped: the time passes and the audio is not there
+        minutes = 0.02  # 1.2 s
+        monkeypatch.setattr(record_room_mod, "SHORT_BY_S", 1.0)
+        fake.audio_chunks = [b"\x01\x00" * 1600]
+
+    with pytest.raises(ConfigError) as err:
+        asyncio.run(record_room("voice.local", minutes=minutes, out_dir=tmp_path, make_client=fake.factory,
+                                resolve_host=_resolve, say=said.append))
+
+    asked, got = ("600 s", "3.0 s") if how != "stalled" else ("1 s", "0.1 s")
+    assert f"asked for {asked}" in str(err.value) and f"recorded {got}" in str(err.value)
+    assert any("saved" in line for line in said)  # the partial file is kept and named
+    assert len(list(tmp_path.glob("*.wav"))) == 1
+
+
+def test_cli_exits_non_zero_for_a_short_recording(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fake = FakeRoomDevice(audio_chunks=[b"\x01\x00" * 160], disconnect_on_audio=True)
+    real = record_room_mod.record_room
+
+    async def with_fake(host: str, port: int, **kw: Any) -> Path:
+        return await real(host, port, make_client=fake.factory, resolve_host=_resolve, **kw)
+
+    monkeypatch.setattr("esphome_satellite.__main__.record_room", with_fake)
+    cfg_file = tmp_path / "sat.toml"
+    cfg_file.write_text(
+        '[device]\nhost = "127.0.0.1"\n'
+        '[room]\nname = "den"\nkind = "shared"\naccount = "den-voice"\n'
+        '[core]\nurl = "ws://127.0.0.1:1/ws"\ndevice_id = "den-voice"\ntoken_env = "UNUSED"\n'
+        '[stt]\nhost = "127.0.0.1"\nport = 1\n'
+        '[tts]\nhost = "127.0.0.1"\nport = 2\n'
+    )
+
+    assert main(["--config", str(cfg_file), "record-room", "--minutes", "10", "--out", str(tmp_path / "out")]) != 0
+    err = capsys.readouterr().err
+    assert "asked for 600 s" in err and "recorded 0.0 s" in err
+
+
+def test_recording_ended_with_ctrl_c_is_no_error(tmp_path: Path) -> None:
+    def interrupt_soon(dev: FakeRoomDevice) -> None:
+        dev._stream_task = asyncio.create_task(dev._stream())
+        asyncio.get_running_loop().call_later(0.05, os.kill, os.getpid(), signal.SIGINT)
+
+    fake = FakeRoomDevice(on_switch_on=interrupt_soon)
+    path = asyncio.run(record_room("voice.local", minutes=10, out_dir=tmp_path, make_client=fake.factory,
+                                   resolve_host=_resolve, say=lambda _: None))
+
+    assert path.exists()
+    assert fake.switch_commands == [(10, True), (10, False)]
 
 
 def test_late_busy_log_switches_off_removes_empty_wav_and_raises(tmp_path: Path) -> None:
@@ -744,7 +816,7 @@ def test_close_flush_failure_raises_incomplete(tmp_path: Path, monkeypatch: pyte
     said: list[str] = []
 
     with pytest.raises(ConfigError, match=r"incomplete.*\.wav"):
-        asyncio.run(record_room("voice.local", minutes=0.002, out_dir=tmp_path, make_client=fake.factory, resolve_host=_resolve, say=said.append))
+        asyncio.run(record_room("voice.local", minutes=FULL_MINUTES, out_dir=tmp_path, make_client=fake.factory, resolve_host=_resolve, say=said.append))
 
     assert fake.switch_commands == [(10, True), (10, False)]
     assert any("incomplete" in line for line in said)
@@ -789,7 +861,7 @@ def test_second_client_log_mid_recording_does_not_abort_or_hide_wav(tmp_path: Pa
     fake = FakeRoomDevice(audio_chunks=[pcm], on_switch_on=stream_then_log_busy)
     with caplog.at_level(logging.WARNING, logger="esphome_satellite.record_room"):
         path = asyncio.run(
-            record_room("voice.local", minutes=0.002, out_dir=tmp_path, make_client=fake.factory, resolve_host=_resolve, say=said.append)
+            record_room("voice.local", minutes=FULL_MINUTES, out_dir=tmp_path, make_client=fake.factory, resolve_host=_resolve, say=said.append)
         )
 
     assert path.exists()

@@ -18,6 +18,7 @@ import signal
 import sys
 from pathlib import Path
 
+from onmysayso_protocol.messages import room_name_problem
 from onmysayso_client.core_brain import CoreBrain
 from onmysayso_client.people import check_people, learn_voice, who
 from onmysayso_voice.speakerid.policy import Policy, ProfileStore, find_collisions
@@ -125,6 +126,8 @@ async def check(cfg: Config) -> int:
         bad += not ok
         print(("ok       " if ok else "PROBLEM  ") + what)
 
+    if problem := room_name_problem(cfg.room):
+        print(f"note     [room] name of {cfg.core.device_id}: {problem}")
     try:
         devices, wanted = SoundDeviceBackend().devices(), ((cfg.input, False), (cfg.output, True))
     except DeviceNotFound as e:   # the rest can be checked without sound
