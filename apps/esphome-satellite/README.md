@@ -111,8 +111,8 @@ known from then on, on every device that shares the same voice file and does not
 somebody in `accounts` is removed by learning the file anew. Names must be heard as they are written. For a child the adult says yes.
 "Meet Alex", for somebody known who is not recognized here, or Alex's own "Learn my voice", adds how they sound at this microphone. With `still_learning`, "Hi, it's Alex"
 is believed when the voice is nearer to Alex's than to anybody else's, and voices go on being learned: easier, and easier to fool.
-What the new person answers does not reach the core; what others ask meanwhile, and what is said to be private, does. Speech that is said to be private is not learned from: "private", "off the record", and what `private_phrases` lists. The device does not know the core's
-settings, so repeat your own phrases there; speech that is private only by the core's `default_mode` is learned from. The voices saved are numbers, not sound.
+What the new person answers does not reach the core; what others ask meanwhile, and what is said to be private, does. Speech that is said to be private is not learned from: "private", "off the record", and what `private_phrases` lists. These words only stop the learning here: the core knows
+only the English ones and has no setting for more. Speech that is private only by the core's `default_mode` is learned from. The voices saved are numbers, not sound.
 
 **Where it speaks.** On the device, or with `[reply] speaker` on a loudspeaker of the computer this runs on, for a device whose own is
 too quiet. The device then plays silence (or noise far too faint to hear) of the same length, so its lights, its button and follow-ups work the same. If that output
@@ -164,6 +164,9 @@ the owner), sends nothing to speech-to-text, the core or text-to-speech, plays n
 including errors and Ctrl-C. A device that sends no audio fails with an error (instead of saving an empty 0.0 s file), a failed or
 short write exits non-zero and names the incomplete file, and an interruption mid-recording reports any WAV left on disk (or removes
 it if empty).
+
+A recording that ends more than 5 s short of `--minutes` (a wake word, the mute button or a lost connection ends it) is kept, but the
+command says how much is missing and exits non-zero. Ending it yourself with Ctrl-C is not an error.
 
 ## Set up
 

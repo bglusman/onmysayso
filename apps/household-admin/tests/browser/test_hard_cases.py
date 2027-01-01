@@ -79,7 +79,7 @@ OPENS: dict[str, Callable[[Visitor], Locator]] = {
     "a model": _chat, "an app": _app, "a right": lambda me: me.go("/people/Maya").page.get_by_role("switch", name=re.compile("^Open locks")),
     "unknown voices": lambda me: me.go("/rooms/kitchen-speaker").page.locator("label", has=me.key("unknown adult")), "goodbye": lambda me: me.go("/people/Theo").key("remove")}
 QUESTIONS = {
-    "a model": "Chat model: another-model", "an app": "Let this app in?", "a right": "Maya may open locks, garage doors and blinds",
+    "a model": "Chat model: another-model", "an app": "Let this app in?", "a right": "Maya may open locks, garage doors and blinds, and work the alarm",
     "unknown voices": "Unknown voices at Kitchen may do as much as an adult", "goodbye": "Remove Theo"}
 
 

@@ -24,7 +24,8 @@ account = "office-owner"              # the account in this device's own entry i
 # newcomers = { robin = "office-robin" } # who may be introduced aloud ("Meet Robin", said by an adult whose voice is known)
 # children = ["robin"]                  # which accounts or newcomers are children: always restricted; adult agrees to learn
 # still_learning = false                # true believes a spoken name when nearest and keeps learning (easier to fool; off by default)
-# private_phrases = ["between us"]      # what your core takes for private besides "private" and "off the record": not learned from
+# private_phrases = ["between us"]      # more words after which speech is not learned from
+# # The core knows only the English "private" and "off the record"; these words do not make it keep anything private.
 # sensitivity = "balanced"              # "relaxed", "balanced" or "strict"; sets the limits below unless overridden
 # threshold = 0.4                       # how alike a voice must be (model-specific; inspect with `local-satellite who`)
 # margin = 0.05                         # how far ahead of the next voice it must be
@@ -59,6 +60,7 @@ sample_rate = 24000
 # "transcript": EVERYTHING said is sent to the speech-to-text server to look for the phrase; needs
 #               allow_pre_wake_transcription = true.
 # "off":        answers everything it hears.
+# The "acoustic" detector is an English model; for a phrase in another language use "transcript".
 wake = "acoustic"
 trust_wake_model = false              # true: after the wake model hears you, take what follows even if the phrase is written
                                       # down wrongly (fewer requests lost; a false wake followed by speech gets an answer)

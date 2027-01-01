@@ -6,6 +6,7 @@ import json
 import os
 import time
 import wave
+from dataclasses import replace
 
 import numpy as np
 import pytest
@@ -1440,3 +1441,16 @@ async def test_press_after_muted_reply_and_tv_start_is_not_refused_as_stale_foll
     s2._playback_heard(False)
     s2.device.muted = True
     assert s2.transport._go_on() is False
+
+
+@pytest.mark.parametrize(("name", "said"), [("the small room upstairs on left", True), ("the small room upstairs left", False)])
+async def test_check_says_when_the_assistant_will_not_be_told_the_room_name(monkeypatch, capsys, name, said):
+    from esphome_satellite import __main__ as cli
+
+    async def no_device(host, port):
+        raise OSError
+
+    monkeypatch.setattr(cli, "ipv4_address", no_device)
+    cfg = replace(config(), room=name)
+    await cli.check(cfg)
+    assert (f"[room] name of {cfg.core.device_id}: the assistant is not told the room name" in capsys.readouterr().out) is said

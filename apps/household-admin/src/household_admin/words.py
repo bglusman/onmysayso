@@ -29,7 +29,7 @@ CAPS: dict[str, tuple[str, str]] = {  # right -> what somebody may do with it, a
     "WEB_EGRESS": ("search the web", "The search words leave the house."),
     "HOSTED_MODELS": ("be answered by an online model", "What they say leaves the house as text."),
     "PRIVACY_OVERRIDE": ("change privacy rules by saying so", ""),
-    "LOCKS": ("open locks, garage doors and blinds", "A voice is a good hint and a poor password: a recording can fool it."),
+    "LOCKS": ("open locks, garage doors and blinds, and work the alarm", "A voice is a good hint and a poor password: a recording can fool it."),
     "PURCHASES": ("buy things", "No skill buys anything today."),
     "READ_PRIVATE_MEMORY": ("hear their own private notes read out", "Anybody in the room hears them too."),
     "HOSTED_AUDIO": ("have the sound of their voice sent to an online service", "No skill does this today."),
