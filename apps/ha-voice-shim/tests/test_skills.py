@@ -2,6 +2,7 @@
 
 import copy
 import json
+import threading
 
 import pytest
 
@@ -478,3 +479,14 @@ def test_shim_tools_run_supplies_memory_policy_when_memory_is_none(kit, monkeypa
     tools = shim_skills.ShimTools(kit.FakeHA(), TimerManager(lambda _: None), None)
     tools.run("get_time", {})
     assert len(seen) == 1 and isinstance(seen[0], MemoryPolicy)
+
+
+def test_tool_calls_without_a_memory_store_do_not_start_a_thread_each(kit):
+    from ha_voice_shim import skills as shim_skills
+    from onmysayso_tools.logic import TimerManager
+
+    tools = shim_skills.ShimTools(kit.FakeHA(), TimerManager(lambda _: None), None)
+    before = threading.active_count()
+    for _ in range(5):
+        tools.run("get_time", {})
+    assert threading.active_count() == before

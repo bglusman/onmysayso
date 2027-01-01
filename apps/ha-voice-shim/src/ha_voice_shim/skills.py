@@ -250,6 +250,8 @@ class ShimTools:
     def __init__(self, ha: HaClient, timers: TimerManager | TimerScheduler, memory: Any | None, user: str = "robin") -> None:
         from onmysayso_tools.tools import BY_NAME
         self.host, self.memory, self.user = _ToolHost(ha, timers), memory, user
+        # one stand-in for the life of the shim: each MemoryPolicy starts a writer thread
+        self._no_memory = None if memory is not None else make_memory("none")
         base = tuple(n for n in SHIM_TOOLS if memory is not None or n not in ("memory_search", "remember"))
         self.base_names = base
         self.names = base + TIMER_TOOLS  # every tool the shim runs (its calls are stripped from replies to HA)
@@ -311,7 +313,7 @@ class ShimTools:
         if name in TIMER_TOOLS and (private or no_store):
             return "refused: timers are not available on a private or off-the-record turn"
         sid = self.memory.session_id() if self.memory is not None else ""
-        mem = self.memory if self.memory is not None else make_memory("none")
+        mem: Any = self.memory if self.memory is not None else self._no_memory
         ctx = ToolContext(self.host, mem, user, sid, private=private, no_store=no_store, child=child,
                           turn_id=turn_id)
         out = dispatch(name, args if isinstance(args, dict) else {}, ctx)

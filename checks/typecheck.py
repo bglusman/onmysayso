@@ -25,7 +25,7 @@ NOT_CHECKED: dict[str, str] = {
     "apps/*/tests": "app tests",
     "libs/*/tests": "library tests",
 }
-IGNORED_DIRS = frozenset({".git", ".venv", ".data", ".pytest_cache", ".ruff_cache", "__pycache__", "node_modules", "build", "dist"})
+IGNORED_DIRS = frozenset({".claude", ".git", ".venv", ".data", ".pytest_cache", ".ruff_cache", "__pycache__", "node_modules", "build", "dist"})
 # Fewer files than this means the scope itself went missing (433 when all non-test code entered the gate).
 FLOOR = 400
 
