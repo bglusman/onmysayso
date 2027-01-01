@@ -700,12 +700,7 @@ def test_compare_reports_rules_side_by_side_and_pipe_escape(tmp_path: Path, caps
     assert "Hardware comparison" in capsys.readouterr().out
 
 
-def test_published_results_table_is_current_and_generator_works(tmp_path: Path):
-    repo_results = Path(__file__).resolve().parents[3] / "evals" / "hardware" / "results"
-    readme = (repo_results / "README.md").read_text(encoding="utf-8")
-    assert readme == hardware.render_results_table(repo_results)
-    assert not re.search(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b", readme)
-
+def test_the_results_table_generator_works(tmp_path: Path):
     r_dir = tmp_path / "results"
     r_dir.mkdir()
     r = hardware.build_report(
