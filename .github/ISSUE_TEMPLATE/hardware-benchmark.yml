@@ -1,0 +1,70 @@
+name: Hardware benchmark result
+description: Submit privacy-safe results from `python -m onmysayso_bench.hardware`
+title: "[hw-bench] "
+labels: ["benchmark", "hardware"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Submit results produced by `uv run python -m onmysayso_bench.hardware --out run.json`.
+        See `docs/BENCHMARKING.md` for reference models and server instructions.
+        **Do not paste host names, user names, file paths, IP addresses, or API keys.**
+  - type: input
+    id: suite_version
+    attributes:
+      label: Suite version
+      description: Copy `suite_version` from the JSON report (for example `hw-bench-v1`).
+      placeholder: hw-bench-v1
+    validations:
+      required: true
+  - type: input
+    id: hardware
+    attributes:
+      label: Hardware summary
+      description: Chip / GPU, architecture, and RAM (no host name).
+      placeholder: Apple M4 Max (arm64, 64 GB) or NVIDIA DGX Spark (aarch64, 128 GB)
+    validations:
+      required: true
+  - type: input
+    id: os_driver_power
+    attributes:
+      label: OS, driver, and power mode
+      placeholder: Linux 6.x / NVIDIA 5xx.xx / nvpmodel=...
+    validations:
+      required: true
+  - type: textarea
+    id: command
+    attributes:
+      label: Command run
+      description: Exact command flags with any private URLs/paths replaced by placeholders.
+      render: shell
+    validations:
+      required: true
+  - type: textarea
+    id: markdown_summary
+    attributes:
+      label: Markdown summary
+      description: Paste the contents of `run.md` printed by `onmysayso_bench.hardware`.
+      render: markdown
+    validations:
+      required: true
+  - type: textarea
+    id: json_report
+    attributes:
+      label: JSON report (optional if submitted by PR)
+      description: Paste the contents of `run.json`.
+      render: json
+    validations:
+      required: false
+  - type: textarea
+    id: notes
+    attributes:
+      label: Notes / unverified details
+      description: Background load, thermal throttling, server build flags, or anything unusual.
+  - type: checkboxes
+    id: privacy
+    attributes:
+      label: Privacy checklist
+      options:
+        - label: This report contains no host names, user names, file paths, network addresses, or API keys.
+          required: true
