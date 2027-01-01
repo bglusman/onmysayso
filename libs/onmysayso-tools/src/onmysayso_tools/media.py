@@ -34,6 +34,7 @@ from onmysayso_protocol import messages as proto_m
 from onmysayso_tools.announce import external_input
 from onmysayso_tools.audiobookshelf import AbsBook, AbsClient, AbsError
 from onmysayso_tools.ha import PLAYER_FREE, AllowlistError, HaClient, HaError
+from onmysayso_tools.music_kinds import kind_asked, kind_words
 from onmysayso_tools.outcome import Changed, Failed, Heard, Looked, Malformed, Unsure, Untried
 from onmysayso_tools.spotify import Found, SpotifyClient, SpotifyError, key, matches_name, music_name, words
 from onmysayso_tools.stream_proxy import STOP_REPORT_GRACE_S, IterableStreamSource, StreamChunkSource, StreamGrant, StreamRegistry
@@ -237,6 +238,26 @@ def _is_generic_music(query: str, *, origin: str = "") -> bool:
         return False
     toks = _bare(query)
     return bool(toks) and toks <= (_ANYTHING | _KINDS | _SMALL)
+
+
+def _of_kind(style: str, name: str) -> bool:
+    """Whether a playlist or station of this name is of that kind."""
+    return set(kind_words(style)) <= set(kind_words(name))
+
+
+def _named_as_book(said: str, query: str) -> tuple[bool, bool]:
+    """Whether the title itself was called an audiobook, or an ebook ("the audiobook Dune", "Dune as an e-book"). The word
+    elsewhere in the sentence ("stop the audiobook and play jazz") says nothing about this title."""
+    title = re.sub(r"^(?:the|a|an) ", "", _plain(query))
+    if not title or re.search(r"\b(?:audio ?|e ?)books?\b", title):
+        return False, False
+
+    def called(word: str) -> bool:
+        return bool(re.search(rf"\b{word}(?: version| copy)?(?: of| called| named)?(?: the| a| an)? {re.escape(title)}\b|"
+                              rf"\b{re.escape(title)}(?: as an?| the| on)? {word}\b", _plain(said)))
+
+    ebook = called("e ?book")
+    return called("audio ?book") and not ebook, ebook
 
 
 def _is_resembling_only(query: str, found: Found, *, origin: str = "") -> bool:
@@ -493,7 +514,8 @@ def _ma_pick(results: Mapping[str, list[dict[str, Any]]], query: str, mtype: str
                 return difflib.SequenceMatcher(None, run, "".join(key(h.found.name).split())).ratio()
 
             people = [h for h in hits if h.kind == "artist" and (source <= h.title or nearness(h) >= _ALIKE)]
-            people.sort(key=lambda h: (-backing(h), -nearness(h), h.rank))
+            # Somebody called that comes before a better-known one whose name only contains it.
+            people.sort(key=lambda h: (nearness(h) < _ALIKE, -backing(h), -nearness(h), h.rank))
             known = [h for h in people if backing(h)]  # an unknown artist called "Frozen" does not sing the songs of the film
             if known and not wanted & _ALBUM_WORDS:
                 return known[0].found
@@ -1521,12 +1543,30 @@ class MediaTool:
         asked_ebook = bool(_EBOOK_WORDS.search(said))
         asked_book = not explicit_music and bool(_AUDIOBOOK.search(said) or _EBOOK_WORDS.search(said) or _BOOK_WORDS.search(said))
         by_author = not explicit_music and bool(_BY_AUTHOR.search(query) or _BY_AUTHOR.search(said))
+        # "The audiobook Dune": the word for the kind decides, and music of that name is never a stand-in.
+        named_book, named_ebook = _named_as_book(said, query)
+        if named_book and not books:
+            return REFUSED_BOOK if self.config.audiobooks and self.abs is not None else NO_BOOKS
+        # "Play some jazz" asks for a kind of music: a playlist or a station, not a song or a book that is called "Jazz".
+        style = "" if origin or asked_book else kind_asked(query, said)
         hits: list[AbsBook] = []
         ebook_hits: list[Any] = []
+        if style and not about_books:
+            books = has_ebooks = False
         if books and (asked_book or by_author or not asked_music):
             hits = self._books_called(query, loose=asked_book or about_books)
         if has_ebooks and (asked_book or asked_ebook or by_author or not asked_music):
             ebook_hits = self._ebooks_called(query, loose=asked_book or asked_ebook or about_books)
+        if named_book and not ebook_hits:
+            return self._play_audiobook(query, "", False, room, entity, elsewhere=elsewhere, room_ask=room_ask, caller=caller)
+        if named_ebook and not has_ebooks:
+            return Untried("error: ebook reading is not turned on", "ebook reading is not turned on")
+        if named_ebook:
+            if not ebook_hits:
+                return self._play_ebook(query, "", room, entity, caller=caller)
+            hits = []
+        elif named_book and hits:
+            ebook_hits = []
         if hits and ebook_hits:
             title = spoken_title(hits[0].title)
             return BookOffer(f"I have {title} as both an audiobook and an ebook. Which would you like?")
@@ -1547,18 +1587,23 @@ class MediaTool:
             assert self.spotify is not None
             if mtype == "radio":
                 return Untried("error: Spotify cannot play radio; ask for an artist, album, song or playlist")
-            if (name := music_name(query)) is None:
+            if (name := music_name(style or query)) is None:
                 return Malformed("error: query must be just the name of an artist, album, song or playlist")
             try:
-                found = self.spotify.find(name, mtype)
+                found = self.spotify.find(name, "playlist" if style else mtype)
+                if style and found is not None and not _of_kind(style, found.name):
+                    found = None
             except SpotifyError as e:
                 if not (hits or ebook_hits):
                     raise
                 log.warning("music lookup failed, checking books instead: %s", _log_reason(e))
+            if found is None and style and not (hits or ebook_hits):
+                return Untried(f"Spotify has no {style} playlist. Nothing was changed. Say so; do not play another thing unasked.",
+                               f"I didn't find a {style} playlist", name=query, named=f"I didn't find a {style} playlist")
             if found is None and not (hits or ebook_hits):
                 return Untried(f"Spotify has nothing called {query}.", "Spotify has nothing by that name",
                                among="Spotify has nothing for {n} of those", name=query, named=f"Spotify has nothing called {query}")
-        name = _ma_name(query) if not problem and self.config.music_backend == "music_assistant" else None
+        name = _ma_name(style or query) if not problem and self.config.music_backend == "music_assistant" else None
         raw_hint = args["known_for"].strip() if isinstance(args.get("known_for"), str) else ""
         known_for = (raw_hint if self.config.music_backend == "music_assistant" and mtype in (None, "track") and not origin
                      and not _OTHER_VERSION.search(f"{query} {said}") and music_name(raw_hint) is not None else "")
@@ -1576,6 +1621,17 @@ class MediaTool:
                 if entry_id is None:
                     problem = Untried(f"error: the {room} speaker is not a Music Assistant player.",
                                       f"the {room} speaker is not a Music Assistant player")
+                elif style:
+                    found, titled = self._ma_find_kind(entry_id, style, mtype)
+                    if found is None and not (hits or ebook_hits):
+                        none = f"I didn't find a {style} playlist or station"
+                        if titled is None:
+                            return Untried(f"Music Assistant has no {style} playlist or station. Nothing was changed. Say so; do not "
+                                           "play another thing unasked.", none, name=query, named=none)
+                        act = MediaAction(room, entity, kind="music", title=titled.spoken, found=titled, query=query,
+                                          media_type=titled.kind, needs_egress=True, elsewhere=elsewhere)
+                        what = "a song" if titled.kind == "track" else "an album"
+                        return ConfirmAsk(f"{none}. There is {what} called {titled.spoken}. Shall I play that?", act)
                 else:
                     found, nearest = self._ma_find(entry_id, name, mtype, origin or "", known_for)
             except HaError as e:
@@ -1591,6 +1647,15 @@ class MediaTool:
                                "series), say that this cannot be played here.", "Music Assistant has nothing by that name",
                                among="Music Assistant has nothing for {n} of those", name=query,
                                named=f"Music Assistant has nothing called {query}")
+        # Part of a book's title, and no music of that very name: the book is offered, never another song started.
+        if (not (problem or hits or ebook_hits or origin or style) and books and not asked_music
+                and len(_title_key(query).split()) > 1 and (found is None or not found.exact)
+                and (near := self._books_called(query, loose=True))):
+            if len(near) > 1:
+                return self._start_one_of(near, query, room, entity, elsewhere=elsewhere, room_ask=room_ask, caller=caller)
+            title = spoken_title(near[0].title)
+            act = MediaAction(room, entity, kind="audiobook", title=title, item_id=near[0].item_id, elsewhere=elsewhere)
+            return ConfirmAsk(f"There is an audiobook called {title}. Shall I play it?", act)
         if ebook_hits and not hits:
             if problem or (self.config.music_backend in ("spotify", "music_assistant") and (found is None or not found.exact)):
                 return self._offer_ebook(ebook_hits[0], room, entity)
@@ -1606,8 +1671,10 @@ class MediaTool:
             return problem
         if self.config.music_backend == "plex" and mtype == "radio":
             return Untried("error: the Plex backend cannot play radio; ask for an artist, album, track or playlist")
+        if style and found is not None:
+            mtype = found.kind
         # A title that only resembles what was asked is offered, never played.
-        if found is not None and _is_resembling_only(query, found, origin=origin):
+        if found is not None and not style and _is_resembling_only(query, found, origin=origin):
             act = MediaAction(room, entity, kind="music", title=found.spoken, found=found, query=query,
                               media_type=mtype, needs_egress=self.config.music_backend in ("spotify", "music_assistant"),
                               elsewhere=elsewhere)
@@ -1671,6 +1738,16 @@ class MediaTool:
                     if song:  # chosen among all of them: a well-known band of that name stays the band
                         found = _ma_pick({**results, "tracks": [*(results.get("tracks") or ()), *song]}, query, mtype, origin, known_for=known_for)
         return found, nearest
+
+    def _ma_find_kind(self, entry_id: str, style: str, mtype: str | None) -> tuple[Found | None, Found | None]:
+        """A playlist or station of that kind; or, when there is none, a song or album of that very name, to ask about."""
+        only = mtype if mtype in ("playlist", "radio") else None
+        hits = _ma_hits(self.ha.music_assistant_search(entry_id, style, media_type=only, limit=10), style, None)
+        fitting = sorted((h for h in hits if h.kind in ("playlist", "radio") and _of_kind(style, h.found.name)),
+                         key=lambda h: (h.kind != "playlist", not h.found.exact, h.rank))
+        if fitting:
+            return fitting[0].found, None
+        return None, next((h.found for h in hits if h.kind in ("track", "album") and h.found.exact), None)
 
     def _no_music_here(self) -> Untried:
         return {"spotify": SPOTIFY_NO_STREAM, "plex": PLEX_NO_STREAM}.get(self.config.music_backend, NO_STREAM_BACKEND)
