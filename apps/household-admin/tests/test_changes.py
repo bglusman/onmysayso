@@ -282,15 +282,49 @@ def test_a_satellites_file_keeps_its_comments(home: Home, page: Page) -> None:
 
 
 def test_turn_silence_s_can_be_changed_on_admin_page_and_stays_bounded(home: Home, page: Page) -> None:
+    file = home.folder / "satellites" / "living-room-speaker.toml"
+    assert "turn_silence_s" not in tomllib.loads(file.read_text()).get("listening", {})
     sats = {s["id"]: s for s in page.op("satellites.list")["result"]["satellites"]}
     assert sats["living-room-speaker"]["listening"]["turn_silence_s"] == 0.6
+
+    # Saving at the default when the key is absent does not write turn_silence_s (protects older satellites).
+    page.do("satellites.set_listening", {"satellite": "living-room-speaker", "after_answer_s": 12, "turn_silence_s": 0.6})
+    listening = tomllib.loads(file.read_text())["listening"]
+    assert listening["listen_s"] == 12
+    assert "turn_silence_s" not in listening
+    assert page.refused("satellites.set_listening", {"satellite": "living-room-speaker", "turn_silence_s": 0.6})["code"] == "nothing"
+
+    # Non-default value writes the key; setting it back to default updates the existing key.
     page.do("satellites.set_listening", {"satellite": "living-room-speaker", "turn_silence_s": 1.2})
     sats = {s["id"]: s for s in page.op("satellites.list")["result"]["satellites"]}
     assert sats["living-room-speaker"]["listening"]["turn_silence_s"] == 1.2
-    file = home.folder / "satellites" / "living-room-speaker.toml"
     assert tomllib.loads(file.read_text())["listening"]["turn_silence_s"] == 1.2
+    page.do("satellites.set_listening", {"satellite": "living-room-speaker", "turn_silence_s": 0.6})
+    assert tomllib.loads(file.read_text())["listening"]["turn_silence_s"] == 0.6
+
     assert page.refused("satellites.set_listening", {"satellite": "living-room-speaker", "turn_silence_s": 0.2})["code"] == "bad_input"
     assert page.refused("satellites.set_listening", {"satellite": "living-room-speaker", "turn_silence_s": 3.5})["code"] == "bad_input"
+
+    # The page warns that changing turn_silence_s needs an up-to-date satellite.
+    rooms_js = (Path(__file__).resolve().parents[1] / "src" / "household_admin" / "static" / "screens" / "rooms.js").read_text()
+    assert "up-to-date satellite" in rooms_js
+
+
+def test_turn_silence_s_refused_when_below_voxturn_headroom(home: Home, page: Page) -> None:
+    file = home.folder / "satellites" / "office-mac.toml"
+    raw = file.read_text()
+    updated = set_toml(raw, {("listening", "turn_detector"): "voxturn", ("listening", "voxturn_model_dir"): "/tmp/voxturn"})
+    file.write_text(updated)
+    assert "people" not in tomllib.loads(updated)
+
+    # Default voxturn min_silence_ms is 200 ms, needing turn_silence_s >= 0.35 s (350 - 150 == 200).
+    refused = page.refused("satellites.set_listening", {"satellite": "office-mac", "turn_silence_s": 0.3})
+    assert refused["code"] == "satellite_refused"
+    assert "turn_detector_min_silence_ms" in refused["message"]
+    assert "turn_silence_s" not in tomllib.loads(file.read_text()).get("listening", {})
+
+    page.do("satellites.set_listening", {"satellite": "office-mac", "turn_silence_s": 0.35})
+    assert tomllib.loads(file.read_text())["listening"]["turn_silence_s"] == 0.35
 
 
 def test_toml_that_cannot_be_edited_safely_is_refused() -> None:

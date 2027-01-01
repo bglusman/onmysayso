@@ -12,6 +12,7 @@ import asyncio
 import inspect
 import json
 import logging
+import math
 import re
 import time
 import uuid
@@ -19,7 +20,7 @@ from pathlib import Path
 from collections import deque
 from collections.abc import AsyncIterator, Awaitable, Callable, Collection, Coroutine
 from dataclasses import dataclass, field, replace
-from typing import Any, Protocol, cast
+from typing import Any, NewType, Protocol, cast
 
 from onmysayso_voice.handsfree import looks_unfinished
 from onmysayso_voice.speakerid.access import Cap, TurnAccess
@@ -520,6 +521,9 @@ class Brain(Protocol):
 class VoiceId(Protocol):
     async def identify(self, pcm: bytes) -> Decision | None:
         """Who this voice is, or None without evidence. Can only lower the transport's ceiling."""
+
+
+MatchedAccount = NewType("MatchedAccount", str)
 
 
 class PersonPicker(Protocol):
@@ -1438,19 +1442,21 @@ class VoiceCore:
             except Exception as e:  # noqa: BLE001 - one failed turn must not end the speaker's session; logged
                 log.error("turn from %s failed: %s", who.identity, type(e).__name__)
 
-    async def _clearly(self, pcm: bytes) -> str | None:
+    async def _clearly(self, pcm: bytes) -> MatchedAccount | None:
         """The account this sound alone is clearly recognized as (side-effect-free), or None when unsure or unsupported."""
         picker: Any = self._person_picker
         if picker is None or not hasattr(picker, "clearly"):
             return None
-        return await picker.clearly(pcm)
+        acct = await picker.clearly(pcm)
+        return MatchedAccount(acct) if isinstance(acct, str) and acct else None
 
     def _check_ok(self, item: _Heard) -> bool:
         """Whether ``item``'s voice check allows joining it with another part (always True when no turn checker is set)."""
         if self._turn_checker is None:
             return True
         c = item.check
-        return c is None or (not c.mixed and (c.score is None or c.score >= self._rest_min_score))
+        return (c is not None and not c.mixed and c.score is not None
+                and math.isfinite(c.score) and c.score >= self._rest_min_score)
 
     @staticmethod
     def _merge_checks(first: TurnCheck | None, second: TurnCheck | None, first_pcm: bytes, second_pcm: bytes) -> TurnCheck | None:
@@ -1458,9 +1464,13 @@ class VoiceCore:
             return None
         p1 = first.pcm if first is not None else first_pcm
         p2 = second.pcm if second is not None else second_pcm
-        scores = [c.score for c in (first, second) if c is not None and c.score is not None]
-        # A merge only moves toward restriction: keep the lower voice-match score.
-        return TurnCheck(score=min(scores) if scores else None,
+        # A merge only moves toward restriction: an unscored fragment makes the merge unscored; otherwise keep the lower score.
+        score = (min(first.score, second.score)
+                 if (first is not None and second is not None
+                     and first.score is not None and second.score is not None
+                     and math.isfinite(first.score) and math.isfinite(second.score))
+                 else None)
+        return TurnCheck(score=score,
                          mixed=bool((first is not None and first.mixed) or (second is not None and second.mixed)),
                          pcm=p1 + p2)
 
@@ -1475,7 +1485,7 @@ class VoiceCore:
         if self._unfinished_wait_s <= 0:
             return item
         dropped, closed, noises = self._abandoned, self._mic_closed, 0
-        first_person: str | None = None
+        first_person: MatchedAccount | None = None
         state.holding = True
         self._tell("holding", "start")
         try:

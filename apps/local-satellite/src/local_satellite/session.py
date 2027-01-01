@@ -191,7 +191,7 @@ class Session:
         self._tone = wake_tone() if cfg.tone else None
         # Speech over a reply is a candidate: it cuts only when the speech model calls it a voice and it holds that many words.
         checks_voice = self._cancels and cfg.barge_in_min_words > 0 and cfg.barge_in_voice_ms > 0
-        voices_apart = cfg.people is not None
+        voices_apart = cfg.people is not None or picker is not None
         _, unfinished_wait_s = turn_patience(cfg.turn_detector, cfg.unfinished_wait_s, voices_apart=voices_apart)
         try:  # loaded and warmed up now, so that the first speaker does not wait for it
             segmenter_factory = build_segmenter_factory(cfg.turn_detector, preload=True, voices_apart=voices_apart)

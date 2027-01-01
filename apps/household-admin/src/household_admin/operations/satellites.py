@@ -5,7 +5,7 @@ from __future__ import annotations
 import tomllib
 from typing import Any
 
-from onmysayso_voice.turn_config import MAX_TURN_SILENCE_S, MIN_TURN_SILENCE_S
+from onmysayso_voice.turn_config import DEFAULT_TURN_SILENCE_S, MAX_TURN_SILENCE_S, MIN_TURN_SILENCE_S
 
 from household_admin import pairing
 from household_admin.engine import Context
@@ -181,7 +181,10 @@ def set_listening(ctx: Context, draft: Draft, args: dict[str, Any]) -> str:
     if "conversation_max_s" in args:
         changes[("listening", "conversation_max_s")] = args["conversation_max_s"]
     if "turn_silence_s" in args:
-        changes[("listening", "turn_silence_s")] = args["turn_silence_s"]
+        listening_raw = draft.satellite(device_id).get("listening")
+        has_key = isinstance(listening_raw, dict) and "turn_silence_s" in listening_raw
+        if args["turn_silence_s"] != DEFAULT_TURN_SILENCE_S or has_key:
+            changes[("listening", "turn_silence_s")] = args["turn_silence_s"]
     if "interrupt" in args:
         changes[("listening", "barge_in") if voice else ("echo", "mode")] = args["interrupt"] if voice else ("software" if args["interrupt"] else "mute")
     only_voice, only_computer = {"while_playing"} & set(args), {"tone", "wake"} & set(args)

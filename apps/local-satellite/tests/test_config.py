@@ -220,3 +220,18 @@ def test_turn_silence_s_with_people_caps_detector_headroom_and_session_hang(tmp_
     )
     assert s_people.core._segmenter_factory(EnergyVad())._hang == 600 // 30
     assert s_people.core._unfinished_wait_s == pytest.approx(1.4)
+
+    # An injected picker without [people] still counts as telling voices apart.
+    s_injected = Session(
+        config(listening={"turn_silence_s": 2.0, "unfinished_wait_s": 0.8}),
+        backend=object(),
+        environ={"SAT_TOKEN": "tok"},
+        spotter=_NoopSpotter(),
+        brain=_FakeBrain(),
+        stt=_FakeStt(),
+        tts=_FakeTts(),
+        vad_factory=EnergyVad,
+        picker=object(),
+    )
+    assert s_injected.core._segmenter_factory(EnergyVad())._hang == 600 // 30
+    assert s_injected.core._unfinished_wait_s == pytest.approx(1.4)

@@ -83,8 +83,10 @@ def build_core(cfg: Config, environ: Mapping[str, str] | None = None, *, room: s
     voice_gate = voice_gate_for(cfg)
     # One gate per call (build_core runs per call): the mode a voice switches it to dies with the call.
     gate = WakeGate(TranscriptWakeDetector(cfg.wake_phrases), mode=cfg.wake_mode_for(room), idle_s=cfg.wake_idle_s)
-    voices_apart = cfg.brain == "core" and (
-        cfg.people is not None or (cfg.core is not None and cfg.core.voice_check != "off")
+    voices_apart = picker is not None or (
+        cfg.brain == "core" and (
+            cfg.people is not None or (cfg.core is not None and cfg.core.voice_check != "off")
+        )
     )
     _, unfinished_wait_s = turn_patience(cfg.turn_detector, 0.8, voices_apart=voices_apart)
     try:

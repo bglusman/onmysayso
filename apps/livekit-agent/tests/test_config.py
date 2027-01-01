@@ -394,5 +394,10 @@ def test_turn_silence_s_with_people_caps_detector_headroom_and_build_core_hang(r
     assert core_people._segmenter_factory(EnergyVad())._hang == 600 // 30
     assert core_people._unfinished_wait_s == pytest.approx(1.4)
 
+    # An injected picker without [people] or voice_check still counts as telling voices apart.
+    core_injected = build_core(cfg_plain, environ=env, room="house", picker=object())
+    assert core_injected._segmenter_factory(EnergyVad())._hang == 600 // 30
+    assert core_injected._unfinished_wait_s == pytest.approx(1.4)
+
     with pytest.raises(ConfigError, match="450"):
         parse_config({**base, "agent": {**base["agent"], "turn_detector_min_silence_ms": 451}, "people": people_tbl}, env)

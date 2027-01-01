@@ -2904,6 +2904,97 @@ def test_with_a_turn_checker_unfinished_wait_joins_only_clean_checked_audio():
     assert [t for t, _, _ in brain3.asked] == ["Turn on the", "office light."]
 
 
+def test_with_a_turn_checker_unscored_or_missing_check_never_joins():
+    from onmysayso_voice.transport.types import TurnCheck
+
+    class ScriptedChecker:
+        def __init__(self, results: list[TurnCheck | None]) -> None:
+            self._results = list(results)
+
+        async def check(self, who: Speaker, pcm: bytes) -> TurnCheck | None:
+            return self._results.pop(0)
+
+    class CheckBrain(StubBrain):
+        accepts_check = True
+
+        def __init__(self) -> None:
+            super().__init__("ok")
+            self.checks: list[TurnCheck | None] = []
+
+        async def reply(self, text: str, history: list[dict[str, str]], access, **kw) -> str:
+            self.checks.append(kw.get("check"))
+            return await super().reply(text, history, access)
+
+    def run_pair(results: list[TurnCheck | None], *, wait_s: float = 0.4, rest_min_score: float = 0.6):
+        t = FakeTransport()
+        brain = CheckBrain()
+        core = VoiceCore(transcriber=StubTranscriber("Turn on the", "office light."), synthesizer=StubSynthesizer(),
+                         brain=brain, guard_s=0, unfinished_wait_s=wait_s, rest_min_score=rest_min_score,
+                         turn_checker=ScriptedChecker(results))
+        move = in_turn(0.08, 0.2)
+
+        async def script():
+            t.add_speaker(ADULT)
+            await move(t, brain)
+
+        run(drive(core, t, script))
+        return brain
+
+    p1, p2 = b"\x00\x10" * 4800, b"\x00\x12" * 4800
+    good_1, good_2 = TurnCheck(0.85, False, p1), TurnCheck(0.60, False, p2)
+
+    # Just at threshold (0.60) joins; just under (0.59) does not.
+    joined = run_pair([good_1, good_2])
+    assert [t for t, _, _ in joined.asked] == ["Turn on the office light."]
+    assert joined.checks == [TurnCheck(0.60, False, p1 + p2)]
+
+    just_under = run_pair([good_1, TurnCheck(0.59, False, p2)])
+    assert [t for t, _, _ in just_under.asked] == ["Turn on the", "office light."]
+
+    # Missing check or missing/NaN score on either fragment never joins and never carries the other's score.
+    bad_cases: list[tuple[TurnCheck | None, TurnCheck | None]] = [
+        (None, good_2),
+        (TurnCheck(None, False, p1), good_2),
+        (good_1, None),
+        (good_1, TurnCheck(None, False, p2)),
+        (good_1, TurnCheck(float("nan"), False, p2)),
+        (good_1, TurnCheck(float("inf"), False, p2)),
+    ]
+    for first, second in bad_cases:
+        brain = run_pair([first, second], wait_s=0.4)
+        assert [t for t, _, _ in brain.asked] == ["Turn on the", "office light."], (first, second)
+        assert brain.checks == [first, second], (first, second)
+
+    # Direct _merge_checks never promotes a passing score onto an unscored fragment.
+    assert VoiceCore._merge_checks(good_1, None, p1, p2) == TurnCheck(score=None, mixed=False, pcm=p1 + p2)
+    assert VoiceCore._merge_checks(None, good_2, p1, p2) == TurnCheck(score=None, mixed=False, pcm=p1 + p2)
+    assert VoiceCore._merge_checks(good_1, TurnCheck(None, False, p2), p1, p2) == TurnCheck(score=None, mixed=False, pcm=p1 + p2)
+    assert VoiceCore._merge_checks(TurnCheck(None, False, p1), good_2, p1, p2) == TurnCheck(score=None, mixed=False, pcm=p1 + p2)
+    assert VoiceCore._merge_checks(good_1, TurnCheck(float("nan"), False, p2), p1, p2) == TurnCheck(score=None, mixed=False, pcm=p1 + p2)
+    assert VoiceCore._merge_checks(good_1, good_2, p1, p2) == TurnCheck(score=0.60, mixed=False, pcm=p1 + p2)
+
+
+def test_with_a_picker_blank_identity_never_joins():
+    class BlankPicker:
+        async def clearly(self, pcm: bytes) -> str | None:
+            return ""
+
+        async def pick(self, pcm: bytes) -> str:
+            return ADULT.identity
+
+    t, brain = FakeTransport(), StubBrain("ok")
+    core = VoiceCore(transcriber=StubTranscriber("Turn on the", "office light."), synthesizer=StubSynthesizer(),
+                     brain=brain, guard_s=0, unfinished_wait_s=0.4, person_picker=BlankPicker())
+    move = in_turn(0.08, 0.2)
+
+    async def script():
+        t.add_speaker(ADULT)
+        await move(t, brain)
+
+    run(drive(core, t, script))
+    assert [t for t, _, _ in brain.asked] == ["Turn on the", "office light."]
+
+
 @pytest.mark.parametrize(("written", "said"), [
     ("It's currently 11:47 PM on Wednesday.", "It's currently eleven forty-seven PM on Wednesday."),
     ("The timer ends at 7:05 a.m.", "The timer ends at seven oh five a.m."),
