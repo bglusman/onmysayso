@@ -123,6 +123,8 @@ step "uv sync --locked" uv sync --locked --quiet
 if [ -z "$part" ] || [ "$part" = "checks" ]; then
   step "privacy_scan" uv run python -m checks.privacy_scan
   step "ruff" uv run ruff check .
+  step "actionlint" uv run actionlint
+  step "zizmor" uv run zizmor --offline --min-severity medium .github/workflows .github/dependabot.yml
   step "pyright" uv run python -m checks.typecheck
 fi
 if [ -z "$part" ]; then

@@ -193,6 +193,8 @@ jobs:
       ADMIN_BROWSER_TRACES: ${{ github.workspace }}/traces
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
         with:
           version: ${{ env.UV_VERSION }}
@@ -348,3 +350,32 @@ jobs:
           python-version: ${{ env.PYTHON_VERSION }}
           enable-cache: false
       - run: ./scripts/check --lib "$LIB"
+
+  # Build deploy/livekit/Dockerfile when it or any file it copies changes (or on push to main).
+  livekit-image:
+    name: livekit image
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - id: filter
+        env:
+          EVENT: ${{ github.event_name }}
+          RANGE: ${{ github.event.pull_request.base.sha }}..${{ github.event.pull_request.head.sha }}
+        run: |
+          if [ "$EVENT" != pull_request ]; then
+            echo "build=true" >> "$GITHUB_OUTPUT"
+          else
+            changed=$(git diff --no-ext-diff --name-only "$RANGE")
+            if grep -E '^(deploy/livekit/Dockerfile|pyproject\.toml|uv\.lock|scripts/uv-pin\.env|\.github/workflows/ci\.yml)$|^(libs|apps/livekit-agent|apps/ha-voice-shim)/' <<<"$changed" >/dev/null; then
+              echo "build=true" >> "$GITHUB_OUTPUT"
+            else
+              echo "build=false" >> "$GITHUB_OUTPUT"
+            fi
+          fi
+      - name: Build livekit image
+        if: steps.filter.outputs.build == 'true'
+        run: docker build -f deploy/livekit/Dockerfile -t onmysayso-livekit .
