@@ -36,6 +36,7 @@ else did it. By default a recognized voice does not get those rights.
 - **The machine itself.** Whoever can read the state directory can read memories, timers and, when turned on, request logs and recordings.
   They are not encrypted.
 - **Recording does not stop** when somebody says "private" or "off the record". Those words change what is remembered and where it is sent.
+- **Private words are English.** The core recognises "private" and "off the record" (and "keep this private", "privately") **in English only**, and has no setting for other words. Said in another language, the turn is an ordinary one: it is remembered and sent like any other. For a microphone where that matters, set `"default_mode": "private"` (or `"off_the_record"`) on its device in `household.json`.
 - **What a model says or wants.** A web page can contain text meant to mislead the model. The limits on tools hold; the words of the answer
   may still be wrong.
 - **`apps/ptt-demo` and `apps/ha-voice-shim`** are older programs with their own rules. The shim does not check who sends the `user` field:
