@@ -33,3 +33,7 @@ updates:
       docker-images:
         patterns:
           - "*"
+    ignore:
+      # The workspace needs Python 3.12; a newer image would build and then not run.
+      - dependency-name: "python"
+        update-types: ["version-update:semver-major", "version-update:semver-minor"]

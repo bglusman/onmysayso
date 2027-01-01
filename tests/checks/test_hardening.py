@@ -286,3 +286,9 @@ jobs:
     assert "run zizmor --offline --min-severity medium .github/workflows .github/dependabot.yml" in calls_zm, calls_zm
     assert res_zm.returncode != 0, res_zm.stdout + res_zm.stderr
     assert "FAIL zizmor" in res_zm.stdout, res_zm.stdout + res_zm.stderr
+
+
+def test_dependabot_never_offers_the_image_a_newer_python() -> None:
+    root = Path(__file__).resolve().parents[2]
+    docker = (root / ".github" / "dependabot.yml").read_text(encoding="utf-8").split('package-ecosystem: "docker"')[1]
+    assert 'dependency-name: "python"' in docker and "version-update:semver-minor" in docker and "version-update:semver-major" in docker
