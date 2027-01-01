@@ -225,31 +225,34 @@ def _match_summaries(items: Sequence[Mapping[str, Any]]) -> list[str]:
     return [str(h.get("summary", "")).strip() for h in items if str(h.get("summary", "")).strip()]
 
 
-def _find_item(
-    query: str, items: Sequence[Mapping[str, Any]], *, active_only: bool, allow_partial: bool = False,
-) -> tuple[Mapping[str, Any] | None, list[str]]:
-    pool = [it for it in items if not active_only or str(it.get("status", "needs_action")).lower() != "completed"]
+def _find_exact_or_plural(query: str, pool: Sequence[Mapping[str, Any]]) -> tuple[Mapping[str, Any] | None, list[str], int]:
     qn, qw = norm_list_text(query), _words(query)
     if not qn or not qw:
-        return None, []
+        return None, [], 0
     exact = [it for it in pool if norm_list_text(str(it.get("summary", ""))) == qn]
     if exact:
-        return (exact[0], []) if len(exact) == 1 else (None, _match_summaries(exact))
+        return exact[0], [], len(exact)
     plural = [
         it for it in pool
         if len(bw := _words(str(it.get("summary", "")))) == len(qw)
         and all(bool(_forms(a) & _forms(b)) for a, b in zip(qw, bw, strict=True))
     ]
     if plural:
-        return (plural[0], []) if len(plural) == 1 else (None, _match_summaries(plural))
-    hits = [
+        if len({norm_list_text(str(it.get("summary", ""))) for it in plural}) == 1:
+            return plural[0], [], len(plural)
+        return None, _match_summaries(plural), 0
+    return None, [], 0
+
+
+def _find_partial(query: str, pool: Sequence[Mapping[str, Any]]) -> list[Mapping[str, Any]]:
+    qw = _words(query)
+    if not qw:
+        return []
+    return [
         it for it in pool
         if (cw := _words(str(it.get("summary", ""))))
         and all(bool(_forms(a) & set().union(*(_forms(w) for w in cw))) for a in qw)
     ]
-    if allow_partial and len(hits) == 1:
-        return hits[0], []
-    return (None, _match_summaries(hits)) if hits else (None, [])
 
 
 def _nearest(queries: Sequence[str], existing: Sequence[Mapping[str, Any]], *, active_only: bool, limit: int = 3) -> list[str]:
@@ -475,10 +478,11 @@ class ListSkill:
     def _resolve_new_uids(
         self, env: ListTurnEnv, target: Device, pa: PolicyAction, labels: Sequence[str],
         before_uids: set[str], started: float,
-    ) -> tuple[str, ...]:
+    ) -> tuple[tuple[str, ...], bool, bool]:
         after, err = self._fetch(env, "todo_get_items", pa, started, "", target)
         if err is not None or after is None:
-            return ()
+            return (), False, False
+        saw_uid = any(_uid(it) for it in after)
         claimed = set(before_uids)
         uids: list[str] = []
         for label in labels:
@@ -491,7 +495,7 @@ class ListSkill:
                     claimed.add(u)
                     break
             uids.append(uid)
-        return tuple(uids)
+        return tuple(uids), True, saw_uid
 
     def _do_add(self, target: Device, items: tuple[str, ...], raw_phrase: str, env: ListTurnEnv, started: float) -> ListResponse:
         priv = env.settings.is_private(target.entity_id, target.name)
@@ -508,13 +512,14 @@ class ListSkill:
         if ref is not None:
             return ref
         if ok:
-            uids = self._resolve_new_uids(env, target, "add", ok, before_uids, started) if (has_uids or not existing) else ()
-            if uids and any(uids):
-                kept = [(it, u) for it, u in zip(ok, uids, strict=True) if u]
-                if kept:
-                    self.history.put(env.key, ListHistoryEntry("add", target.entity_id, target.name, tuple(it for it, _ in kept), raw_phrase=raw_phrase, uids=tuple(u for _, u in kept)))
-            elif not has_uids:
+            uids, reread_ok, saw_uid = self._resolve_new_uids(env, target, "add", ok, before_uids, started) if (has_uids or not existing) else ((), True, False)
+            kept = [(it, u) for it, u in zip(ok, uids, strict=True) if u] if uids else []
+            if kept:
+                self.history.put(env.key, ListHistoryEntry("add", target.entity_id, target.name, tuple(it for it, _ in kept), raw_phrase=raw_phrase, uids=tuple(u for _, u in kept)))
+            elif reread_ok and not has_uids and not saw_uid:
                 self.history.put(env.key, ListHistoryEntry("add", target.entity_id, target.name, tuple(ok), raw_phrase=raw_phrase))
+            else:
+                self.history.clear(env.key)
         tag = " as one item" if len(ok) == 1 and re.search(r"\band\b", ok[0], re.I) else (" as two items" if len(ok) == 2 and re.search(r"\band\b", raw_phrase, re.I) and "," not in raw_phrase else "")
         msg = (f"Added {_fmt(ok)}{tag} to {target.name}." if ok else "") + (f" {_cap(_fmt(already))} {'was' if len(already) == 1 else 'were'} already on it." if already else "")
         return _finish(ok, bad, rsn, msg.strip(), "add", private=priv)
@@ -538,14 +543,27 @@ class ListSkill:
         existing, err = self._fetch(env, "todo_get_items", "read", started, "", target)
         if err is not None or existing is None:
             return replace(err, private=priv) if err is not None else ListResponse("failed", f"I couldn't check {target.name}.", private=priv)
+        active_pool = [it for it in existing if str(it.get("status", "needs_action")).lower() != "completed"]
         out = []
         for q in items:
-            hit, amb = _find_item(q, existing, active_only=True, allow_partial=True)
-            if hit is not None or amb:
-                out.append(f"Yes, {str(hit.get('summary', q)).strip()} is on {target.name}." if hit else f"Yes, {_fmt(amb)} are on {target.name}.")
+            hit, amb, dups = _find_exact_or_plural(q, active_pool)
+            if hit is not None:
+                s = str(hit.get("summary", q)).strip()
+                out.append(f"Yes, {s} is on {target.name}" + (f" ({dups} open copies)." if dups > 1 else "."))
+            elif amb:
+                out.append(f"Yes, {_fmt(amb)} are on {target.name}.")
             else:
-                ah, aa = _find_item(q, existing, active_only=False, allow_partial=True)
-                out.append(f"{_cap(str(ah.get('summary', q)).strip())} is on {target.name}, ticked off." if ah else (f"{_fmt(aa)} are on {target.name}, ticked off." if aa else f"No, {q} is not on {target.name}."))
+                ah, aa, _adups = _find_exact_or_plural(q, existing)
+                if ah is not None:
+                    out.append(f"{_cap(str(ah.get('summary', q)).strip())} is on {target.name}, ticked off.")
+                elif aa:
+                    out.append(f"{_fmt(aa)} are on {target.name}, ticked off.")
+                elif p_active := _find_partial(q, active_pool):
+                    out.append(f"Yes, {str(p_active[0].get('summary', q)).strip()} is on {target.name}." if len(p_active) == 1 else f"Yes, {_fmt(_match_summaries(p_active))} are on {target.name}.")
+                elif p_all := _find_partial(q, existing):
+                    out.append(f"{_cap(str(p_all[0].get('summary', q)).strip())} is on {target.name}, ticked off." if len(p_all) == 1 else f"{_fmt(_match_summaries(p_all))} are on {target.name}, ticked off.")
+                else:
+                    out.append(f"No, {q} is not on {target.name}.")
         return ListResponse("done", " ".join(out), private=priv)
 
     def _do_tick_or_remove(self, action: Literal["tick", "remove"], target: Device, items: tuple[str, ...], env: ListTurnEnv, store: FormStore, started: float) -> ListResponse:
@@ -553,18 +571,28 @@ class ListSkill:
         existing, err = self._fetch(env, "todo_get_items", "remove", started, f"{'tick off' if action == 'tick' else 'remove'} {_fmt(items)}", target)
         if err is not None or existing is None:
             return replace(err, private=priv) if err is not None else ListResponse("failed", f"I couldn't check {target.name}.", private=priv)
+        active_pool = [it for it in existing if str(it.get("status", "needs_action")).lower() != "completed"]
         matched: list[tuple[str, str, str]] = []
-        already_ticked, missing, amb_names, seen = [], [], [], set()
+        already_ticked, missing, amb_names, dup_notes, seen = [], [], [], [], set()
         for wanted in items:
-            hit, amb = _find_item(wanted, existing, active_only=True, allow_partial=False)
-            if hit is None and not amb and action == "remove":
-                hit, amb = _find_item(wanted, existing, active_only=False, allow_partial=False)
+            hit, amb, dups = _find_exact_or_plural(wanted, active_pool)
+            dup_label = "open copies"
+            if hit is None and not amb:
+                dh, da, ddups = _find_exact_or_plural(wanted, existing)
+                if dh is not None:
+                    if action == "remove":
+                        hit, dups, dup_label = dh, ddups, "copies"
+                    else:
+                        already_ticked.append(str(dh.get("summary", wanted)).strip())
+                        continue
+                elif da:
+                    amb = da
             if hit is None:
-                if action == "tick" and not amb and (dh := _find_item(wanted, existing, active_only=False, allow_partial=False)[0]) is not None:
-                    already_ticked.append(str(dh.get("summary", wanted)).strip())
-                else:
-                    missing.append(wanted)
-                    amb_names.extend(amb)
+                if not amb:
+                    p_hits = _find_partial(wanted, active_pool) or (_find_partial(wanted, existing) if action == "remove" else [])
+                    amb = _match_summaries(p_hits)
+                missing.append(wanted)
+                amb_names.extend(amb)
             else:
                 summary = str(hit.get("summary", wanted)).strip()
                 uid = _uid(hit)
@@ -572,6 +600,8 @@ class ListSkill:
                 if dedup not in seen:
                     seen.add(dedup)
                     matched.append((uid, summary, str(hit.get("status", "needs_action"))))
+                    if dups > 1:
+                        dup_notes.append(f"There were {dups} {dup_label} of {summary}, so I took the first.")
         if missing:
             near = list(dict.fromkeys(amb_names))[:3] or _nearest(missing, existing, active_only=(action == "tick"))
             tail = f" The nearest on {target.name} {'is' if len(near) == 1 else 'are'} {_fmt(near)}." if near else (f" {target.name} is empty." if not existing else "")
@@ -583,8 +613,12 @@ class ListSkill:
             uids = tuple(u for u, _, _ in matched)
             pairs = tuple((s, st) for _, s, st in matched)
             store.put(env.key, OpenForm("lists", {"action": "confirm_remove", "list_entity_id": target.entity_id, "list_name": target.name, "items": names, "uids": uids, "prior_statuses": pairs}, "confirm", private=priv))
-            return ListResponse("ask", f"Remove {_fmt(names)} from {target.name}?", private=priv)
-        return self._exec_change(action, "remove", target.entity_id, target.name, tuple((s, st) for _, s, st in matched), "ticked", already_ticked, env, started, uids=tuple(u for u, _, _ in matched), private=priv)
+            prefix = f"{' '.join(dup_notes)} " if dup_notes else ""
+            return ListResponse("ask", f"{prefix}Remove {_fmt(names)} from {target.name}?", private=priv)
+        resp = self._exec_change(action, "remove", target.entity_id, target.name, tuple((s, st) for _, s, st in matched), "ticked", already_ticked, env, started, uids=tuple(u for u, _, _ in matched), private=priv)
+        if dup_notes and resp.changed and resp.kind in ("done", "partial"):
+            return replace(resp, spoken=f"{resp.spoken} {' '.join(dup_notes)}")
+        return resp
 
     def _exec_change(
         self, action: Literal["tick", "remove", "clear"], pa: PolicyAction, eid: str, lname: str,
@@ -656,7 +690,7 @@ class ListSkill:
                     rsn = rsn or s_rsn
                     continue
                 if need_tick:
-                    new_uids = self._resolve_new_uids(env, target, "undo", [it], before_uids, started)
+                    new_uids, _reread_ok, _saw_uid = self._resolve_new_uids(env, target, "undo", [it], before_uids, started)
                     uid_opt = {"uid": new_uids[0]} if new_uids and new_uids[0] else {}
                     t_ok, t_bad, t_rsn, ref = self._apply(env, "undo", entry.list_entity_id, entry.list_name, [(it, {"_op": "todo_update_item", "item": it, **uid_opt, "status": "completed"})], started)
                     if ref is not None:
@@ -697,8 +731,11 @@ class ListSkill:
         if ref2 is not None:
             return ref2
         if ad_ok:
-            new_uids = self._resolve_new_uids(env, target, "add", ad_ok, before_uids, started) if has_uids else ()
-            self.history.put(env.key, ListHistoryEntry("add", entry.list_entity_id, entry.list_name, tuple(ad_ok), raw_phrase=entry.raw_phrase or " and ".join(ad_ok), uids=new_uids))
+            new_uids, reread_ok, saw_uid = self._resolve_new_uids(env, target, "add", ad_ok, before_uids, started) if has_uids else ((), True, False)
+            if reread_ok and ((not has_uids and not saw_uid) or (new_uids and all(new_uids))):
+                self.history.put(env.key, ListHistoryEntry("add", entry.list_entity_id, entry.list_name, tuple(ad_ok), raw_phrase=entry.raw_phrase or " and ".join(ad_ok), uids=new_uids))
+            else:
+                self.history.clear(env.key)
         return _finish(ad_ok, ad_bad, rsn2, f"Fixed: put {'one item, ' + ad_ok[0] if mode == 'one' else 'two items, ' + _fmt(ad_ok)} on {entry.list_name}." if ad_ok else "", "add", private=priv)
 
     def execute_parsed(self, parsed: ParsedListTurn, env: ListTurnEnv, *, store: FormStore | None = None, handons: HandOnCounter | None = None) -> ListResponse:
@@ -758,6 +795,7 @@ class ListSkill:
         priv = bool(ex.private or env.settings.is_private(eid, name))
         if ex.asked_field == "continue":
             if (ans := parse_yes_no_answer(text, mode="continue")) is None:
+                s.clear(env.key)
                 return None
             if ans == "no":
                 s.clear(env.key)
@@ -797,6 +835,7 @@ class ListSkill:
         if ex.asked_field == "list" and not is_full_list_request(text):
             opts = ex.options.get("list", {})
             if (picked := parse_list_choice_answer(text, tuple(opts.items()))) is None:
+                s.clear(env.key)
                 return None
             s.clear(env.key)
             if picked == "cancel":
@@ -808,6 +847,7 @@ class ListSkill:
             if env.shared_room and (ex.private or env.settings.is_private(picked, lname)):
                 return ListResponse("refused", "I can't use a private list in a shared room.")
             return self.execute_parsed(ParsedListTurn(cast(Any, action), tuple(str(x) for x in (ex.values.get("items") or ())), lname, str(ex.values.get("raw") or text), False, "all" if ex.values.get("scope") == "all" else "ticked", (), str(ex.values.get("raw_phrase") or "")), env, store=s, handons=h)
+        s.clear(env.key)
         return None
 
     @staticmethod
@@ -878,7 +918,7 @@ def make_list_form(handler: ListSkill | None = None, *, settings: ListSettings |
         fail = resp.kind in ("failed", "partial", "refused")
         return Executed(spoken=resp.spoken, changed=resp.changed, failed=fail, must_hear=fail, private=resp.private)
 
-    return Form("lists", _LIST_FIELDS, False, run_turn=_run_turn, is_full_request=is_full_list_request)
+    return Form("lists", _LIST_FIELDS, False, run_turn=_run_turn, is_full_request=is_full_list_request, stop_closes=True, clear_on_other_turn=True)
 
 
 def speak_lists_skill_result(result: SkillResult) -> str:

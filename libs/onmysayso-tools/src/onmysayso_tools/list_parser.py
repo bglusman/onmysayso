@@ -61,15 +61,31 @@ _ADD_RE = re.compile(r"^(?:add|put)\s+(?P<body>.+)$", re.I)
 _ALL_PREFIX_RE = re.compile(r"^(?:all|every)\s+\S", re.I)
 _CORR_ONE_RE = re.compile(r"^(?:no[, ]+)?(?:that's|that\s+is|it's|it\s+is|make\s+that|make\s+it|keep\s+(?:it|them)\s+as)\s+(?:one|a\s+single)\s+(?:thing|item)(?:\s+together)?$|^(?:no[, ]+)?keep\s+(?:it|them)\s+together$", re.I)
 _CORR_TWO_RE = re.compile(r"^(?:no[, ]+)?(?:that's|that\s+is|those\s+are|they're|they\s+are|make\s+(?:that|them|it)|split\s+(?:that|it|them)\s+into)\s+(?:two|separate)\s+(?:things|items)$|^(?:no[, ]+)?split\s+(?:that|it|them)$", re.I)
-_CONTINUE_EXTRA = frozenset({"go on", "more", "next", "continue", "keep going", "read more", "read the rest", "keep reading", "yes please"})
-_CONFIRM_YES = frozenset({"yes", "yeah", "yep", "yup", "yes please", "go ahead", "do it", "clear them", "clear it", "sure"})
+_CONTINUE_EXTRA = frozenset({
+    "go on", "more", "next", "continue", "keep going", "read more", "read the rest", "keep reading",
+    "yes please", "yes go on", "yeah go on", "yep go on", "sure go on",
+    "go ahead", "yes go ahead", "yeah go ahead", "yep go ahead", "sure go ahead",
+    "yes continue", "yeah continue", "yes keep going", "yeah keep going", "yes read more", "yes read the rest",
+})
+_CONFIRM_ACTION = (
+    r"(?:go\s+ahead|do\s+it|clear\s+(?:it|them|all|the\s+list|the\s+ticked(?:\s+(?:ones|items|things))?)|"
+    r"remove\s+(?:it|them)|delete\s+(?:it|them))"
+)
+_CONFIRM_YES_RE = re.compile(
+    rf"^(?:(?:yes|yeah|yep|yup|sure)(?:\s+{_CONFIRM_ACTION})?|{_CONFIRM_ACTION})(?:\s+please)?$",
+    re.I,
+)
 _NO_WORDS = frozenset({
     "no", "nope", "nah", "cancel", "never mind", "nevermind", "no thanks", "no thank you",
     "don't", "do not", "no don't", "no do not", "wait", "no wait", "hold on", "not yet",
     "don't clear", "don't delete", "don't remove", "don't do it",
     "that's enough", "thats enough", "that's all", "thats all", "stop", "leave them", "leave it",
 })
-_NEGATION_RE = re.compile(r"\b(?:no|nope|nah|don't|do\s+not|wait|hold\s+on|cancel|never\s*mind|stop|leave\s+(?:it|them)|not\s+yet)\b", re.I)
+_NO_CLAUSE = r"(?:no|nope|nah|don't|do\s+not|wait|hold\s+on|not\s+yet|never\s*mind|cancel|stop|leave\s+(?:it|them)|keep\s+(?:it|them))"
+_PURE_NO_RE = re.compile(
+    rf"^(?:(?:yes|yeah|yep|yup|actually|sorry|uh|um)\s+)*{_NO_CLAUSE}(?:\s+{_NO_CLAUSE})*(?:\s+(?:clear|remove|delete|do)(?:\s+(?:it|them|that|the\s+list))?)?(?:\s+(?:please|thanks|thank\s+you))?$",
+    re.I,
+)
 _ORD_RE = re.compile(r"^(?:the\s+)?(first|second|third|last)(?:\s+(?:one|list))?$", re.I)
 _ORD_IDX = {"first": 0, "second": 1, "third": 2, "last": -1}
 _NOT_CHOICE_RE = re.compile(r"^(?:no[, ]+)?not\s+(?:the\s+)?(.+)$", re.I)
@@ -260,10 +276,10 @@ def parse_yes_no_answer(text: str, *, mode: Literal["continue", "confirm"]) -> L
     cleaned = norm_list_text(text)
     if not cleaned:
         return None
-    if cleaned in _NO_WORDS or _NEGATION_RE.search(cleaned):
+    if cleaned in _NO_WORDS or _PURE_NO_RE.fullmatch(cleaned):
         return "no"
     if mode == "confirm":
-        return "yes" if cleaned in _CONFIRM_YES else None
+        return "yes" if _CONFIRM_YES_RE.fullmatch(cleaned) else None
     if (b := parse_bool_text(cleaned)) is not None:
         return "yes" if b else "no"
     return "yes" if cleaned in _CONTINUE_EXTRA else None

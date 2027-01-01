@@ -719,11 +719,37 @@ class HouseholdAgent(Agent):
             cursors.stale(recipe_key)  # whatever answers this turn: a bare "next" after it is not the recipe's
         _offer_store: OfferStore | None = getattr(self.assistant, "offer_store", None)
         _offer_key: OfferKey | None = getattr(self.assistant, "offer_key", None)
+        _form_store: FormStore | None = getattr(self.assistant, "form_store", None)
+        _form_key: FormKey | None = getattr(self.assistant, "form_key", None)
+        _form_reg: SkillRegistry | None = getattr(self.assistant, "skills", None)
+        _form_before = _form_store.peek(_form_key) if _form_store is not None and _form_key is not None else None
+        _form_answered = False
+        _clear_form_on_exit = bool(
+            _form_before is not None
+            and _form_reg is not None
+            and any(
+                s.form is not None and s.form.name == _form_before.form_name and s.form.clear_on_other_turn
+                for s in _form_reg.all()
+            )
+        )
+
+        def _drop_stale_form() -> None:
+            if (
+                not decision.perhaps_the_tv
+                and _clear_form_on_exit
+                and not _form_answered
+                and _form_store is not None
+                and _form_key is not None
+                and _form_store.peek(_form_key) is _form_before
+            ):
+                _form_store.clear(_form_key)
+
         # A plain "disable wake word" is not left to the model: it answered from the prompt and never called the tool.
         asked = listening_directive(command)
         if asked is not None and getattr(self.assistant, "fixed_listening", False) and not activity_on:
             if _offer_store is not None and _offer_key is not None:
                 _offer_store.clear(_offer_key)
+            _drop_stale_form()
             turn_log.route["tools"] = []
             yield "I can't change that by voice here. How this device listens is set on the device itself."
             return
@@ -731,6 +757,7 @@ class HouseholdAgent(Agent):
                 and not cancel.is_set() and (game is None or not game.active())):
             if _offer_store is not None and _offer_key is not None:
                 _offer_store.clear(_offer_key)
+            _drop_stale_form()
             turn_log.route["tools"] = ["set_listening_mode"]
             yield spoken_result(asked, listening.run({"mode": asked}))
             return
@@ -1181,6 +1208,7 @@ class HouseholdAgent(Agent):
                 if cancel.is_set() or not still_valid():
                     raise TurnCancelled("turn cancelled")
                 if open_reply is not None:
+                    _form_answered = True
                     yield open_reply
                     return
 
@@ -1362,6 +1390,7 @@ class HouseholdAgent(Agent):
                 pending_route.abort()
             if not decision.perhaps_the_tv and _pending_before is not None and _offer_store is not None and _offer_key is not None and _offer_store.peek(_offer_key) is _pending_before:
                 _offer_store.clear(_offer_key)
+            _drop_stale_form()
         # Whole-sentence bare home-control commands run after skills and the router, so other skills
         # mentioning devices are handled first.
         if not has_home and not busy and asks_home_control(command):

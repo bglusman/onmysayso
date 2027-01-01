@@ -1891,3 +1891,485 @@ def test_review_7_tv_and_lowered_refusals_through_gateway(tmp_path: Path) -> Non
         ):
             r = skill.handle(phr, env)
             assert r.kind == "refused" and "not allowed" in r.spoken.lower(), (flag_name, phr, r)
+
+
+# ------------------------------------------------------------------ Round 2 regression tests
+
+
+def test_round2_1_only_whole_sentence_yes_or_no_answers_list_question(tmp_path: Path) -> None:
+    """Only whole-sentence yes/no answers a list question; natural yeses clear; unrelated sentences drop and run normally."""
+    import time as _time
+
+    from onmysayso_tools.list_parser import parse_yes_no_answer
+
+    # Direct parser check for natural yeses and non-answers (both modes).
+    for yes_phrase in ("yes clear it", "yes, clear the list", "yes do it", "yeah go ahead"):
+        assert parse_yes_no_answer(yes_phrase, mode="confirm") == "yes", yes_phrase
+    for non_answer in (
+        "cancel the timer",
+        "stop the alarm",
+        "stop the music",
+        "what time is it, no rush",
+        "don't forget to call mom",
+        "no, add eggs to the shopping list",
+    ):
+        assert parse_yes_no_answer(non_answer, mode="confirm") is None, non_answer
+        assert parse_yes_no_answer(non_answer, mode="continue") is None, non_answer
+
+    # 1. Unrelated turns drop pending confirm and run as normal turns (including real timer cancel,
+    #    real ringing alarm stop, real music stop via quieter, chat LLM, and "no, add eggs...").
+    twelve = [(f"item{i}", "needs_action") for i in range(1, 8)]
+    ha = FakeTodoHa({
+        "todo.shopping_list": ("Shopping List", [("milk", "needs_action"), ("bread", "completed"), *twelve]),
+    })
+    llm = _ScriptedLLM([
+        # a) "cancel the timer" (tool call + spoken reply)
+        [("tool_calls", [{"id": "tc1", "name": "cancel_timer", "args": {}}])],
+        [("text", "Timer cancelled.")],
+        # a) follow-up "yes"
+        [("text", "Yes to what?")],
+        # b) follow-up "yes" after ringing alarm stop
+        [("text", "Yes to what?")],
+        # c) "stop the music"
+        [("text", "Nothing is playing.")],
+        # c) follow-up "yes"
+        [("text", "Yes to what?")],
+        # d) "what time is it, no rush"
+        [("text", "It is noon.")],
+        # d) follow-up "yes"
+        [("text", "Yes to what?")],
+        # e) "don't forget to call mom"
+        [("text", "Okay, noted.")],
+        # e) follow-up "yes"
+        [("text", "Yes to what?")],
+        # f) "no, add eggs to the shopping list"
+        [("tool_calls", [{"id": "e1", "name": "lists", "args": {"action": "add", "items": ["eggs"], "list": "shopping list"}}])],
+        # f) follow-up "yes"
+        [("text", "Yes to what?")],
+        # g) "what time is it, no rush" after paging ask
+        [("text", "Still noon.")],
+        # g) follow-up "yes"
+        [("text", "Yes to what?")],
+    ])
+    app, cfg, local, ha, _ = _make_app(
+        tmp_path / "nonans", fake_ha=ha, routes=["timers", "lists"], llm_client=llm,
+    )
+
+    # Also test natural yeses actually clearing through the gateway.
+    replies: dict[str, str] = {}
+
+    async def case_non_answers() -> None:
+        await cfg.brain.startup()
+        try:
+            async with _WSSession(app) as s:
+                await s.hello("personal-adult", "personal-secret-token")
+
+                async def say(tid: str, text: str) -> str:
+                    await s.send({"type": "turn.start", "turn_id": tid, "input": "text", "text": text})
+                    return _text_of(await s.until("reply.done"))
+
+                # a) "cancel the timer" with a real running timer.
+                cfg.brain._sched.set_timer("personal-adult", 300, label="5 minutes", owner="adult one")
+                assert cfg.brain._sched.remaining("personal-adult", owner="adult one")
+                replies["ask_a"] = await say("a-ask", "clear the ticked ones on the shopping list")
+                replies["cancel_timer"] = await say("a-cmd", "cancel the timer")
+                replies["yes_a"] = await say("a-yes", "yes")
+                assert not cfg.brain._sched.remaining("personal-adult", owner="adult one")
+                assert ha.completed_summaries("todo.shopping_list") == ["bread"]
+
+                # b) "stop the alarm" with an alarm ACTUALLY ringing.
+                tid = cfg.brain._sched.set_entry(
+                    "personal-adult", kind="alarm", due_epoch=_time.time() - 5.0,
+                    label="morning alarm", owner="adult one", wall_time="06:30",
+                )
+                await cfg.brain._sched._try_fire(tid)
+                assert cfg.brain._sched.is_ringing("personal-adult")
+                replies["ask_b"] = await say("b-ask", "clear the ticked ones on the shopping list")
+                replies["stop_alarm"] = await say("b-cmd", "stop the alarm")
+                replies["yes_b"] = await say("b-yes", "yes")
+                assert not cfg.brain._sched.is_ringing("personal-adult")
+                assert ha.completed_summaries("todo.shopping_list") == ["bread"]
+
+                # c) "stop the music" (must drop the question and run as a normal turn, NOT answer "no").
+                reqs_before_music = len(local.requests)
+                replies["ask_c"] = await say("c-ask", "clear the ticked ones on the shopping list")
+                replies["stop_music"] = await say("c-cmd", "stop the music")
+                replies["yes_c"] = await say("c-yes", "yes")
+                assert len(local.requests) > reqs_before_music
+                assert "left the ticked" not in replies["stop_music"].lower()
+                assert ha.completed_summaries("todo.shopping_list") == ["bread"]
+
+                # d) "what time is it, no rush"
+                reqs_before_time = len(local.requests)
+                replies["ask_d"] = await say("d-ask", "clear the ticked ones on the shopping list")
+                replies["time"] = await say("d-cmd", "what time is it, no rush")
+                replies["yes_d"] = await say("d-yes", "yes")
+                assert len(local.requests) > reqs_before_time
+                assert "noon" in replies["time"].lower()
+                assert ha.completed_summaries("todo.shopping_list") == ["bread"]
+
+                # e) "don't forget to call mom"
+                reqs_before_mom = len(local.requests)
+                replies["ask_e"] = await say("e-ask", "clear the ticked ones on the shopping list")
+                replies["mom"] = await say("e-cmd", "don't forget to call mom")
+                replies["yes_e"] = await say("e-yes", "yes")
+                assert len(local.requests) > reqs_before_mom
+                assert "left the ticked" not in replies["mom"].lower()
+                assert ha.completed_summaries("todo.shopping_list") == ["bread"]
+
+                # f) "no, add eggs to the shopping list"
+                replies["ask_f"] = await say("f-ask", "clear the ticked ones on the shopping list")
+                replies["no_add"] = await say("f-cmd", "no, add eggs to the shopping list")
+                replies["yes_f"] = await say("f-yes", "yes")
+                assert "eggs" in ha.active_summaries("todo.shopping_list")
+                assert "Added eggs" in replies["no_add"]
+                assert ha.completed_summaries("todo.shopping_list") == ["bread"]
+
+                # g) Continue paging also drops on non-answer sentence.
+                reqs_before_pg = len(local.requests)
+                replies["pg_ask"] = await say("g-ask", "what's on the shopping list?")
+                assert "go on?" in replies["pg_ask"]
+                replies["pg_int"] = await say("g-cmd", "what time is it, no rush")
+                replies["pg_yes"] = await say("g-yes", "yes")
+                assert len(local.requests) > reqs_before_pg
+                assert "Next on Shopping List" not in replies["pg_yes"]
+        finally:
+            await cfg.brain.shutdown()
+
+    asyncio.run(case_non_answers())
+    assert "Clear 1 ticked item" in replies["ask_a"]
+    assert "left the ticked" not in replies["cancel_timer"].lower()
+    assert replies["stop_alarm"] == "Alarm stopped."
+    assert ha.completed_summaries("todo.shopping_list") == ["bread"]
+    assert "eggs" in ha.active_summaries("todo.shopping_list")
+
+    # 2. Natural yeses actually clear through the gateway.
+    for idx, yes_text in enumerate(("yes clear it", "yes, clear the list", "yes do it", "yeah go ahead")):
+        ha_y = FakeTodoHa({"todo.shopping_list": ("Shopping List", [("milk", "needs_action"), ("bread", "completed")])})
+        app_y, cfg_y, local_y, ha_y, _ = _make_app(tmp_path / f"yes-{idx}", fake_ha=ha_y)
+
+        async def case_yes(app_i: Any, cfg_i: Any, txt: str, i: int) -> str:
+            await cfg_i.brain.startup()
+            try:
+                async with _WSSession(app_i) as s:
+                    await s.hello("personal-adult", "personal-secret-token")
+                    await s.send({"type": "turn.start", "turn_id": f"y-{i}-a", "input": "text", "text": "clear the ticked ones on the shopping list"})
+                    _text_of(await s.until("reply.done"))
+                    await s.send({"type": "turn.start", "turn_id": f"y-{i}-b", "input": "text", "text": txt})
+                    return _text_of(await s.until("reply.done"))
+            finally:
+                await cfg_i.brain.shutdown()
+
+        r = asyncio.run(case_yes(app_y, cfg_y, yes_text, idx))
+        assert local_y.requests == []
+        assert "Cleared 1 ticked item" in r, (yes_text, r)
+        assert ha_y.completed_summaries("todo.shopping_list") == [], (yes_text, r)
+
+
+def test_round2_2_pending_list_question_expires_on_early_returns_in_brain(tmp_path: Path) -> None:
+    """A pending list question expires on turns that return early in brain.py."""
+    import time as _time
+
+    from household.confirm import ConfirmKey, ConfirmOffer
+    from household.forget import Asked
+    from household.skill_offers import OfferKey, StoredOffer
+    from onmysayso_tools.form import FormKey
+
+    ha = FakeTodoHa({"todo.shopping_list": ("Shopping List", [("milk", "needs_action"), ("bread", "completed")])})
+    llm = _ScriptedLLM([[("text", "Nothing pending.")] for _ in range(10)])
+    app, cfg, _local, ha, _ = _make_app(tmp_path, fake_ha=ha, llm_client=llm)
+    form_key = FormKey("personal-adult", "Adult One")
+
+    async def case() -> None:
+        await cfg.brain.startup()
+        try:
+            async with _WSSession(app) as s:
+                await s.hello("personal-adult", "personal-secret-token")
+
+                async def say(tid: str, text: str) -> str:
+                    await s.send({"type": "turn.start", "turn_id": tid, "input": "text", "text": text})
+                    return _text_of(await s.until("reply.done"))
+
+                async def ask_clear(tag: str) -> None:
+                    r = await say(f"{tag}-ask", "clear the ticked ones on the shopping list")
+                    assert "Clear 1 ticked item" in r
+                    assert cfg.brain._form_store.peek(form_key) is not None
+
+                # 1. "that was wrong" (parse_mark early return)
+                await ask_clear("mark")
+                await say("mark-int", "that was wrong")
+                assert cfg.brain._form_store.peek(form_key) is None
+                await say("mark-yes", "yes")
+                assert ha.completed_summaries("todo.shopping_list") == ["bread"]
+
+                # 2. "what can you do" (listing early return)
+                await ask_clear("help")
+                r_help = await say("help-int", "what can you do?")
+                assert r_help
+                assert cfg.brain._form_store.peek(form_key) is None
+                await say("help-yes", "yes")
+                assert ha.completed_summaries("todo.shopping_list") == ["bread"]
+
+                # 3. "stop socratic mode" (mode_directive early return)
+                await ask_clear("soc")
+                r_soc = await say("soc-int", "stop socratic mode")
+                assert "Socratic dialogue is off." in r_soc
+                assert cfg.brain._form_store.peek(form_key) is None
+                await say("soc-yes", "yes")
+                assert ha.completed_summaries("todo.shopping_list") == ["bread"]
+
+                # 4. Other confirmation: forget confirmation (forgetting.answer early return)
+                from household.brain import _HistoryKey
+
+                await ask_clear("fg")
+                state = next(iter(cfg.brain._sessions.values()))
+                zone_name = next(iter(cfg.brain._zone_policies), None)
+                hkey = _HistoryKey(slot=None, zone=zone_name)
+                state.asked_to_forget = (
+                    hkey,
+                    Asked(user="Adult One", texts=("some old note",), local=True, until=_time.monotonic() + 60.0),
+                )
+                r_fg = await say("fg-int", "yes")
+                assert "Clear" not in r_fg and "Cleared" not in r_fg
+                assert cfg.brain._form_store.peek(form_key) is None
+                await say("fg-yes", "yes")
+                assert ha.completed_summaries("todo.shopping_list") == ["bread"]
+
+                # 5. Core confirmation offer (offer_before early return)
+                await ask_clear("cb")
+                ckey = ConfirmKey("personal-adult", zone_name, None)
+                state.pending_offer = ConfirmOffer(
+                    reason="test", tool="media", call={"action": "stop"},
+                    question="Stop?", key=ckey, until=_time.monotonic() + 60.0, asked_with=None,
+                )
+                r_cb = await say("cb-int", "no")
+                assert "Okay, I won't do that." == r_cb
+                assert cfg.brain._form_store.peek(form_key) is None
+                await say("cb-yes", "yes")
+                assert ha.completed_summaries("todo.shopping_list") == ["bread"]
+
+                # 6. Pending skill offer (run_pending_offers early return)
+                await ask_clear("po")
+                okey = OfferKey("personal-adult", "Adult One", "adult")
+                cfg.brain._offer_store.put(
+                    okey,
+                    "ask",
+                    (StoredOffer("lists", "Lists", ("list",)),),
+                    sentence="add milk",
+                    expires_at=_time.monotonic() + 60.0,
+                )
+                await say("po-int", "no")
+                assert cfg.brain._form_store.peek(form_key) is None
+                await say("po-yes", "yes")
+                assert ha.completed_summaries("todo.shopping_list") == ["bread"]
+
+                # 7. Stopping a program (prog.stop_asked early return)
+                from household.programs import BackgroundPrograms, _Job
+                from onmysayso_programs.types import ProgramLimits
+
+                limits = ProgramLimits()
+                cfg.brain._program_limits = limits
+                cfg.brain._background = BackgroundPrograms(
+                    limits=limits, per_person=2, tell=cfg.brain._sched.tell,
+                )
+                await ask_clear("pg")
+                job = _Job(
+                    owner="Adult One", session=state.session_id,
+                    device="personal-adult", asked="watch", zone="personal",
+                )
+                assert cfg.brain._background.admit(job)
+                r_pg = await say("pg-int", "stop")
+                assert "stopped" in r_pg.lower()
+                assert job.cancel.is_set()
+                assert cfg.brain._form_store.peek(form_key) is None
+                await say("pg-yes", "yes")
+                assert ha.completed_summaries("todo.shopping_list") == ["bread"]
+        finally:
+            await cfg.brain.shutdown()
+
+    asyncio.run(case())
+
+
+def test_round2_3_duplicate_open_items_and_exact_ticked_not_hidden_by_partial_open(tmp_path: Path) -> None:
+    """Two identical open items take the first and say so; an exact ticked match is not hidden by a partial open one."""
+    ha = FakeTodoHa({
+        "todo.shopping_list": ("Shopping List", [
+            ("milk", "needs_action"),
+            ("milk", "needs_action"),
+            ("eggs", "needs_action"),
+            ("eggs", "needs_action"),
+            ("oat milk", "needs_action"),
+            ("bread", "completed"),
+            ("brown rice", "needs_action"),
+            ("rice", "completed"),
+        ]),
+    })
+    # Remember UIDs of first/second milk and eggs and exact bread/rice.
+    milk_uids = [it.uid for it in ha._items["todo.shopping_list"] if it.summary == "milk"]
+    eggs_uids = [it.uid for it in ha._items["todo.shopping_list"] if it.summary == "eggs"]
+    # Add an exact ticked "cream" alongside partial open "ice cream" too.
+    app, cfg, local, ha, _ = _make_app(tmp_path, fake_ha=ha)
+    item_cls = type(ha._items["todo.shopping_list"][0])
+    ha._items["todo.shopping_list"].append(item_cls(summary="ice cream", status="needs_action", uid="uid-ic"))
+    ha._items["todo.shopping_list"].append(item_cls(summary="cream", status="completed", uid="uid-cr"))
+    replies: dict[str, str] = {}
+
+    async def case() -> None:
+        await cfg.brain.startup()
+        try:
+            async with _WSSession(app) as s:
+                await s.hello("personal-adult", "personal-secret-token")
+
+                async def say(tid: str, text: str) -> str:
+                    await s.send({"type": "turn.start", "turn_id": tid, "input": "text", "text": text})
+                    return _text_of(await s.until("reply.done"))
+
+                # 1. Two identical open "milk" -> tick takes first and says so.
+                replies["tk_milk"] = await say("d-1", "tick off milk on the shopping list")
+                # 2. Two identical open "eggs" -> remove takes first and says so.
+                replies["rm_eggs"] = await say("d-2", "remove eggs from the shopping list")
+                # 3. Exact ticked "cream" alongside partial open "ice cream" -> remove removes exact ticked "cream".
+                replies["rm_cream"] = await say("d-3", "remove cream from the shopping list")
+                # 4. Exact ticked "rice" alongside partial open "brown rice" -> tick says already ticked off.
+                replies["tk_rice"] = await say("d-4", "tick off rice on the shopping list")
+                # 5. Exact ticked "rice" alongside partial open "brown rice" -> check reports ticked off.
+                replies["chk_rice"] = await say("d-5", "is rice on the shopping list?")
+        finally:
+            await cfg.brain.shutdown()
+
+    asyncio.run(case())
+    assert local.requests == []
+    by_uid = {it.uid: it for it in ha._items["todo.shopping_list"]}
+    assert by_uid[milk_uids[0]].status == "completed"
+    assert by_uid[milk_uids[1]].status == "needs_action"
+    assert "first" in replies["tk_milk"].lower() and "2" in replies["tk_milk"]
+
+    assert eggs_uids[0] not in by_uid
+    assert eggs_uids[1] in by_uid and by_uid[eggs_uids[1]].status == "needs_action"
+    assert "first" in replies["rm_eggs"].lower() and "2" in replies["rm_eggs"]
+
+    assert "uid-cr" not in by_uid
+    assert "uid-ic" in by_uid and by_uid["uid-ic"].status == "needs_action"
+    assert "Removed cream" in replies["rm_cream"]
+
+    assert "already ticked off" in replies["tk_rice"].lower()
+    assert "isn't on" not in replies["tk_rice"].lower()
+    assert "ticked off" in replies["chk_rice"].lower()
+    assert "brown rice" not in replies["chk_rice"].lower()
+
+
+def test_round2_4_failed_add_reread_prevents_undoing_older_change(tmp_path: Path) -> None:
+    """If an add succeeds but the new item cannot be re-read, 'undo' must not undo an older change."""
+    # Case A: post-add todo_get_items raises HaError.
+    ha_a = FakeTodoHa({"todo.shopping_list": ("Shopping List", [("milk", "needs_action")])})
+    llm_a = _ScriptedLLM([[("text", "Nothing to undo.")]])
+    app_a, cfg_a, _local_a, ha_a, _ = _make_app(tmp_path / "reread_err", fake_ha=ha_a, llm_client=llm_a)
+
+    # Case B: post-add todo_get_items succeeds but omits the newly added item.
+    ha_b = FakeTodoHa({"todo.shopping_list": ("Shopping List", [("milk", "needs_action")])})
+    llm_b = _ScriptedLLM([[("text", "Nothing to undo.")]])
+    app_b, cfg_b, _local_b, ha_b, _ = _make_app(tmp_path / "reread_miss", fake_ha=ha_b, llm_client=llm_b)
+
+    # Case C: empty list initially, post-add todo_get_items raises HaError.
+    ha_c = FakeTodoHa({"todo.shopping_list": ("Shopping List", [])})
+    llm_c = _ScriptedLLM([[("text", "Nothing to undo.")]])
+    app_c, cfg_c, _local_c, ha_c, _ = _make_app(tmp_path / "reread_empty", fake_ha=ha_c, llm_client=llm_c)
+
+    orig_get_a = ha_a.todo_get_items
+    fail_next_get_a = [False]
+
+    def _get_a(eid: str) -> list[dict[str, Any]]:
+        if fail_next_get_a[0]:
+            fail_next_get_a[0] = False
+            raise HaError("ha 503", "Home Assistant is busy")
+        return orig_get_a(eid)
+
+    orig_get_b = ha_b.todo_get_items
+    hide_rice_b = [False]
+
+    def _get_b(eid: str) -> list[dict[str, Any]]:
+        items = orig_get_b(eid)
+        return [it for it in items if it.get("summary") != "rice"] if hide_rice_b[0] else items
+
+    orig_get_c = ha_c.todo_get_items
+    fail_next_get_c = [False]
+
+    def _get_c(eid: str) -> list[dict[str, Any]]:
+        if fail_next_get_c[0]:
+            fail_next_get_c[0] = False
+            raise HaError("ha 503", "Home Assistant is busy")
+        return orig_get_c(eid)
+
+    async def case() -> None:
+        # Case A
+        await cfg_a.brain.startup()
+        try:
+            async with _WSSession(app_a) as s:
+                await s.hello("personal-adult", "personal-secret-token")
+                await s.send({"type": "turn.start", "turn_id": "a1", "input": "text", "text": "add butter to the shopping list"})
+                assert "Added butter" in _text_of(await s.until("reply.done"))
+                # Trigger failure ONLY on the post-add re-read of the next add.
+                orig_add_a = ha_a.todo_add_item
+
+                def _add_then_fail_a(eid: str, item: str) -> dict[str, Any]:
+                    out = orig_add_a(eid, item)
+                    fail_next_get_a[0] = True
+                    return out
+
+                ha_a.todo_add_item = _add_then_fail_a  # type: ignore[method-assign]
+                ha_a.todo_get_items = _get_a  # type: ignore[method-assign]
+                await s.send({"type": "turn.start", "turn_id": "a2", "input": "text", "text": "add eggs to the shopping list"})
+                assert "Added eggs" in _text_of(await s.until("reply.done"))
+                writes_before = len(ha_a.write_ops())
+                await s.send({"type": "turn.start", "turn_id": "a3", "input": "text", "text": "undo that"})
+                await s.until("reply.done")
+                assert len(ha_a.write_ops()) == writes_before
+                assert ha_a.active_summaries("todo.shopping_list") == ["milk", "butter", "eggs"]
+        finally:
+            await cfg_a.brain.shutdown()
+
+        # Case B
+        await cfg_b.brain.startup()
+        try:
+            async with _WSSession(app_b) as s:
+                await s.hello("personal-adult", "personal-secret-token")
+                await s.send({"type": "turn.start", "turn_id": "b1", "input": "text", "text": "add oats to the shopping list"})
+                assert "Added oats" in _text_of(await s.until("reply.done"))
+                hide_rice_b[0] = True
+                ha_b.todo_get_items = _get_b  # type: ignore[method-assign]
+                await s.send({"type": "turn.start", "turn_id": "b2", "input": "text", "text": "add rice to the shopping list"})
+                assert "Added rice" in _text_of(await s.until("reply.done"))
+                writes_before = len(ha_b.write_ops())
+                await s.send({"type": "turn.start", "turn_id": "b3", "input": "text", "text": "undo that"})
+                await s.until("reply.done")
+                assert len(ha_b.write_ops()) == writes_before
+                hide_rice_b[0] = False
+                assert ha_b.active_summaries("todo.shopping_list") == ["milk", "oats", "rice"]
+        finally:
+            await cfg_b.brain.shutdown()
+
+        # Case C
+        await cfg_c.brain.startup()
+        try:
+            async with _WSSession(app_c) as s:
+                await s.hello("personal-adult", "personal-secret-token")
+                orig_add_c = ha_c.todo_add_item
+
+                def _add_then_fail_c(eid: str, item: str) -> dict[str, Any]:
+                    out = orig_add_c(eid, item)
+                    fail_next_get_c[0] = True
+                    return out
+
+                ha_c.todo_add_item = _add_then_fail_c  # type: ignore[method-assign]
+                ha_c.todo_get_items = _get_c  # type: ignore[method-assign]
+                await s.send({"type": "turn.start", "turn_id": "c1", "input": "text", "text": "add flour to the shopping list"})
+                assert "Added flour" in _text_of(await s.until("reply.done"))
+                writes_before = len(ha_c.write_ops())
+                await s.send({"type": "turn.start", "turn_id": "c2", "input": "text", "text": "undo that"})
+                await s.until("reply.done")
+                assert len(ha_c.write_ops()) == writes_before
+                assert ha_c.active_summaries("todo.shopping_list") == ["flour"]
+        finally:
+            await cfg_c.brain.shutdown()
+
+    asyncio.run(case())

@@ -946,7 +946,7 @@ def run_open_form(
         full_fn = owner.form.is_full_request
         is_full = full_fn(command) if full_fn is not None else len(command.split()) >= 4
         if is_full:
-            if existing.asked_field == "confirm":
+            if existing.asked_field == "confirm" or owner.form.clear_on_other_turn:
                 form_store.clear(form_key)
             return None
     handled, spoken = _execute_form_skill(
@@ -969,6 +969,8 @@ def run_open_form(
         open_only=True,
         allow_decision=False,
     )
+    if not handled and owner.form.clear_on_other_turn and form_store.peek(form_key) is existing:
+        form_store.clear(form_key)
     return spoken if handled else None
 
 
