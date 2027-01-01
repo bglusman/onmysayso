@@ -35,6 +35,13 @@ def _write_wav(path: Path, pcm: bytes, sr: int = 16000) -> None:
         wf.writeframes(pcm)
 
 
+def _name_the_machine(monkeypatch, nodename: str) -> None:
+    """A whole ``os.uname`` result: ``platform`` unpacks it when its cache is cold."""
+    real = os.uname()
+    fake = os.uname_result((real.sysname, nodename, real.release, real.version, real.machine))
+    monkeypatch.setattr(hardware.os, "uname", lambda: fake)
+
+
 def test_hardware_info_omits_host_and_reads_linux_details(monkeypatch):
     monkeypatch.setattr(results.platform, "system", lambda: "Linux")
     monkeypatch.setattr(results.platform, "machine", lambda: "aarch64")
@@ -153,7 +160,7 @@ def test_no_free_text_scrubber_and_allow_list_privacy():
 
 
 def test_identity_check_ignores_hardware_words_and_hardware_block(monkeypatch):
-    monkeypatch.setattr(hardware.os, "uname", lambda: type("U", (), {"nodename": "spark"})())
+    _name_the_machine(monkeypatch, "spark")
     monkeypatch.setenv("USER", "apple")
     monkeypatch.setenv("LOGNAME", "linux")
     monkeypatch.setattr(hardware.getpass, "getuser", lambda: "darwin")
@@ -609,7 +616,7 @@ def test_main_no_crash_loses_finished_stages_and_out_md_guard(monkeypatch, tmp_p
 
 def test_record_jsonl_is_privacy_safe_and_lists_all_statuses(tmp_path: Path, monkeypatch):
     monkeypatch.setenv("HA_RESULTS_DIR", str(tmp_path))
-    monkeypatch.setattr(hardware.os, "uname", lambda: type("U", (), {"nodename": "spark"})())
+    _name_the_machine(monkeypatch, "spark")
     rc = hardware.main(["--label", "box-a", "--record-jsonl", "--stages", "chat"])
     assert rc == 0
     lines = (tmp_path / "hardware.jsonl").read_text().splitlines()
