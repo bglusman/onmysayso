@@ -12,6 +12,7 @@ enough speech that is clearly told apart from everybody known; before saving a n
 from __future__ import annotations
 
 import asyncio
+import datetime
 import inspect
 import logging
 import re
@@ -24,9 +25,11 @@ from typing import Any
 
 import numpy as np
 
+from onmysayso_voice.speakerid.access import HIGH_HARM, PROFILES, ROLE_PROFILE
 from onmysayso_voice.speakerid.picker import MIN_RMS, PIECE_S, Embed, KnownBy, SavedVoices, VoicePicker, samples_of
 from onmysayso_voice.speakerid.policy import (
     ROLE_TIER,
+    VOICE_KINDS,
     Policy,
     ProfileStore,
     Role,
@@ -38,7 +41,15 @@ from onmysayso_voice.speakerid.policy import (
     collisions_for,
     compare_for_check,
     cosine,
+    format_kind_choices,
+    load_pending_clear,
+    parse_role_word,
+    pending_clear_path,
+    protections_for,
+    record_pending_clear,
+    remove_pending_clear,
     unclear_pair,
+    with_article,
 )
 from onmysayso_voice.speakerid.windows import MODEL_RATE
 
@@ -46,7 +57,10 @@ log = logging.getLogger("onmysayso_voice.speakerid.introduce")
 ENOUGH_S, LEAST_S = 30.0, 14.0  # speech to learn from; with less than the second nothing is saved
 MOST_TURNS, MOST_SILENCES = 9, 3
 EXPIRES_S = 150.0  # an introduction nobody goes on with is dropped
-CONFIRM_S = 30.0  # and the question whether a voice is to be deleted
+CONFIRM_S = 30.0  # and the question whether a voice is to be deleted or changed
+CHANGE_KIND_S = 30.0  # default window for the introducer to change a newly introduced person's kind by voice
+DEFAULT_MAX_NEW_PER_DAY = 3  # default daily limit on brand-new names added by voice
+RETRY_CLEAR_S = 60.0  # minimum gap between background retries of pending core clears
 OTHER_MAX = 0.35  # a yes that sounds this much like the introducer, or anybody else known, is not the new person's
 SAME_VOICE_MIN = 0.25  # an answer less like the earlier ones than this is somebody else's
 APART_MIN = 0.1  # how much more a new voice must be like itself than like anybody known
@@ -107,10 +121,22 @@ _AGAIN = re.compile(_BEFORE + r"(?:meet|get to know|introduc|learn|train|start t
 _MY_VOICE = re.compile(_BEFORE + r"(?:re)?(?:learn|train on|practi[sc]e) my voice(?: (?:better|again|here|now|please))*\W*", re.I)
 _I_AM = re.compile(r"(?:.*[,.!?]\s*|\W*(?i:hi|hey|hello)\s+)?(?i:i'm|i’m|i am|this is|it's|it’s|my name is)\s+([A-Z][^\W\d_]+)\W*")
 _NOT_A_NAME = (
-    r"me|us|him|her|them|you|it|this|that|every(?:one|body)|some(?:one|body)|any(?:one|body)|no(?:body|thing)"
-    r"|tomorrow|today|tonight|yesterday|up|down|out|in|over|here|there|again|later|soon|now|early|late|halfway|together"
+    r"me|us|him|her|them|you|it|this|that|these|those|every(?:one|body|thing)|some(?:one|body|thing)|any(?:one|body|thing)|no(?:one|body|thing)|others?|both|all"
+    r"|tomorrow|today|tonight|yesterday|monday|tuesday|wednesday|thursday|friday|saturday|sunday"
+    r"|weekend|week|month|year|morning|afternoon|evening|night|noon|midnight"
+    r"|breakfast|lunch|dinner|supper|brunch|coffee|tea|drinks"
+    r"|friends?|folks?|people|guests?|visitors?|neighbors?|neighbours?|family|parents?|kids?|children|team|staff|clients?|customers?|boss|managers?|doctors?|dentists?|teachers?|colleagues?|coworkers?|classmates?|roommates?|strangers?|relatives?|cousins?|uncles?|aunts?|sisters?|brothers?"
+    r"|deadlines?|goals?|targets?|needs?|demands?|requirements?|expectations?|standards?|criteria|quotas?|budgets?|schedules?|plans?|conditions?|terms?|rules?|regulations?|obligations?|commitments?|challenges?|expenses?|costs?|bills?|payments?|specifications?|payroll|traffic|resistance"
+    r"|up|down|out|in|over|here|there|again|later|soon|now|early|late|halfway|together|away|back|online|offline|personally"
 )
-_STRANGER = re.compile(rf"(?i:{_BEFORE}(?:meet|introduce (?:you|yourself) to|(?:create|make|add) (?:an? )?(?:new )?(?:memory |voice )?profile for)\s+{_WHO}(?!(?:{_NOT_A_NAME})\b)([A-Za-z][^\W\d_]+)\W*)")
+_STRANGER_BEFORE = (
+    r"\W*(?:(?:hi|hey|hello|ok|okay|so|now|and|please|librarian)\W+)*"
+    r"(?:(?:i|we)(?:'d|’d| would) like (?:you )?to |(?:i|we) want (?:you )?to |let me )?(?:please )?"
+)
+_STRANGER = re.compile(
+    rf"(?i:{_STRANGER_BEFORE}(?:meet|introduce (?:you|yourself) to|(?:create|make|add) (?:an? )?(?:new )?(?:memory |voice )?profile for)\s+{_WHO})"
+    rf"(?!(?i:(?:{_NOT_A_NAME})\b))([^\W\d_][^\W\d_]*(?:-[^\W\d_]+)*)[.!]?\s*"
+)
 _STATUS_ASK = re.compile(
     r"\W*(?:(?:are|have|did) you (?:done|finished|learn(?:ed|ing)?) (?:with |learning )?|"
     r"(?:is|how(?:'s|’s| is)) )(?:my|(?P<name>[A-Za-z]+)(?:['’]s)?) voice(?: (?:done|finished|ready|learned|yet|going|coming along))*\W*", re.I)
@@ -140,6 +166,90 @@ _DELETE = (r"(?:yes|yeah|yep|yup)(?:\W+(?:please|go ahead|do it|i'm sure|i’m s
            rf"(?:delete|remove|erase) (?:it|that|{_THEM})|(?:yes|yeah|yep|yup)\W+(?:please\W+)?forget {_THEM}")
 _KEEP = re.compile(_OPEN + r"(?:(?:yes|yeah|no|okay|ok|just)\W+)*forget (?:about )?(?:it|that|this)" + _END, re.I)
 
+_KIND_ALT = "|".join(re.escape(r.value) for r in VOICE_KINDS)
+_ARTICLE_KIND = rf"(?:(?:an?|the)\s+)?(?P<kind>{_KIND_ALT})"
+_TARGET_WORD = rf"(?:that|them|him|her|this|(?P<name>(?!(?:{_NOT_A_NAME})\b)[A-Za-z][^\W\d_]+))"
+_CHANGE_OPEN = _OPEN + r"(?:actually\W+|no\W+)*(?:(?:can|could|will|would) you (?:please )?)?(?:please )?"
+_CHANGE_KIND_PATTERNS = (
+    re.compile(rf"{_CHANGE_OPEN}(?:change|set|switch)\s+{_TARGET_WORD}\s+to\s+{_ARTICLE_KIND}{_END}", re.I),
+    re.compile(rf"{_CHANGE_OPEN}make\s+{_TARGET_WORD}\s+{_ARTICLE_KIND}{_END}", re.I),
+    re.compile(rf"{_CHANGE_OPEN}treat\s+{_TARGET_WORD}\s+as\s+{_ARTICLE_KIND}{_END}", re.I),
+)
+_CONFIRM_YES_PREFIX = re.compile(_OPEN + r"(?:yes|yeah|yep|yup|sure|ok|okay|please)\W+", re.I)
+_KIND_ANSWER = re.compile(
+    _OPEN + rf"(?:(?:he|she|they)(?:'s|’s| is|'re|’re| are)\s+|it(?:'s|’s| is)\s+|(?:[A-Za-z][^\W\d_]+)\s+is\s+)?{_ARTICLE_KIND}" + _END,
+    re.I,
+)
+
+
+def _edit_distance(a: str, b: str) -> int:
+    """Damerau-Levenshtein distance (pure Python, used only to reject/re-ask colliding new names)."""
+    la, lb = len(a), len(b)
+    if la == 0:
+        return lb
+    if lb == 0:
+        return la
+    prev2: list[int] | None = None
+    prev = list(range(lb + 1))
+    for i in range(1, la + 1):
+        cur = [i] + [0] * lb
+        ca = a[i - 1]
+        for j in range(1, lb + 1):
+            cb = b[j - 1]
+            cost = 0 if ca == cb else 1
+            best = min(prev[j] + 1, cur[j - 1] + 1, prev[j - 1] + cost)
+            if prev2 is not None and i > 1 and j > 1 and ca == b[j - 2] and a[i - 2] == cb:
+                best = min(best, prev2[j - 2] + 1)
+            cur[j] = best
+        prev2, prev = prev, cur
+    return prev[lb]
+
+
+def _too_similar_name(name: str, known: Collection[str]) -> str | None:
+    """Return an existing name if ``name`` is identical or edit distance <= 1 from it (for 3+ letter names)."""
+    low = name.lower()
+    for other in sorted(known):
+        ol = other.lower()
+        if not ol:
+            continue
+        if low == ol:
+            return ol
+        if len(low) >= 3 and len(ol) >= 3 and _edit_distance(low, ol) <= 1:
+            return ol
+    return None
+
+
+def _parse_change_kind(text: str) -> tuple[str | None, Role] | None:
+    """Parse a full-sentence kind-change request; leftover words return None."""
+    if text.rstrip().endswith("?"):
+        return None
+    m = next((hit for pat in _CHANGE_KIND_PATTERNS if (hit := pat.fullmatch(text)) is not None), None)
+    if m is None:
+        return None
+    role = parse_role_word(m.group("kind"))
+    if role is None:
+        return None
+    raw_name = m.group("name")
+    return (raw_name.lower() if raw_name else None), role
+
+
+def _parse_kind_answer(text: str) -> Role | None:
+    """Parse a full-sentence answer to 'is X an adult, a teen or a child?'; leftover words return None."""
+    if text.rstrip().endswith("?"):
+        return None
+    m = _KIND_ANSWER.fullmatch(text)
+    return parse_role_word(m.group("kind")) if m is not None else None
+
+
+@dataclass
+class _LastAdded:
+    name: str
+    introducer: str
+    kind: Role
+    at: float
+    introducer_mark: np.ndarray | None
+    newcomer_marks: tuple[np.ndarray, ...]
+
 
 class _LearnRejected(Exception):
     """Raised inside ``changing()`` so a rejected enrollment exits without rewriting the profile file."""
@@ -151,6 +261,7 @@ class _LearnRejected(Exception):
 _CANCELLED = "\x00cancelled"
 _CROSS_CHANNEL_MISMATCH = "\x00cross_channel"
 _NEEDS_INTRODUCER_CONFIRM = "\x00introducer_confirm"
+_NAME_COLLISION = "\x00name_collision"
 CONFIRM_FAILS = 2  # two failed tries confirming a new adult voice end politely with nothing saved
 _MEETING_ADULT_NOTE = "While I'm learning a new voice, I wasn't sure who said that, so I answered the way I would for a guest."
 
@@ -167,6 +278,7 @@ class _InFlightLearn:
     before: ProfileStore | None = None
     committed: bool = False
     revert_failed: bool = False
+    marked_day: str | None = None
 
 
 def _snapshot_voice(store: ProfileStore, name: str) -> ProfileStore | None:
@@ -177,6 +289,8 @@ def _snapshot_voice(store: ProfileStore, name: str) -> ProfileStore | None:
     snap._prints[name] = list(store._prints[name])
     if name in store._clips:
         snap._clips[name] = list(store._clips[name])
+    if name in store.introduced:
+        snap.introduced[name] = store.introduced[name]
     snap._next_group = store._next_group
     return snap
 
@@ -214,6 +328,11 @@ class _Meeting:
     last_clear_voice: str = ""  # last voice clearly recognized on its own during this introduction
     short_asked: bool = False  # already asked once for a longer yes on awaiting_introducer
     other_channel: VoiceChannel | None = None
+    is_new_name: bool = False  # True when added aloud without a pre-configured account
+    kind: Role | None = None  # resolved Role for this introduction
+    awaiting_kind: bool = False  # waiting for the introducer to pick the person's kind (ask_kind=True)
+    kind_asked: bool = False  # True when the household policy asked instead of assuming
+    introducer_mark: np.ndarray | None = None  # embedding of the introducer's opening sentence
 
     @property
     def seconds(self) -> float:
@@ -239,18 +358,42 @@ class Introductions:
                  unknown: str, picker: Callable[[ProfileStore, dict[str, str]], VoicePicker],
                  *, children: Collection[str] = (), still_learning: bool = False, private_phrases: Collection[str] = (),
                  channel: VoiceChannel = VoiceChannel.HOUSE,
+                 default_kind: Role = Role.ADULT,
+                 change_kind_s: float = CHANGE_KIND_S,
+                 ask_kind: bool = False,
+                 max_new_per_day: int = DEFAULT_MAX_NEW_PER_DAY,
+                 allow_new_names: bool = True,
+                 reserved_names: Collection[str] = (),
+                 voice_newcomers_can_manage: bool | Callable[[], bool] | None = None,
+                 today: Callable[[], str] = lambda: datetime.date.today().isoformat(),
+                 wall_clock: Callable[[], float] = time.time,
                  clock: Callable[[], float] = time.monotonic) -> None:
         everybody = [*accounts.values(), *newcomers.values(), unknown]
         if len(set(everybody)) < len(everybody):
             raise ValueError("to introduce people or to go on learning, each voice and `unknown` need an account of their own")
         if odd := [n for n in (*accounts, *newcomers) if n != n.lower()]:
             raise ValueError(f"names must be lowercase to be introduced or believed: {', '.join(odd)}")
+        if change_kind_s < 0:
+            raise ValueError("change_kind_s must be >= 0")
+        if max_new_per_day < 0:
+            raise ValueError("max_new_per_day must be >= 0")
         phrases = [r"\s+".join(map(re.escape, p.split())) for p in (*PRIVATE_WORDS, *private_phrases) if p.strip()]
         self._private = re.compile(rf"\b(?:{'|'.join(phrases)})\b", re.I)
         self._brain, self._embed, self._profiles = brain, embed, profiles
         self._accounts, self._newcomers, self._unknown, self._clock = dict(accounts), dict(newcomers), unknown, clock
+        self._default_kind = default_kind
+        self._change_kind_s = float(change_kind_s)
+        self._ask_kind = bool(ask_kind)
+        self._max_new_per_day = int(max_new_per_day)
+        self._allow_new_names = bool(allow_new_names)
+        self._reserved_names = frozenset(r.strip().lower() for r in reserved_names if r.strip())
+        self._newcomers_manage_override = voice_newcomers_can_manage
+        self._today = today
+        self._wall_clock = wall_clock
         self._meeting: _Meeting | None = None
         self._forgetting: tuple[str, str] | None = None  # whose voice, and the adult who asked and has yet to confirm
+        self._changing_kind: tuple[str, Role, str, float] | None = None  # (target, new_role, asker, asked_at)
+        self._last_added: _LastAdded | None = None
         self._touched = 0.0
         self._pcm = b""
         self._only_said = False  # this turn's person was believed, not recognized: no right to change whose voices are known
@@ -265,6 +408,8 @@ class Introductions:
         self._channel = channel
         self._practice: dict[str, _Practice] = {}
         self._learning: asyncio.Task[None] | None = None
+        self._retry_clear_task: asyncio.Task[None] | None = None
+        self._retry_clear_at: float | None = None
         self._in_flight_learn: dict[str, _InFlightLearn] = {}
         self._bg_tasks: set[asyncio.Task[None]] = set()
         self._saved_names: set[str] = set()
@@ -531,7 +676,7 @@ class Introductions:
         return replace(access, person=self._unknown)
 
     def _account_for_name(self, name: str) -> str | None:
-        return self._accounts.get(name) or self._newcomers.get(name)
+        return self._accounts.get(name) or self._newcomers.get(name) or self._voices.introduced_accounts.get(name)
 
     def _outcome_audience(self, m: _Meeting) -> frozenset[str]:
         return frozenset(a.lower() for n in (m.name, m.introducer) if (a := self._account_for_name(n)))
@@ -565,13 +710,44 @@ class Introductions:
     def _awaiting_confirm(m: _Meeting) -> bool:
         return m.awaiting_same_person or m.awaiting_introducer
 
+    def _role_of(self, name: str) -> Role:
+        if name in self._children:
+            return Role.CHILD
+        return self._voices.store.roles.get(name, self._default_kind)
+
+    def _meeting_role(self, m: _Meeting) -> Role:
+        if m.kind is not None:
+            return m.kind
+        if m.name in self._children:
+            return Role.CHILD
+        return self._voices.store.roles.get(m.name, self._default_kind)
+
     def _needs_introducer_confirm(self, m: _Meeting) -> bool:
-        """True when a known adult introduced a new adult (children already have introducer consent; first person has none)."""
+        """True when a known adult introduced a voice whose protections require introducer confirmation before saving."""
         return (
-            not self._is_child(m.name)
+            protections_for(self._meeting_role(m)).confirm_by_introducer
             and bool(m.introducer)
             and m.introducer != m.name
             and self._adult(m.introducer)
+        )
+
+    def _announcement_for_new(self, name: str, role: Role, *, asked: bool) -> str:
+        has_sensitive = bool(PROFILES[ROLE_PROFILE[role]] & HIGH_HARM)
+        sensitive_note = ", without sensitive things like locks, purchases or private memory" if has_sensitive else ""
+        base = f"I'm treating {name.title()} as {with_article(role.value)}{sensitive_note}."
+        if asked or self._change_kind_s <= 0:
+            return base
+        choices = format_kind_choices([r for r in VOICE_KINDS if r is not role])
+        return f"{base} Say change that to {choices} if that's wrong."
+
+    def _record_last_added(self, m: _Meeting, role: Role) -> None:
+        self._last_added = _LastAdded(
+            name=m.name,
+            introducer=m.introducer,
+            kind=role,
+            at=self._clock(),
+            introducer_mark=m.introducer_mark,
+            newcomer_marks=tuple(m.marks),
         )
 
     def _ask_introducer_confirm(self, m: _Meeting) -> str:
@@ -586,7 +762,7 @@ class Introductions:
     def _reask(self, m: _Meeting) -> str:
         if not m.ask:
             return ""
-        if (self._is_child(m.name) and not m.agreed) or self._awaiting_confirm(m):
+        if m.awaiting_kind or (protections_for(self._meeting_role(m)).consent_by_introducer and not m.agreed) or self._awaiting_confirm(m):
             return m.ask
         return f"{m.name.title()}, {m.ask[0].lower()}{m.ask[1:]}"
 
@@ -650,10 +826,10 @@ class Introductions:
         m.silences += 1
         if m.silences > MOST_SILENCES:
             return ""
-        who = m.introducer.title() if self._awaiting_confirm(m) else m.name.title()
+        who = m.introducer.title() if (m.awaiting_kind or self._awaiting_confirm(m)) else m.name.title()
         if m.silences == MOST_SILENCES:
             return f"I'll wait. When you're ready, {who}, wake me and we'll go on."
-        return f"Are you still there? {m.ask}" if self._is_child(m.name) and not m.agreed else f"{who}, are you there? {m.ask}"
+        return f"Are you still there? {m.ask}" if (m.awaiting_kind or (protections_for(self._meeting_role(m)).consent_by_introducer and not m.agreed)) else f"{who}, are you there? {m.ask}"
 
     def window_closed(self, identity: str) -> None:
         """Somebody said "stop"."""
@@ -675,7 +851,7 @@ class Introductions:
                 )
             else:
                 self._outcomes[name] = f"No, we stopped before finishing {title}'s voice, so I saved nothing."
-        self._meeting = self._forgetting = None
+        self._meeting = self._forgetting = self._changing_kind = None
         self._meeting_restricted = self._meeting_lowered_adult = False
         self._meeting_consent_voice = None
         self._guest_notice = self._reask_notice = None
@@ -723,6 +899,8 @@ class Introductions:
             self._outcome_blocked = meeting_restricted or unrecognized or self._only_said
             unsure = meeting_restricted or unrecognized or (self.known_by.how == "session" and not self.known_by.nearest)
             taken = None if (self._only_said or meeting_restricted or unrecognized) else self._voices.voice_of.get(access.person or "")
+            if forward:
+                self._maybe_retry_pending_clear(None if unsure else taken)
             line = await self._answer(text, None if unsure else taken, None if (meeting_restricted or unrecognized) else taken, samples_of(self._pcm),
                                       history=history, access=access, kwargs=kwargs, lowered_adult=lowered_adult,
                                       consent_voice=consent_voice, consent_certain=consent_certain, too_short=raw_too_short,
@@ -740,7 +918,7 @@ class Introductions:
                     self._outcomes[self._meeting.name] = f"No, something went wrong while learning {name}'s voice, so I saved nothing."
                 line = ("Something went wrong while I was changing the voices I know. Please try again." if self._forgetting is not None else
                         "Something went wrong while I was learning that voice. Nothing was saved. Please try again.")
-            self._meeting = self._forgetting = None
+            self._meeting = self._forgetting = self._changing_kind = None
         if line is None:
             if not forward:
                 return ""
@@ -793,8 +971,10 @@ class Introductions:
             return f"I stopped learning {title}'s voice and I'm removing anything that was just saved."
         if self._meeting is not None and self._meeting.name == name:
             m = self._meeting
+            if m.awaiting_kind:
+                return f"Not yet — I'm waiting for {m.introducer.title()} to tell me whether {title} is {format_kind_choices()}."
             if not m.agreed:
-                who = "an adult" if self._is_child(m.name) else title
+                who = "an adult" if protections_for(self._meeting_role(m)).consent_by_introducer else title
                 return f"Not yet — I'm still waiting for {who} to say yes so I can learn {title}'s voice."
             if m.awaiting_same_person:
                 where = _channel_place(m.other_channel or VoiceChannel.CALL)
@@ -901,14 +1081,37 @@ class Introductions:
                 if taken == asker and self._clock() - self._touched <= CONFIRM_S:
                     if not text.rstrip().endswith("?") and re.fullmatch(_OPEN + rf"(?:{_DELETE.format(name=re.escape(name))})" + _END, text, re.I):
                         if self._voices.certain:
-                            return self._forget(name)
+                            return await self._forget_with_memory(name, asker_account=self._account_for_name(asker))
                         self._forgetting = name, asker
                         return f"I need to hear a little more to be sure it's you. Please say: yes, delete {name.title()}'s voice."
                     if _KEEP.fullmatch(text) or answered(text) is False:
                         return f"Okay, I kept {name.title()}'s voice."
+            if self._changing_kind is not None:
+                (target, new_role, asker, asked_at), self._changing_kind = self._changing_kind, None
+                if self._clock() - asked_at <= CONFIRM_S:
+                    ans = answered(text)
+                    confirm_change = _parse_change_kind(text)
+                    if confirm_change is None and (pref := _CONFIRM_YES_PREFIX.match(text)) is not None:
+                        confirm_change = _parse_change_kind(text[pref.end():])
+                    is_yes = ans is True or (confirm_change is not None and confirm_change[1] is new_role and confirm_change[0] in (None, target))
+                    if is_yes and not text.rstrip().endswith("?"):
+                        if (voice == asker and voice != target and self._adult(voice) and self._voices.certain
+                                and self.known_by.how == "voice" and await self._introducer_leads_marks(asker, (), x)):
+                            return self._apply_kind_change(target, new_role)
+                        self._changing_kind = (target, new_role, asker, asked_at)
+                        return (f"I need {asker.title()}, recognized from this sentence, to confirm changing {target.title()} "
+                                f"to {with_article(new_role.value)}. Or you can change it on the admin page.")
+                    if ans is False or _KEEP.fullmatch(text):
+                        current = self._voices.store.roles.get(target, self._default_kind)
+                        return f"Okay, I kept {target.title()} as {with_article(current.value)}."
             if (status := await self._status_answer(text, voice, taken, x)) is not None:
                 return status
             if self._meeting is None:
+                if (change_reply := await self._change_kind_answer(text, voice, x,
+                                                                   consent_voice=consent_voice,
+                                                                   consent_certain=consent_certain,
+                                                                   too_short=too_short)) is not None:
+                    return change_reply
                 if (pair_reply := await self._pair_answer(text, history, access, kwargs)) is not None:
                     return pair_reply
                 return await self._begin(text, voice, taken, x)
@@ -919,9 +1122,12 @@ class Introductions:
         if self._private.search(text):
             return None  # for the core, and not kept; access was already lowered in reply()
         if not len(x):
-            if m.awaiting_introducer:
+            if m.awaiting_introducer or m.awaiting_kind:
                 return None
             return self._again(m, m.ask) if not m.agreed or m.awaiting_same_person else f"I didn't hear anything there. {m.name.title()}, {m.ask[0].lower()}{m.ask[1:]}"
+        if m.awaiting_kind:
+            return await self._answer_kind(m, text, voice, x=x, consent_voice=consent_voice,
+                                           consent_certain=consent_certain, too_short=too_short)
         if self._awaiting_confirm(m):
             return await self._confirm_same_person(m, text, voice, x=x, consent_voice=consent_voice,
                                                    consent_certain=consent_certain, lowered_adult=lowered_adult,
@@ -954,10 +1160,14 @@ class Introductions:
         return "Okay, I stopped. I saved nothing."
 
     async def _begin(self, text: str, voice: str | None, taken: str | None, x: np.ndarray) -> str | None:
-        for name in self._newcomers:
-            if name in self._voices.store.roles and re.fullmatch(rf"\W*(please\s+)?forget\s+(about\s+)?{name}(['’]s voice)?\W*", text, re.I):
+        self._voices.refresh()
+        forgettable = dict.fromkeys((*self._newcomers, *self._voices.store.introduced))
+        for name in forgettable:
+            if name in self._voices.store.roles and re.fullmatch(rf"\W*(please\s+)?forget\s+(about\s+)?{re.escape(name)}(['’]s voice)?\W*", text, re.I):
                 if voice is None and self._adult(taken):
                     return f"I need to hear a little more to be sure it's you. Please say: please forget about {name.title()}'s voice."
+                if self._introduced_adult_blocked(voice):
+                    return self._newcomer_manage_refusal()
                 if voice is None or not self._adult(voice):
                     return "Only an adult whose voice I know can ask me that."
                 self._forgetting = name, voice
@@ -975,20 +1185,108 @@ class Introductions:
         if voice is None and self.known_by.how == "none" and (name := self._claimed(text)) is not None:
             return (f"Hi! I don't recognize your voice as {name.title()}'s at this microphone. An adult I do recognize can say: "
                     f"meet {name.title()}. Then I'll learn it.")
-        everybody = [*self._newcomers, *(n for n in self._accounts if n.isalpha())]
+        everybody = list(dict.fromkeys((*self._newcomers, *self._voices.store.introduced, *(n for n in self._accounts if n.isalpha()))))
         names = [n for n in introduced(text, everybody) if n != taken and (not self._voices.store.has_print_on(n, self._channel) or _AGAIN.match(text))]
         if not names:
-            if self._adult(voice) and (other := _STRANGER.fullmatch(text)) and other[1].lower() not in self._voices.store.roles:
-                return f"Hello, {other[1].title()}! I can't learn your voice yet. Somebody has to add your name to my settings first."
-            return None
+            other = _STRANGER.fullmatch(text)
+            if other is None:
+                return None
+            new_name = other[1].lower()
+            if new_name in self._voices.store.roles:
+                return None
+            if not self._allow_new_names:
+                if self._adult(voice):
+                    return f"Hello, {new_name.title()}! I can't learn your voice yet. Somebody has to add your name to my settings first."
+                return None
+            if self._adult(taken) and not self._voices.certain:
+                return f"I need to hear a little more to be sure it's you. Please say: I would like you to meet {new_name.title()}."
+            if self._introduced_adult_blocked(voice):
+                return self._newcomer_manage_refusal()
+            if not self._adult(voice):
+                return (f"I'd love to meet {new_name.title()}, but I didn't recognize your voice, and an adult I know has to introduce people. "
+                        "Tell me who you are first, or say that again.")
+            assert voice is not None
+            if not (new_name.isascii() and new_name.isalpha()) or len(new_name) < 2 or len(new_name) > 40 or new_name.startswith("voice"):
+                if new_name.isalpha() and not new_name.isascii():
+                    return (f"I can't use {new_name.title()} yet because names here can only use the letters A to Z without accents. "
+                            "Please pick a name without accents, or add them on the admin page.")
+                if "-" in new_name:
+                    return (f"I can't use {new_name.title()} yet because names here can only use the letters A to Z without hyphens. "
+                            "Please pick a single name without hyphens, or add them on the admin page.")
+                return f"I can't use {new_name.title()} as a name here. Please pick a different first name."
+            if (collision := self._name_collision(new_name)) is not None:
+                return collision
+            if self._max_new_per_day == 0:
+                return f"Adding new names by voice is turned off. Please add {new_name.title()} on the admin page first."
+            added_today = self._voices.store.added_on(self._today())
+            if added_today >= self._max_new_per_day:
+                noun = "person" if self._max_new_per_day == 1 else "people"
+                return (f"I've already added the limit of {self._max_new_per_day} new {noun} by voice today. "
+                        f"You can add {new_name.title()} on the admin page, or try again tomorrow.")
+            if (core_refusal := await self._check_new_name_with_core(new_name)) is not None:
+                return core_refusal
+            intro_mark = await asyncio.to_thread(self._embed, x) if len(x) >= MODEL_RATE else None
+            log.info("introduction started for new name")
+            return self._meet([new_name], voice, is_new_name=True, introducer_mark=intro_mark)
         if self._adult(taken) and not self._voices.certain:  # it ends with a voice being saved
             return f"I need to hear a little more to be sure it's you. Please say: I would like you to meet {' and '.join(n.title() for n in names)}."
+        if self._introduced_adult_blocked(voice):
+            return self._newcomer_manage_refusal()
         if not self._adult(voice):
             return (f"I'd love to meet {names[0].title()}, but I didn't recognize your voice, and an adult I know has to introduce people. "
                     "Tell me who you are first, or say that again.")
+        if conflict := next((n for n in names if n in self._newcomers and n in self._voices.store.introduced), None):
+            return (f"{conflict.title()} was already introduced by voice elsewhere, so I won't link that voice to the "
+                    f"{conflict.title()} in my settings. Forget {conflict.title()} first, or change it on the admin page.")
         assert voice is not None
         log.info("introduction started (%d to meet)", len(names))
-        return self._meet(names, voice)
+        intro_mark = await asyncio.to_thread(self._embed, x) if len(x) >= MODEL_RATE else None
+        return self._meet(names, voice, introducer_mark=intro_mark)
+
+    async def _check_new_name_with_core(self, name: str) -> str | None:
+        checker = getattr(self._brain, "check_voice_name", None)
+        if not callable(checker):
+            return None
+        res = checker(name)
+        status = await res if inspect.isawaitable(res) else res
+        if status is None:
+            return None
+        title = name.title()
+        if status == "not_identified":
+            return (f"I can't add {title} because the core can't use that name "
+                    f"(it may already exist there, or adding new people by voice is off). You can add {title} on the admin page.")
+        return f"I can't check with the core right now whether I can add {title}, so I didn't start. Please try again in a moment."
+
+    def _name_collision(self, name: str, *, store: ProfileStore | None = None) -> str | None:
+        """Refuse or ask again if ``name`` collides with or is too similar to an existing person, device, or account."""
+        active_store = self._voices.store if store is None else store
+        existing_accounts = {
+            a.lower()
+            for a in (
+                *self._accounts.values(),
+                *self._newcomers.values(),
+                self._unknown,
+                *(v.account for v in active_store.introduced.values()),
+            )
+        }
+        prefix = f"voice-{name}"
+        if (
+            name in existing_accounts
+            or name in self._reserved_names
+            or any(a == prefix or a.startswith(f"{prefix}-") for a in existing_accounts)
+        ):
+            return f"I already have a person, device or account called {name.title()}. Please pick a different name."
+        known_people = {
+            *self._accounts,
+            *self._newcomers,
+            *active_store.roles,
+            *(r for r in self._reserved_names if r.isalpha()),
+        }
+        if (close := _too_similar_name(name, known_people)) is not None:
+            if close == name:
+                return f"I already know somebody called {close.title()}. Please pick a different name."
+            return f"That sounds a lot like {close.title()}. Did you mean {close.title()}, or a different name?"
+        return None
 
     def _claimed(self, text: str) -> str | None:
         """The known person this sentence says it is from."""
@@ -1000,43 +1298,190 @@ class Introductions:
         return name in self._children or self._voices.store.roles.get(name) is Role.CHILD
 
     def _question(self, m: _Meeting) -> str:
-        questions = CHILD_QUESTIONS if self._is_child(m.name) else QUESTIONS
+        questions = CHILD_QUESTIONS if protections_for(self._meeting_role(m)).simple_questions else QUESTIONS
         return questions[m.turns % len(questions)]
 
-    def _adult(self, voice: str | None) -> bool:
-        return voice is not None and voice not in self._children and self._voices.store.roles.get(voice) is Role.ADULT
+    def _voice_newcomers_can_manage(self) -> bool:
+        if self._newcomers_manage_override is not None:
+            return bool(self._newcomers_manage_override() if callable(self._newcomers_manage_override) else self._newcomers_manage_override)
+        return bool(getattr(self._brain, "voice_newcomers_can_manage", False))
 
-    def _meet(self, names: list[str], introducer: str) -> str:
-        self._meeting = m = _Meeting(names[0], introducer, names[1:], last_clear_voice=introducer)
+    def _introduced_adult_blocked(self, voice: str | None) -> bool:
+        if voice is None or voice in self._children or voice not in self._voices.store.introduced:
+            return False
+        role = self._voices.store.roles.get(voice)
+        return role is not None and protections_for(role).can_introduce and not self._voice_newcomers_can_manage()
+
+    @staticmethod
+    def _newcomer_manage_refusal() -> str:
+        return "People introduced by voice can't introduce others, change anybody's kind or forget voices until that is allowed on the admin page."
+
+    def _adult(self, voice: str | None) -> bool:
+        if voice is None or voice in self._children:
+            return False
+        if voice in self._voices.store.introduced and not self._voice_newcomers_can_manage():
+            return False
+        role = self._voices.store.roles.get(voice)
+        return role is not None and protections_for(role).can_introduce
+
+    def _meet(self, names: list[str], introducer: str, *, is_new_name: bool = False,
+              introducer_mark: np.ndarray | None = None) -> str:
+        name = names[0]
+        self._meeting = m = _Meeting(
+            name, introducer, names[1:], last_clear_voice=introducer,
+            is_new_name=is_new_name, introducer_mark=introducer_mark,
+        )
+        if is_new_name and self._ask_kind:
+            m.awaiting_kind = True
+            m.kind_asked = True
+            m.ask = f"{introducer.title()}, is {name.title()} {format_kind_choices()}?"
+            return f"Hi {name.title()}, nice to meet you! {m.ask}"
+        m.kind = self._default_kind if is_new_name else (Role.CHILD if name in self._children else self._voices.store.roles.get(name, self._default_kind))
+        return self._ask_consent(m)
+
+    def _ask_consent(self, m: _Meeting) -> str:
         m.ask = "If I may learn your voice, please say: yes, you can learn my voice."
-        if self._is_child(m.name):
-            m.ask = f"{introducer.title()}, if I may learn {m.name.title()}'s voice, please say: yes, you can learn {m.name.title()}'s voice."
+        if protections_for(self._meeting_role(m)).consent_by_introducer:
+            m.ask = f"{m.introducer.title()}, if I may learn {m.name.title()}'s voice, please say: yes, you can learn {m.name.title()}'s voice."
             return f"Hi {m.name.title()}! {m.ask}"
         return f"Hi {m.name.title()}{', nice to meet you' if m.name not in self._voices.store.roles else ''}! {m.ask}"
 
+    async def _answer_kind(self, m: _Meeting, text: str, voice: str | None, *, x: np.ndarray,
+                           consent_voice: str | None = None, consent_certain: bool = False,
+                           too_short: bool = False) -> str | None:
+        role = _parse_kind_answer(text)
+        if role is None:
+            return self._again(m, f"Please answer with {format_kind_choices()}. {m.ask}")
+        ok = await self._matches_introducer(
+            m.name, m.introducer, m.introducer_mark, m.marks,
+            voice=voice, consent_voice=consent_voice, consent_certain=consent_certain,
+            too_short=too_short, x=x, last_clear_voice=m.last_clear_voice,
+        )
+        if not ok:
+            return self._again(m, f"I need {m.introducer.title()} to answer that. {m.ask}")
+        m.kind = role
+        m.awaiting_kind = False
+        m.missed = 0
+        return self._ask_consent(m)
+
+    async def _matches_introducer(self, target: str, introducer: str, introducer_mark: np.ndarray | None,
+                                  newcomer_marks: Collection[np.ndarray], *,
+                                  voice: str | None, consent_voice: str | None, consent_certain: bool,
+                                  too_short: bool, x: np.ndarray, last_clear_voice: str = "") -> bool:
+        """True only when ``x`` is clearly the introducer (never the newcomer, another voice, or unclear/TV)."""
+        c_voice = consent_voice if consent_voice is not None else voice
+        if voice == target or consent_voice == target:
+            return False
+        if not self._adult(introducer) or not len(x):
+            return False
+        if c_voice == introducer and c_voice != target and consent_certain:
+            return await self._introducer_leads_marks(introducer, newcomer_marks, x)
+        if too_short and last_clear_voice == introducer:
+            if float(np.sqrt(np.mean(np.square(x)))) < MIN_RMS:
+                return False
+            mark = await asyncio.to_thread(self._embed, x)
+            scores = self._voices.store.scores(mark, channel=self._channel)
+            short_threshold = float(getattr(self._voices._picker, "_short_threshold", 0.3))
+            if scores.get(introducer, -1.0) >= short_threshold and self._introducer_clear_marks(introducer, newcomer_marks, mark, scores, scores.get(introducer, -1.0)):
+                return True
+        if introducer_mark is not None and float(np.sqrt(np.mean(np.square(x)))) >= MIN_RMS:
+            mark = await asyncio.to_thread(self._embed, x)
+            scores = self._voices.store.scores(mark, channel=self._channel)
+            intro_score = scores.get(introducer, -1.0)
+            short_threshold = float(getattr(self._voices._picker, "_short_threshold", 0.3))
+            if (intro_score >= short_threshold
+                    and cosine(introducer_mark, mark) >= KNOWN_MIN
+                    and self._introducer_clear_marks(introducer, newcomer_marks, mark, scores, intro_score)):
+                return True
+        return False
+
+    def _apply_kind_change(self, target: str, new_role: Role) -> str:
+        with changing(self._profiles) as store:
+            if target not in store.roles:
+                return f"I don't know {target.title()}'s voice yet."
+            if target not in store.introduced or target in self._children:
+                return f"You can change {target.title()} on the admin page."
+            store.roles[target] = new_role
+        self._voices.refresh()
+        if self._last_added is not None and self._last_added.name == target:
+            self._last_added = replace(self._last_added, kind=new_role)
+        return f"Okay, I'm treating {target.title()} as {with_article(new_role.value)} now."
+
+    async def _change_kind_answer(self, text: str, voice: str | None, x: np.ndarray, *,
+                                  consent_voice: str | None, consent_certain: bool,
+                                  too_short: bool) -> str | None:
+        parsed = _parse_change_kind(text)
+        if parsed is None:
+            return None
+        raw_target, new_role = parsed
+        self._voices.refresh()
+        if raw_target is None:
+            if self._last_added is None:
+                return None
+            target = self._last_added.name
+        else:
+            target = raw_target
+            if target not in self._voices.store.roles:
+                return None
+        # Only voice-introduced profiles without a configured child restriction can have their kind changed by voice.
+        if target not in self._voices.store.introduced or target in self._children:
+            return f"You can change {target.title()} on the admin page."
+        in_window = (
+            self._last_added is not None
+            and self._last_added.name == target
+            and self._change_kind_s > 0
+            and self._clock() - self._last_added.at <= self._change_kind_s
+        )
+        if in_window:
+            assert self._last_added is not None
+            la = self._last_added
+            is_introducer = await self._matches_introducer(
+                target, la.introducer, la.introducer_mark, la.newcomer_marks,
+                voice=voice, consent_voice=consent_voice, consent_certain=consent_certain,
+                too_short=too_short, x=x, last_clear_voice=la.introducer,
+            )
+            if is_introducer:
+                return self._apply_kind_change(target, new_role)
+            if voice == target or consent_voice == target:
+                return (f"You can't change your own kind by voice. Ask {la.introducer.title()}, "
+                        f"use the admin page, or have another adult I recognize from this sentence confirm once.")
+        if voice == target:
+            return "You can't change your own kind by voice. Use the admin page, or have another adult I recognize from this sentence confirm once."
+        if self._introduced_adult_blocked(voice):
+            return self._newcomer_manage_refusal()
+        if self._adult(voice) and self._voices.certain and self.known_by.how == "voice":
+            assert voice is not None
+            self._changing_kind = (target, new_role, voice, self._clock())
+            return (f"Changing {target.title()} to {with_article(new_role.value)} needs confirmation. "
+                    f"{voice.title()}, please say: yes, change {target.title()} to {with_article(new_role.value)}. "
+                    "Or you can change it on the admin page.")
+        return (f"Changing {target.title()} needs the admin page, "
+                "or an adult I recognize from this sentence who confirms once.")
+
     def _consent(self, m: _Meeting, text: str, voice: str | None, x: np.ndarray, mark: np.ndarray, known: dict[str, float],
                  *, consent_voice: str | None = None, consent_certain: bool = False) -> str | None:
-        name, child = m.name.title(), self._is_child(m.name)
+        name = m.name.title()
+        needs_introducer = protections_for(self._meeting_role(m)).consent_by_introducer
         answer = answered(text)
         others = max((s for n, s in known.items() if n != m.name), default=-1.0)
         theirs = voice in (None, m.name) and others < OTHER_MAX  # it can be the person who is asked
-        c_voice = (consent_voice if consent_voice is not None else voice) if child else voice
-        if child and answer and c_voice in (None, m.introducer) and not consent_certain:
+        c_voice = (consent_voice if consent_voice is not None else voice) if needs_introducer else voice
+        if needs_introducer and answer and c_voice in (None, m.introducer) and not consent_certain:
             return self._again(m, f"I need to hear a little more to be sure it's you. {m.ask}")
-        if (c_voice == m.introducer or (answer is False and self._adult(c_voice)) if child else theirs) and answer is not None:
+        if (c_voice == m.introducer or (answer is False and self._adult(c_voice)) if needs_introducer else theirs) and answer is not None:
             if not answer:
                 self._outcomes[m.name] = f"No, I didn't learn {name}'s voice because you said no."
                 return self._next(m, f"That's fine. I won't learn {name}'s voice.")
-            if not child and m.name in known and (len(x) < MODEL_RATE or known[m.name] < CLAIM_MIN):
+            if not needs_introducer and m.name in known and (len(x) < MODEL_RATE or known[m.name] < CLAIM_MIN):
                 return self._again(m, f"I can't tell yet that this is {name}. {m.ask}")
             m.agreed = True
-            if not child:
+            if not needs_introducer:
                 self._keep(m, x, mark)
             m.ask = self._question(m)
             return f"Thank you! I'll ask a few questions so I can hear you talk. {m.ask}"
         if answer is not None:
-            return self._again(m, m.ask if child else f"I need to hear that from {name}. {name}, {m.ask[0].lower()}{m.ask[1:]}")
-        if not theirs or child or text.rstrip().endswith("?"):  # other talk goes on meanwhile, and gets its own answer
+            return self._again(m, m.ask if needs_introducer else f"I need to hear that from {name}. {name}, {m.ask[0].lower()}{m.ask[1:]}")
+        if not theirs or needs_introducer or text.rstrip().endswith("?"):  # other talk goes on meanwhile, and gets its own answer
             return self._again(m, None)
         return self._again(m, f"{name}, {m.ask[0].lower()}{m.ask[1:]}")
 
@@ -1075,6 +1520,9 @@ class Introductions:
                     store.replace(name, entry.before)
                 elif name in store.roles:
                     store.forget(name)
+                if entry.marked_day is not None:
+                    store.unmark_added(entry.marked_day)
+            entry.marked_day = None
             entry.committed = False
             entry.revert_failed = False
             self._saved_names.discard(name)
@@ -1135,6 +1583,9 @@ class Introductions:
         if other == _CANCELLED:
             self._finish_meeting(m, f"No, we stopped before finishing {name}'s voice, so I saved nothing.")
             self._queue_meeting_outcome(m, f"Okay, I stopped learning {name}'s voice. I saved nothing.")
+        elif other == _NAME_COLLISION:
+            self._finish_meeting(m, f"No, I already know somebody called {name} or with a similar name, so I saved nothing.")
+            self._queue_meeting_outcome(m, f"I already know somebody called {name} or with a similar name, so I saved nothing.")
         elif other == _CROSS_CHANNEL_MISMATCH:
             if m.introducer == m.name:
                 self._finish_meeting(m, f"No, that didn't sound enough like the {name} I already know, so I saved nothing.")
@@ -1162,17 +1613,27 @@ class Introductions:
                 who = titles[0] if len(titles) == 1 else f"{', '.join(titles[:-1])} and {titles[-1]}"
                 self._newly_close.add(m.name)
                 self._finish_meeting(m, f"Yes, I finished learning {name}'s voice, though you and {who} sound a lot alike.")
+                note = ""
+                if m.is_new_name:
+                    role = self._meeting_role(m)
+                    self._record_last_added(m, role)
+                    note = f" {self._announcement_for_new(m.name, role, asked=m.kind_asked)}"
                 self._queue_meeting_outcome(
                     m,
                     f"Thank you, {name}! I know your voice now. To me you and {who} sound a lot alike. When I'm not sure, I'll ask who it is.",
-                    f"I know {name}'s voice now. To me {name} and {who} sound a lot alike. When I'm not sure, I'll ask who it is.",
+                    f"I know {name}'s voice now. To me {name} and {who} sound a lot alike. When I'm not sure, I'll ask who it is.{note}",
                 )
             else:
                 self._finish_meeting(m, f"Yes, I finished learning {name}'s voice.")
+                note = ""
+                if m.is_new_name:
+                    role = self._meeting_role(m)
+                    self._record_last_added(m, role)
+                    note = f" {self._announcement_for_new(m.name, role, asked=m.kind_asked)}"
                 self._queue_meeting_outcome(
                     m,
                     f"Thank you, {name}! I know your voice now. You can ask me anything you like.",
-                    f"I know {name}'s voice now.",
+                    f"I know {name}'s voice now.{note}",
                 )
         else:
             self._finish_meeting(m, f"No, I could not learn {name}'s voice because it sounded too much like {other.title()}'s, so I saved nothing.")
@@ -1192,22 +1653,29 @@ class Introductions:
             return line
         return self._again(m, line)
 
-    def _introducer_clear(self, m: _Meeting, mark: np.ndarray, scores: Mapping[str, float], intro_score: float) -> bool:
+    def _introducer_clear_marks(self, introducer: str, newcomer_marks: Collection[np.ndarray],
+                                mark: np.ndarray, scores: Mapping[str, float], intro_score: float) -> bool:
         """True when ``intro_score`` clears any close pair and leads every other saved voice and the newcomer by ``AHEAD_MIN``."""
-        if unclear_pair(m.introducer, scores, self._voices.close_pairs, self._voice_policy().margin):
+        if unclear_pair(introducer, scores, self._voices.close_pairs, self._voice_policy().margin):
             return False
-        other_saved = max((s for n, s in scores.items() if n != m.introducer), default=-1.0)
+        other_saved = max((s for n, s in scores.items() if n != introducer), default=-1.0)
         if intro_score - other_saved <= AHEAD_MIN:
             return False
-        return not (m.marks and intro_score - cosine(np.mean(m.marks, axis=0), mark) <= AHEAD_MIN)
+        return not (newcomer_marks and intro_score - cosine(np.mean(list(newcomer_marks), axis=0), mark) <= AHEAD_MIN)
 
-    async def _introducer_leads(self, m: _Meeting, x: np.ndarray) -> bool:
-        """True when ``x`` leads every other saved voice and the newcomer's sample for ``m.introducer``."""
+    def _introducer_clear(self, m: _Meeting, mark: np.ndarray, scores: Mapping[str, float], intro_score: float) -> bool:
+        return self._introducer_clear_marks(m.introducer, m.marks, mark, scores, intro_score)
+
+    async def _introducer_leads_marks(self, introducer: str, newcomer_marks: Collection[np.ndarray], x: np.ndarray) -> bool:
         if not len(x):
             return False
         mark = await asyncio.to_thread(self._embed, x)
         scores = self._voices.store.scores(mark, channel=self._channel)
-        return self._introducer_clear(m, mark, scores, scores.get(m.introducer, -1.0))
+        return self._introducer_clear_marks(introducer, newcomer_marks, mark, scores, scores.get(introducer, -1.0))
+
+    async def _introducer_leads(self, m: _Meeting, x: np.ndarray) -> bool:
+        """True when ``x`` leads every other saved voice and the newcomer's sample for ``m.introducer``."""
+        return await self._introducer_leads_marks(m.introducer, m.marks, x)
 
     async def _short_yes_ok(self, m: _Meeting, x: np.ndarray) -> bool:
         """Accept a too-short yes when the last clear turn in this introduction was the introducer's
@@ -1294,16 +1762,23 @@ class Introductions:
     async def _save_meeting(self, m: _Meeting, *, confirmed_same_person: bool = False,
                             confirmed_introducer: bool = False) -> str:
         name = m.name.title()
+        if m.is_new_name and (core_refusal := await self._check_new_name_with_core(m.name)) is not None:
+            self._outcomes[m.name] = f"No, I couldn't save {name}'s voice because the core can't use that name."
+            return self._next(m, f"I didn't save {name}'s voice. {core_refusal}")
         if (pending := self._in_flight_learn.get(m.name)) is not None and pending.task is not None and not pending.task.done():
             return f"I'm still finishing saving {name}'s voice. Ask me in a moment if I know your voice."
         cancel = threading.Event()
         entry = _InFlightLearn(task=None, cancel=cancel)
         self._in_flight_learn[m.name] = entry
-        learn_kw: dict[str, bool] = {}
+        learn_kw: dict[str, Any] = {}
         if confirmed_same_person:
             learn_kw["confirmed_same_person"] = True
         if not confirmed_introducer and self._needs_introducer_confirm(m):
             learn_kw["require_introducer_confirm"] = True
+        if m.kind is not None:
+            learn_kw["role_override"] = m.kind
+        if m.is_new_name:
+            learn_kw["introduced_by"] = m.introducer
         task = asyncio.create_task(asyncio.to_thread(self._learn, m.name, m.clips, **learn_kw))
         entry.task = task
         try:
@@ -1319,6 +1794,9 @@ class Introductions:
         if other == _CANCELLED:
             self._outcomes[m.name] = f"No, we stopped before finishing {name}'s voice, so I saved nothing."
             return self._next(m, "Okay, I stopped. I saved nothing.")
+        if other == _NAME_COLLISION:
+            self._outcomes[m.name] = f"No, I already know somebody called {name} or with a similar name, so I saved nothing."
+            return self._next(m, f"I already know somebody called {name} or with a similar name, so I saved nothing.")
         if other == _CROSS_CHANNEL_MISMATCH:
             if m.introducer == m.name:
                 self._outcomes[m.name] = f"No, that didn't sound enough like the {name} I already know, so I saved nothing."
@@ -1351,6 +1829,10 @@ class Introductions:
             else:
                 line = f"Thank you, {name}! I know your voice now. You can ask me anything you like."
                 self._outcomes[m.name] = f"Yes, I finished learning {name}'s voice."
+            if m.is_new_name:
+                role = self._meeting_role(m)
+                self._record_last_added(m, role)
+                line = f"{line} {self._announcement_for_new(m.name, role, asked=m.kind_asked)}"
             return self._next(m, line)
         if m.turns >= MOST_TURNS:
             self._outcomes[m.name] = f"No, I could not learn {name}'s voice because it sounded too much like {other.title()}'s, so I saved nothing."
@@ -1368,7 +1850,7 @@ class Introductions:
         closest = max((s for n, s in known.items() if n != m.name), default=-1.0)
         own = cosine(np.mean(m.marks, axis=0), mark) if m.marks else known.get(m.name)
         matches_meeting, near_tie, closest_name = self._meeting_match(m, mark, known)
-        child_first = self._is_child(m.name) and not m.marks
+        child_first = protections_for(self._meeting_role(m)).consent_by_introducer and not m.marks
         if (lowered_adult or voice not in (None, m.name)) and not matches_meeting and not (lowered_adult and child_first):
             if near_tie and m.ask:
                 m.turns += 1
@@ -1466,7 +1948,8 @@ class Introductions:
         return None
 
     def _learn(self, name: str, clips: list[np.ndarray], *, practice: bool = False, confirmed_same_person: bool = False,
-               require_introducer_confirm: bool = False) -> str | None:
+               require_introducer_confirm: bool = False, role_override: Role | None = None,
+               introduced_by: str | None = None) -> str | None:
         """Saves the voice. Or nothing, and returns why: the known voice it is too much like, ``name`` when it is too unlike
         that known voice on this channel, ``_CROSS_CHANNEL_MISMATCH`` when it is unlike their print on the other channel and
         needs the introducing adult's yes, ``_NEEDS_INTRODUCER_CONFIRM`` when a known adult must confirm before saving,
@@ -1490,6 +1973,7 @@ class Introductions:
         if require_introducer_confirm:
             return _NEEDS_INTRODUCER_CONFIRM
         local = state or _InFlightLearn(task=None, cancel=cancel or threading.Event())
+        role = role_override if role_override is not None else (Role.CHILD if self._is_child(name) else None)
         try:
             with changing(self._profiles) as store:
                 if cancel is not None and cancel.is_set():
@@ -1499,9 +1983,24 @@ class Introductions:
                 if (blocker := self._collision_blocker(store, name, marks, normed, own, practice=practice,
                                                        confirmed_same_person=confirmed_same_person)) is not None:
                     raise _LearnRejected(blocker)
+                if introduced_by is not None:
+                    if name in store.roles or self._name_collision(name, store=store) is not None:
+                        raise _LearnRejected(_NAME_COLLISION)
+                    today = self._today()
+                    if store.added_on(today) >= self._max_new_per_day:
+                        raise _LearnRejected(_CANCELLED)
                 local.before = _snapshot_voice(store, name)
                 local.had_before = local.before is not None
-                store.enroll(name, Role.CHILD if self._is_child(name) else store.roles.get(name, Role.ADULT), marks, add=True, practice=practice, channel=self._channel)
+                if name in store.roles:
+                    # Keep the current stored role for an existing person (never let a stale meeting role overwrite it).
+                    final_role = Role.CHILD if name in self._children else store.roles[name]
+                else:
+                    final_role = Role.CHILD if name in self._children else (role if role is not None else Role.ADULT)
+                store.enroll(name, final_role, marks, add=True, practice=practice, channel=self._channel)
+                if introduced_by is not None and not local.had_before and name not in self._accounts and name not in self._newcomers:
+                    day = self._today()
+                    store.mark_introduced(name, by=introduced_by, day=day, at=self._wall_clock())
+                    local.marked_day = day
         except _LearnRejected as rejected:
             self._voices.refresh()
             return rejected.blocker
@@ -1514,6 +2013,112 @@ class Introductions:
         self._voices.refresh()
         return None
 
+    def _maybe_retry_pending_clear(self, voice: str | None) -> None:
+        if voice is None or not self._voices.certain or not self._adult(voice) or self._introduced_adult_blocked(voice):
+            return
+        if self._retry_clear_task is not None and not self._retry_clear_task.done():
+            return
+        now = self._clock()
+        if self._retry_clear_at is not None and now < self._retry_clear_at:
+            return
+        if not callable(getattr(self._brain, "forget_voice_account", None)):
+            return
+        if not pending_clear_path(self._profiles).exists():
+            return
+        asker_account = self._account_for_name(voice)
+        if not asker_account:
+            return
+        self._retry_clear_at = now + RETRY_CLEAR_S
+        self._retry_clear_task = asyncio.create_task(self._retry_pending_clear(asker_account=asker_account))
+
+    async def _retry_pending_clear(self, *, asker_account: str) -> None:
+        forgetter: Callable[..., Any] | None = getattr(self._brain, "forget_voice_account", None)
+        if not callable(forgetter):
+            return
+        try:
+            pending = load_pending_clear(self._profiles)
+        except ValueError:
+            return
+        for acct in pending:
+            if any(meta.account == acct for meta in self._voices.store.introduced.values()):
+                continue  # still saved: only somebody forgotten is cleared
+            try:
+                res: Any = forgetter(acct, by=asker_account)
+                removed, reason = await res if inspect.isawaitable(res) else res
+            except Exception as e:  # noqa: BLE001
+                log.warning("could not retry clearing pending account: %s", type(e).__name__)
+                record_pending_clear(self._profiles, acct, "core_down")
+                return
+            if removed:
+                remove_pending_clear(self._profiles, acct)
+            elif reason == "unsupported_store":
+                record_pending_clear(self._profiles, acct, "unsupported_store")
+            elif reason == "refused":
+                record_pending_clear(self._profiles, acct, "refused")
+            else:
+                record_pending_clear(self._profiles, acct, "core_down")
+                return
+
+    async def _forget_with_memory(self, name: str, *, asker_account: str | None = None) -> str:
+        meta = self._voices.store.introduced.get(name)
+        if meta is None:
+            return self._forget(name)
+        noted = record_pending_clear(self._profiles, meta.account, "pending")
+        reply = await self._clear_on_core(name, meta.account, self._forget(name), asker_account=asker_account)
+        if not noted and "stay on the core" in reply:
+            reply = reply.split(" Only the account name")[0] + " I also couldn't write that down, so it will not be tried again."
+        return reply
+
+    async def _clear_on_core(self, name: str, acct: str, base: str, *, asker_account: str | None) -> str:
+        title = name.title()
+        forgetter: Callable[..., Any] | None = getattr(self._brain, "forget_voice_account", None)
+        if not callable(forgetter):
+            record_pending_clear(self._profiles, acct, "no_forget_method")
+            return (
+                f"{base} {title}'s memories, marked moments, alarms, reminders, and open-connection histories stay on the core "
+                f"because this connection cannot ask the core to clear them. Only the account name is kept to retry later and "
+                f"shown on the admin page until cleared."
+            )
+        try:
+            res: Any = forgetter(acct, by=asker_account)
+            removed, reason = await res if inspect.isawaitable(res) else res
+        except Exception as e:  # noqa: BLE001
+            log.warning("could not ask core to forget memories for %s: %s", name, type(e).__name__)
+            record_pending_clear(self._profiles, acct, "core_down")
+            return (
+                f"{base} {title}'s memories, marked moments, alarms, reminders, and open-connection histories stay on the core "
+                f"because I couldn't reach the core right now. Only the account name is kept to retry when the core is reachable "
+                f"again, and it is shown on the admin page until cleared."
+            )
+        if not removed:
+            if reason == "unsupported_store":
+                record_pending_clear(self._profiles, acct, "unsupported_store")
+                return (
+                    f"{base} {title}'s memories, marked moments, alarms, reminders, and open-connection histories stay on the core "
+                    f"because this memory store cannot clear them. Only the account name is kept in the still-to-clear list shown "
+                    f"on the admin page."
+                )
+            if reason == "refused":
+                record_pending_clear(self._profiles, acct, "refused")
+                return (
+                    f"{base} {title}'s memories, marked moments, alarms, reminders, and open-connection histories stay on the core "
+                    f"because the core didn't allow clearing them right now. Only the account name is kept to retry later, and it "
+                    f"is shown on the admin page until cleared."
+                )
+            record_pending_clear(self._profiles, acct, "core_down")
+            return (
+                f"{base} {title}'s memories, marked moments, alarms, reminders, and open-connection histories stay on the core "
+                f"because I couldn't reach the core right now. Only the account name is kept to retry when the core is reachable "
+                f"again, and it is shown on the admin page until cleared."
+            )
+        remove_pending_clear(self._profiles, acct)
+        if reason == "no_memories":
+            return f"{base} The core had no saved memories, marked moments, alarms, or reminders for {title}."
+        return (
+            f"{base} On the core, I had {title}'s memories hidden from use (they are not erased from the memory file), "
+            f"and any marked moments, alarms, reminders, and open-connection histories deleted."
+        )
+
     def _forget(self, name: str) -> str:
         with changing(self._profiles) as store:
             if name in store.roles:
@@ -1523,5 +2128,9 @@ class Introductions:
         self._outcome_notices = [item for item in self._outcome_notices if item[0] != name]
         self._newly_close.discard(name)
         self._saved_names.discard(name)
+        if self._last_added is not None and self._last_added.name == name:
+            self._last_added = None
+        if self._changing_kind is not None and self._changing_kind[0] == name:
+            self._changing_kind = None
         self._voices.refresh()
         return f"Okay, I no longer know {name.title()}'s voice."

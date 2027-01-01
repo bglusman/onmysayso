@@ -193,13 +193,17 @@ jobs:
       ADMIN_BROWSER_TRACES: ${{ github.workspace }}/traces
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
         with:
           version: ${{ env.UV_VERSION }}
           python-version: ${{ env.PYTHON_VERSION }}
           enable-cache: true
       - run: uv sync --locked --package household-admin --group browser
-      - run: uv run --no-sync playwright install --with-deps --only-shell ${ADMIN_BROWSERS//,/ }
+      - run: |
+          # shellcheck disable=SC2086  # one word for each browser is wanted
+          uv run --no-sync playwright install --with-deps --only-shell ${ADMIN_BROWSERS//,/ }
       - run: mkdir -p "$ADMIN_BROWSER_TRACES" && uv run --no-sync pytest -q --durations=10 apps/household-admin/tests/browser
       # upload-artifact v7.0.2 (2026-10-07). Tests that display or send tokens, one-time codes or keys are marked no_trace so traces omit them.
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -274,7 +278,7 @@ jobs:
 
   # Closing gate required by branch protection (exact name: check). Always runs so a skipped or cancelled part fails here.
   check:
-    needs: [checks, pytest-count, pytest-1, pytest-2, pytest-3, pytest-4, pytest-5, pytest-6, pytest-7, pytest-8, core, rest, admin-browser, flaky-plan, flaky]
+    needs: [checks, pytest-count, pytest-1, pytest-2, pytest-3, pytest-4, pytest-5, pytest-6, pytest-7, pytest-8, core, rest, admin-browser, flaky-plan, flaky, livekit-image]
     if: always()
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -303,6 +307,7 @@ jobs:
           R_admin_browser: ${{ needs.admin-browser.result }}
           R_flaky_plan: ${{ needs.flaky-plan.result }}
           R_flaky: ${{ needs.flaky.result }}
+          R_livekit_image: ${{ needs.livekit-image.result }}
         run: |
           python3 -c '
           import json, os, subprocess, sys
@@ -418,3 +423,32 @@ jobs:
           python-version: ${{ env.PYTHON_VERSION }}
           enable-cache: false
       - run: ./scripts/check --lib "$LIB"
+
+  # Build deploy/livekit/Dockerfile when it or any file it copies changes (or on push to main).
+  livekit-image:
+    name: livekit image
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - id: filter
+        env:
+          EVENT: ${{ github.event_name }}
+          RANGE: ${{ github.event.pull_request.base.sha }}..${{ github.event.pull_request.head.sha }}
+        run: |
+          if [ "$EVENT" != pull_request ]; then
+            echo "build=true" >> "$GITHUB_OUTPUT"
+          else
+            changed=$(git diff --no-ext-diff --no-renames --name-only "$RANGE")
+            if grep -E '^(deploy/livekit/Dockerfile|pyproject\.toml|uv\.lock|scripts/uv-pin\.env|\.github/workflows/ci\.yml)$|^(libs|apps/livekit-agent|apps/ha-voice-shim)/' <<<"$changed" >/dev/null; then
+              echo "build=true" >> "$GITHUB_OUTPUT"
+            else
+              echo "build=false" >> "$GITHUB_OUTPUT"
+            fi
+          fi
+      - name: Build livekit image
+        if: steps.filter.outputs.build == 'true'
+        run: docker build -f deploy/livekit/Dockerfile -t onmysayso-livekit .
