@@ -43,6 +43,22 @@ def rules(home: Home) -> list[str]:
     return [f"/behaviour/{r['name']}" for r in home.engine.call("behaviour.list", {}, engine.Caller("test", "test", owner=True)).result["rules"]]
 
 
+# ------------------------------------------------------------------ a person the household setting counts as less
+
+
+@pytest.mark.parametrize(("most", "offered"), [("child", ["child"]), ("teen", ["teen", "child"]), ("adult", ["adult", "teen", "child"])])
+def test_the_page_of_a_voice_introduced_person_shows_the_kind_they_count_as(served: Served, monkeypatch: pytest.MonkeyPatch, most: str, offered: list[str]) -> None:
+    home, _ = served
+    household = home.household
+    household.setdefault("gateway", {})["voice_newcomer_default_kind"] = most
+    (home.folder / "household.json").write_text(json.dumps(household))
+    monkeypatch.setattr(home.live, "introduced_voices", lambda: {"kitchen-speaker": {"robin": {"role": "adult"}}})
+    seen = run(served, "look", path="/people/Robin")
+    assert seen["radios"] == [[kind, kind == most] for kind in offered]
+    assert ("Limited by the household setting" in seen["text"]) is (most != "adult")
+    assert (f"The voice file says Adult; Robin counts as {most.title()}." in seen["text"]) is (most != "adult")
+
+
 # ------------------------------------------------------------------ a no is a no
 
 def test_after_a_no_every_choice_and_switch_shows_what_is_so(served: Served) -> None:

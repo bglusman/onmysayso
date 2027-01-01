@@ -12,7 +12,7 @@ import soundfile as sf
 from satfakes import ACCOUNT, SPEECH_LEVEL, WAKE_LEVEL, Brain, FakeRoom, LoudWake, Stt, Tts, config, noise, parts, until, wake_and
 
 from local_satellite.__main__ import check, main
-from local_satellite.session import Session
+from local_satellite.session import Session, recording_check
 from onmysayso_client import people
 from onmysayso_client.hearing import CeilingPicker, RecordingPicker, TurnSource
 from onmysayso_client.settings import ConfigError
@@ -622,3 +622,61 @@ def test_session_includes_persisted_voice_introduced_speakers_with_stored_roles(
     s = Session(cfg, FakeRoom(), stt=Stt(), tts=Tts(0.1), brain=Brain(), picker=Picker(ALEX, SOMEONE), **parts())
     ceilings = {sp.identity: sp.ceiling for sp in s.transport.speakers}
     assert ceilings["voice-robin-aabbccdd"] is Tier.TEEN
+
+
+async def test_without_the_voice_model_the_satellite_starts_and_everybody_is_unknown(tmp_path, monkeypatch, capsys):
+    monkeypatch.setenv("HA_VENDOR_DIR", str(tmp_path / "moved"))
+    profiles = tmp_path / "voices.npz"
+    _write_profiles(profiles, {"alex": (Role.ADULT, np.eye(4)[0]), "kid": (Role.CHILD, np.eye(4)[1])})
+    cfg = config(people=PEOPLE["people"] | {"profiles": str(profiles)})
+    room, brain = FakeRoom(), Brain()
+    s = Session(cfg, room, stt=Stt("Librarian, what time is it?"), tts=Tts(0.2), brain=brain, **parts())
+    assert "NO VOICE RECOGNITION" in s.state_line()
+    task = asyncio.create_task(s.run())
+    try:
+        await until(lambda: s.transport.audio.up)
+        room.speak(wake_and(1.0))
+        await until(lambda: brain.asked)
+        assert brain.access[-1].person == SOMEONE and brain.access[-1].profile == "unknown"
+    finally:
+        s.quit()
+        await asyncio.wait_for(task, 5)
+
+
+@pytest.mark.parametrize("people_too", [False, True])
+@pytest.mark.parametrize("folder", ["others can read it", "not writable", "cannot be made"])
+def test_recording_that_cannot_be_written_refuses_to_start(tmp_path, monkeypatch, folder, people_too):
+    monkeypatch.setattr(people, "load_embedder", lambda model: lambda x: np.array([1.0, 0.0]))
+    profiles = tmp_path / "voices.npz"
+    _write_profiles(profiles, {"alex": (Role.ADULT, np.array([1.0, 0.0])), "kid": (Role.CHILD, np.array([0.0, 1.0]))})
+    raw = tmp_path / "raw"
+    if folder == "cannot be made":
+        (tmp_path / "locked").mkdir(mode=0o500)
+        raw = tmp_path / "locked" / "raw"
+    else:
+        raw.mkdir()
+        raw.chmod(0o755 if folder == "others can read it" else 0o500)
+    env = {"ONMYSAYSO_RAW_AUDIO_DIR": str(raw), "ONMYSAYSO_RAW_AUDIO_ACCOUNT": "*", "SAT_TOKEN": "x"}
+    sections = {"people": PEOPLE["people"] | {"profiles": str(profiles)}} if people_too else {}
+    cfg = config(recording={"consent": True}, room={"kind": "private", "name": "office", "account": ACCOUNT}, **sections)
+    with pytest.raises(ConfigError, match=f"raw audio directory {raw}"):
+        Session(cfg, FakeRoom(), stt=Stt(), tts=Tts(), brain=Brain(), **{**parts(), "environ": env})
+
+
+def test_one_persons_recording_says_it_writes_nothing_without_the_voice_model(tmp_path, monkeypatch, caplog):
+    monkeypatch.setenv("HA_VENDOR_DIR", str(tmp_path / "moved"))
+    profiles = tmp_path / "voices.npz"
+    _write_profiles(profiles, {"alex": (Role.ADULT, np.eye(4)[0]), "kid": (Role.CHILD, np.eye(4)[1])})
+    env = {"ONMYSAYSO_RAW_AUDIO_DIR": str(tmp_path / "raw"), "ONMYSAYSO_RAW_AUDIO_ACCOUNT": ALEX, "SAT_TOKEN": "x"}
+    cfg = config(recording={"consent": True}, people=PEOPLE["people"] | {"profiles": str(profiles)})
+    s = Session(cfg, FakeRoom(), stt=Stt(), tts=Tts(), brain=Brain(), **{**parts(), "environ": env})
+    assert "NOT RECORDING" in s.state_line() and "[RECORDING]" not in s.state_line() and "NOT RECORDING" in caplog.text
+
+
+def test_check_says_when_the_recording_folder_cannot_be_made(tmp_path, monkeypatch, capsys):
+    (tmp_path / "locked").mkdir(mode=0o500)
+    monkeypatch.setenv("ONMYSAYSO_RAW_AUDIO_DIR", str(tmp_path / "locked" / "raw"))
+    monkeypatch.setenv("ONMYSAYSO_RAW_AUDIO_ACCOUNT", "*")
+    cfg = config(recording={"consent": True}, room={"kind": "private", "name": "office", "account": ACCOUNT})
+    with pytest.raises(ConfigError, match="cannot create raw audio directory"):
+        recording_check(cfg)

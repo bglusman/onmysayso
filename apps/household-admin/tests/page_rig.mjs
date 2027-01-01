@@ -152,6 +152,7 @@ await until(() => document.querySelectorAll("input[type=password]").length === 2
 
 const RUN = {
   /** The first start: what is wrong is said at its field. */
+  async look() { await open(args.path); return { text: find("main").textContent, radios: [...document.querySelectorAll("main input[type=radio]")].map((i) => [i.value, Boolean(i.checked)]) }; },
   async door() {
     const [first, ...passwords] = document.querySelectorAll("input"), out = [];
     const look = () => document.querySelectorAll("input").map((i) => [i.getAttribute("aria-invalid"), (i.getAttribute("aria-describedby") || "").split(" ").map((id) => document.getElementById(id)?.textContent).join(" ")]);

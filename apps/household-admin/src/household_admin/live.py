@@ -57,7 +57,8 @@ NOT_VISIBLE = "The assistant keeps this in a folder of its own that this page ma
 SENSITIVE_WHY = {
     "lock": "A lock: needs the right to open locks.",
     "cover": "Garage doors and blinds need the right to open locks.",
-    "alarm_control_panel": "Alarms are never offered.",
+    "valve": "Valves need the right to open locks.",
+    "alarm_control_panel": "Alarms are never offered by name. A request about one needs the right to open locks.",
     "camera": "Cameras are never offered.",
     "person": "Where people are is never offered.",
     "device_tracker": "Where people are is never offered.",
@@ -451,7 +452,7 @@ class RealLive:
             raise Refused(f"Home Assistant did not answer ({exc.reason or 'no reason given'}).", code="not_reachable") from None
         rows = [device_view(d.name, d.entity_id, d.domain, offered=cfg.ha.home_tool) for d in offered]
         have = {(r["name"], r["kind"]) for r in rows}
-        rows += [device_view(n, "", k, offered=k in LOCK_DOMAINS and cfg.ha.home_tool) for n, k in locked if (n, k) not in have]
+        rows += [device_view(n, "", k, offered=k in LOCK_DOMAINS and k != "alarm_control_panel" and cfg.ha.home_tool) for n, k in locked if (n, k) not in have]
         self._devices = {"known": True, "devices": rows, "says": ""}
         return self._devices
 

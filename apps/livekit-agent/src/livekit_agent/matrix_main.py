@@ -16,9 +16,10 @@ from pathlib import Path
 from typing import Any
 
 from onmysayso_voice.speakerid.policy import VoiceChannel
-from onmysayso_voice.transport.raw_audio import expire_at_startup
+from onmysayso_voice.transport.raw_audio import DIR_ENV, expire_at_startup
 from livekit_agent import matrix_rtc as rtc_rules
 from onmysayso_client.people import check_people
+from onmysayso_client.recording import check_recording_creatable
 from onmysayso_client.settings import ConfigError, secret
 from livekit_agent.config import CONFIG_ENV, wake_word_status_line
 from livekit_agent.matrix_call import NoKeyProvider, decide_join
@@ -99,7 +100,10 @@ async def make_direct_room(mcfg: MatrixConfig, client: MatrixClient, invitee: st
 def recording_line(require: bool = False, cfg: Any = None) -> str:
     """The preflight line for call recording: ``ok`` or ``FAIL`` (a deploy that needs a recorded trial passes ``require``)."""
     try:
-        return f"ok   {check_recording(require=require, cfg=cfg).line}"
+        status = check_recording(require=require, cfg=cfg)
+        if status.enabled:
+            check_recording_creatable(os.environ[DIR_ENV].strip())
+        return f"ok   {status.line}"
     except ConfigError as e:
         return f"FAIL {e}"
 
