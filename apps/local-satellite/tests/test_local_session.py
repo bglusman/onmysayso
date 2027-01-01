@@ -149,9 +149,10 @@ async def test_with_an_echo_cancelling_device_a_spoken_stop_cuts_the_reply():
         cuts = _count_cuts(r)
         await until(lambda: r.s._playing and r.room.sounding())
         await asyncio.sleep(0.6)
+        assert r.s._playing and r.room.sounding()
         r.room.speak(np.concatenate([noise(0.5, SPEECH_LEVEL), np.zeros(16000, "<i2")]))
-        await until(lambda: cuts)
-        await until(lambda: r.tts.said[-1] == "Okay.")  # "stop" was heard as the end of the conversation
+        await until(lambda: cuts, 3.0)
+        await until(lambda: r.tts.said[-1] == "Okay.", 2.0)  # "stop" was heard as the end of the conversation
         assert r.brain.asked == ["talk"]
 
 

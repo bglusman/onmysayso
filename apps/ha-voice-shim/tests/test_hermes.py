@@ -177,18 +177,25 @@ def test_hermes_failure_falls_back_to_the_local_model_with_a_spoken_notice(make_
 
 def test_the_deadline_bounds_the_whole_turn(make_fast, kit):
     gate = threading.Event()
-    timed_out: list[bool] = []
+    entered = threading.Event()
+    returned = threading.Event()
 
     def slow(_q: str) -> str:
-        if not gate.wait(5.0):
-            timed_out.append(True)
+        entered.set()
+        gate.wait(5.0)
+        returned.set()
         return "late"
 
     fp = make_fast(kit.FakeRouter(None))
     h = HermesBackend(slow, timeout=0.1)
+    t0 = time.monotonic()
     try:
         out = chat(kit.user("ask Hermes anything"), llm_says("local"), "Q", fp, h)
-        assert not timed_out, "turn waited for the blocked Hermes backend"
+        elapsed = time.monotonic() - t0
+        assert entered.is_set(), "Hermes backend was never called"
+        assert not returned.is_set(), "turn waited for the blocked Hermes backend"
+        assert elapsed < 0.5, f"turn took {elapsed:.2f}s (deadline=0.1s)"
+        assert kit.rows(fp)[0]["hermes_error"] == "TimeoutError"
         assert NOTICE in say(out) and "local" in say(out)
     finally:
         gate.set()

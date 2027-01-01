@@ -1297,7 +1297,8 @@ def barge_make(stt, **kw):
 
 def test_noise_over_the_reply_is_checked_and_does_not_cut_it():
     stt = StubTranscriber("first", "")  # the overlap transcribes to nothing
-    t, brain, core = barge_make(stt, gated=True)
+    judged: list[str] = []
+    t, brain, core = barge_make(stt, gated=True, on_event=lambda ev, d: judged.append(d) if ev == "overlap" else None)
 
     async def script():
         t.add_speaker(ADULT)
@@ -1307,12 +1308,15 @@ def test_noise_over_the_reply_is_checked_and_does_not_cut_it():
         stops = t.stops
         t.feed(ADULT.identity, LOUD(500))
         t.feed(ADULT.identity, LOUD(500))  # now past the verification length, still talking
-        await until(lambda: len(stt.heard) == 2)
+        await until(lambda: bool(judged) or t.stops > stops)
         assert len(stt.heard) == 2  # the overlap was sent to the STT ...
+        assert judged and judged[0].startswith("it goes on:")  # ... judged not to stop it ...
         assert t.stops == stops and core.playing  # ... and the reply played on
         t.feed(ADULT.identity, QUIET(900))
+        await until(lambda: not core.has_more_to_hear(ADULT.identity))
+        assert t.stops == stops and core.playing
         t.release()
-        await until(lambda: not core.playing and not core.has_more_to_hear(ADULT.identity))
+        await until(lambda: not core.playing)
 
     run(drive(core, t, script))
     assert [a[0] for a in brain.asked] == ["first"]  # the noise never became a turn

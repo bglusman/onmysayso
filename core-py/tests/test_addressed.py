@@ -355,13 +355,17 @@ def test_log_mode_records_without_dropping_and_off_mode_skips_call(tmp_path: Pat
 def test_log_mode_judges_off_reply_path_and_still_records_verdict(tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:
     async def run() -> None:
         release = threading.Event()
+        entered = threading.Event()
+        returned = threading.Event()
         timed_out: list[bool] = []
 
         class _GatedNoul(FakeNoulClient):
             def systemone(self, model: str, state: str, questions: dict[str, str]) -> tuple[dict[str, float], None, float]:
                 self.calls.append((model, json.loads(state), dict(questions)))
+                entered.set()
                 if not release.wait(5.0):
                     timed_out.append(True)
+                returned.set()
                 return {"addressed": float(self.score)}, None, 1.0
 
         noul_log = _GatedNoul(0.01)
@@ -369,10 +373,15 @@ def test_log_mode_judges_off_reply_path_and_still_records_verdict(tmp_path: Path
         await _identify(b_log, d_log, c_log)
         try:
             with caplog.at_level(logging.INFO, logger="core_py.brain"):
+                t0 = time.monotonic()
                 out = await _say(b_log, d_log, c_log, "pass the salt", turn_id="t1", turn_source="followup")
+                elapsed = time.monotonic() - t0
                 # Reply must complete while the log-mode decision call is still blocked on release.
                 assert out == ["Sure, done."] and len(llm_log.calls) == 1
-                assert not timed_out, "log mode blocked waiting for the decision call"
+                assert elapsed < 0.5, f"log mode blocked reply for {elapsed:.2f}s"
+                assert not returned.is_set(), "log mode blocked waiting for the decision call"
+                assert entered.wait(2.0), "log-mode decision call never started"
+                assert not returned.is_set(), "log mode completed the decision call before release"
                 release.set()
                 rec = _wait_addressed_record(caplog)
         finally:

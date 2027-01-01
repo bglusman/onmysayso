@@ -1161,6 +1161,15 @@ def _prove_talking_on(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, sat: str)
     core._gate = WakeGate(TranscriptWakeDetector(("librarian",)), mode="always")
     sp = Speaker(RINA_ID if sat == "matrix_call" else RINA_ACCT, Tier.ADULT)
     core._stt = StubTranscriber("tell me about the tides", "it is late already", "Librarian, what time is it")  # type: ignore[assignment]
+    decisions: list[bool] = []
+    orig_takes_over = core._takes_over
+
+    async def tracked_takes_over(*args: Any, **kw: Any) -> bool:
+        took_over = await orig_takes_over(*args, **kw)
+        decisions.append(took_over)
+        return took_over
+
+    core._takes_over = tracked_takes_over  # type: ignore[method-assign]
 
     async def run() -> None:
         t = RosterTransport([sp])
@@ -1175,9 +1184,8 @@ def _prove_talking_on(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, sat: str)
                 if sat == "matrix_call":
                     await _wait_until(lambda: given_up == ["tell me about the tides"])
                 else:
-                    await _wait_until(lambda: len(core._stt.heard) >= 2)
-                    for _ in range(6):
-                        await asyncio.sleep(0)
+                    await _wait_until(lambda: bool(decisions))
+                    assert decisions == [False]
                 assert given_up == (["tell me about the tides"] if sat == "matrix_call" else [])
                 t.feed(sp.identity, _speech(1.0, ms=600))
                 await _wait_until(lambda: any(c["text"] == "what time is it" for c in brain.calls) and waiter.done >= 2)
