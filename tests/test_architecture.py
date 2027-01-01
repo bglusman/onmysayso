@@ -341,8 +341,8 @@ def ha_write_violations(files: dict[str, str]) -> list[str]:
 
 
 PATCH_ARGS = {"-p", "-u", "--patch"}
-SHELL_GIT_DIFF = re.compile(r"\bgit\b(?:\s+-[cC]\s+\S+|\s+(?!-[cC]\s)--?\w[\w-]*(?:=\S+)?)*\s+(?:diff|show)\b"
-                            r"|\bgit\b(?:\s+-[cC]\s+\S+|\s+(?!-[cC]\s)--?\w[\w-]*(?:=\S+)?)*\s+log\b[^|;&\n]*\s(?:-p|-u|--patch)\b")
+SHELL_GIT_DIFF = re.compile(r"\bgit\b(?:\s+-[cC]\s+\S+|\s+--[\w-]+(?:=\S+)?|\s+-[abd-zABD-Z0-9_][\w-]*(?:=\S+)?)*\s+(?:diff|show)\b"
+                            r"|\bgit\b(?:\s+-[cC]\s+\S+|\s+--[\w-]+(?:=\S+)?|\s+-[abd-zABD-Z0-9_][\w-]*(?:=\S+)?)*\s+log\b[^|;&\n]*\s(?:-p|-u|--patch)\b")
 
 
 def _argv_is_patch(argv: list[str]) -> bool:

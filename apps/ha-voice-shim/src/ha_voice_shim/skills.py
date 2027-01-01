@@ -77,8 +77,9 @@ _DEFERRED = re.compile(r"\b(?:in|after|for)\s+(?:\w+\s+){1,3}?(?:sec|secs|second
                        r"\bin\s+half an hour\b|\b(?:later|tomorrow|tonight|then|when|until|before|after)\b|"
                        r"\bat\s+(?:\d|noon|midnight|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve)\b",
                        re.IGNORECASE)
-_CANCEL_NAMED = re.compile(r"\b(?:cancel|stop|clear|delete|end)\s+(?:the |my |that |this )?(?!all\b|every\b|timers?\b|it\b|the\b|my\b|that\b|this\b|a\b)"
-                           r"(?P<label>[\w' -]+?)\s+timer\b", re.IGNORECASE)
+# single spaces and a bounded label keep this linear: the caller collapses whitespace first
+_CANCEL_NAMED = re.compile(r"\b(?:cancel|stop|clear|delete|end) (?:the |my |that |this )?(?!all\b|every\b|timers?\b|it\b|the\b|my\b|that\b|this\b|a\b)"
+                           r"(?P<label>[\w' -]{1,200}?) timer\b", re.IGNORECASE)
 # Words that say the question is about the house, not the weather outside: HA's own sensors answer those (LLM path).
 _INDOORS = re.compile(r"\b(inside|in here|indoors|in the house|thermostat|upstairs|downstairs)\b", re.IGNORECASE)
 
