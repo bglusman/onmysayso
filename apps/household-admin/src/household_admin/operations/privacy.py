@@ -109,8 +109,8 @@ def set_record(ctx: Context, draft: Draft, args: dict[str, Any]) -> str:
     return "Change what the record of requests keeps"
 
 
-@registry.act("privacy.delete_record", "Deletes everything in the record of requests.", takes={}, needs=(), gives=thing({"days_deleted": number(whole=True)}), destructive=True,
-              asks="Delete the whole record?", confirm="Everything that was written down about what people said and were told is deleted. Memory and timers stay.")
+@registry.act("privacy.delete_record", "Deletes everything in the record of requests, marked moments and their local scenes.", takes={}, needs=(), gives=thing({"days_deleted": number(whole=True)}), destructive=True,
+              asks="Delete the whole record?", confirm="Everything that was written down about what people said and were told, along with marked moments and their local scenes, is deleted. Memory and timers stay.")
 def delete_record(ctx: Context, args: dict[str, Any]) -> dict[str, Any]:
     n = ctx.live.delete_activity()
     ctx.ws.note_change("privacy.delete_record", "Delete the record of requests", by=ctx.caller.name)

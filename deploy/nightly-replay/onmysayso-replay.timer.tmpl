@@ -1,0 +1,11 @@
+[Unit]
+Description=Run On My Say-So local scene replay nightly
+
+[Timer]
+OnCalendar=${on_calendar}
+Persistent=true
+RandomizedDelaySec=10m
+Unit=onmysayso-replay.service
+
+[Install]
+WantedBy=timers.target
