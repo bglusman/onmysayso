@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import math
 import re
 import sys
 import threading
@@ -2162,18 +2163,32 @@ def test_r2_p3_two_kind_words_decide_nothing(tmp_path: Path) -> None:
     asyncio.run(_run())
 
 
-def test_r2_p3_turn_remaining_time_limits_dry_runs() -> None:
+def test_r2_p3_turn_remaining_time_limits_dry_runs(monkeypatch: pytest.MonkeyPatch) -> None:
     """R2 Item 4(c): remaining_s in the turn caps dry-run timeout even when offer_timeout_s is larger."""
     from types import SimpleNamespace
+    from household import skill_offers
     from household.llm import CancelHandle
     from household.policy import decide_turn
     from household.skill_router import PendingRoute, SkillRouter, run_routed_skill
 
     seen_rem: list[float | None] = []
+    # How long the core asks to wait, and whether the slow skill was given up on. No wall clock: a stalled machine
+    # makes any elapsed time late. The turn's time is far above such a stall and below the offer timeout.
+    waits: list[float] = []
+    given_up: list[bool] = []
+    slow_done = threading.Event()
+    real_wait = skill_offers._BUSY_COND.wait
+
+    def _noting_wait(timeout: float | None = None) -> bool:
+        waits.append(math.inf if timeout is None else timeout)
+        return real_wait(timeout)
+
+    monkeypatch.setattr(skill_offers._BUSY_COND, "wait", _noting_wait)
 
     def _slow_consider(_s: str, dctx: DryRunContext) -> Offer | None:
         seen_rem.append(dctx.remaining_s())
-        dctx.cancel.wait(0.8)
+        given_up.append(dctx.cancel.wait(5.0))
+        slow_done.set()
         return Offer("late", OfferReason.OWN, {"title": "Cobalt"})
 
     s1 = Skill(
@@ -2195,19 +2210,21 @@ def test_r2_p3_turn_remaining_time_limits_dry_runs() -> None:
     tlog = SimpleNamespace(ms={}, timestamps={}, route={}, offered_tools=frozenset(), facts=None, running=None, acted_on=None, must_hear=False, handon_reason=None, mark=lambda _n: None)
     fake_ctx = SimpleNamespace(assistant=SimpleNamespace(mcp=None), outside=TurnOutside())
 
-    t0 = time.monotonic()
     reply = run_routed_skill(
         "listen to Cobalt", router=router, registry=reg, ctx=fake_ctx,  # type: ignore[arg-type]
         decision=dec, mcp=None, still_valid=lambda: True, cancel=CancelHandle(),
-        on_tool=lambda _r: None, turn_log=tlog, remaining_s=0.10, offer_timeout_s=2.0,
+        on_tool=lambda _r: None, turn_log=tlog, remaining_s=1.0, offer_timeout_s=2.0,
     )
-    elapsed = time.monotonic() - t0
     assert reply == "B."
-    assert elapsed < 0.35, f"dry run ignored turn remaining_s: took {elapsed:.3f}s"
-    assert seen_rem and seen_rem[0] is not None and seen_rem[0] <= 0.12
+    assert waits and max(waits) <= 1.0, f"dry run ignored turn remaining_s: waited {waits}"
+    assert slow_done.wait(5.0) and given_up == [True]
+    assert seen_rem and seen_rem[0] is not None and seen_rem[0] <= 1.0
 
     # Also verify prefetched PendingRoute wait time is subtracted from remaining_s
     seen_rem.clear()
+    waits.clear()
+    given_up.clear()
+    slow_done.clear()
 
     class _SlowRouterClient(RoutingDecisionClient):
         def choose(self, m: str, st: str, ins: str, opts: dict[str, str]) -> tuple[dict[str, float], None, float]:
@@ -2216,17 +2233,17 @@ def test_r2_p3_turn_remaining_time_limits_dry_runs() -> None:
 
     slow_router = SkillRouter(_SlowRouterClient())
     cancel = CancelHandle()
-    pref = PendingRoute(slow_router, "listen to Cobalt", (s1, s2), decision=dec, parent_cancel=cancel, remaining_s=0.5, turn_started=time.perf_counter())
-    t1 = time.monotonic()
+    pref = PendingRoute(slow_router, "listen to Cobalt", (s1, s2), decision=dec, parent_cancel=cancel, remaining_s=1.0, turn_started=time.perf_counter())
     reply2 = run_routed_skill(
         "listen to Cobalt", router=slow_router, registry=reg, ctx=fake_ctx,  # type: ignore[arg-type]
         decision=dec, mcp=None, still_valid=lambda: True, cancel=cancel,
-        on_tool=lambda _r: None, turn_log=tlog, remaining_s=0.15, offer_timeout_s=2.0, prefetched=pref,
+        on_tool=lambda _r: None, turn_log=tlog, remaining_s=1.0, offer_timeout_s=2.0, prefetched=pref,
     )
-    elapsed2 = time.monotonic() - t1
     assert reply2 == "B."
-    assert elapsed2 < 0.35
-    assert seen_rem and seen_rem[0] is not None and seen_rem[0] <= 0.10
+    assert slow_done.wait(5.0) and given_up == [True]
+    # the 0.08 s spent waiting for the route is gone from what the dry runs get
+    assert waits and max(waits) <= 0.93, f"dry run ignored the time the route took: waited {waits}"
+    assert seen_rem and seen_rem[0] is not None and seen_rem[0] <= 0.93
 
 
 def test_r2_p3_late_skill_stays_as_runner_up(tmp_path: Path) -> None:
