@@ -34,7 +34,7 @@ from onmysayso_voice.stt_hints import clean_words
 from web_client.devices import Device
 
 from household.mcp_config import DEFAULT_MAX_TOOLS, DEFAULT_TIMEOUT_S, McpConfig, McpServerConfig, McpToolConfig, Users, Who
-from household.gateway import MAX_TURN_WINDOW, caps_for, high_harm_names, validate_caps_grant
+from household.gateway import MAX_TURN_WINDOW, caps_for, high_harm_names, is_voice_newcomer_account, validate_caps_grant
 from household.policy_engine import DECISION_NAMES, PolicyEngine, PolicySpec, validate_policies
 from household.policy_lua import default_policy_engines
 from household.questions import BareStop
@@ -49,6 +49,9 @@ _GATEWAY_KEYS = frozenset({
     "demote_after_consecutive",
     "demote_hard_below",
     "identify_min_score",
+    "allow_voice_newcomers",
+    "voice_newcomer_default_kind",
+    "voice_newcomers_can_manage",
 })
 _MEMORY_KEYS = frozenset({
     "zones_path",
@@ -181,11 +184,20 @@ class GatewayConfig:
     demote_after_consecutive: int = 2
     demote_hard_below: float | None = None
     identify_min_score: float = 0.0
+    allow_voice_newcomers: bool = True
+    voice_newcomer_default_kind: str = "adult"
+    voice_newcomers_can_manage: bool = False
 
     def __post_init__(self) -> None:
         validate_caps_grant(self.attested_adult_caps)
         demote = _unit_float(self.demote_below, "gateway.demote_below")
         _unit_float(self.identify_min_score, "gateway.identify_min_score")
+        if not isinstance(self.allow_voice_newcomers, bool):
+            raise ValueError("gateway.allow_voice_newcomers must be boolean")
+        if self.voice_newcomer_default_kind not in ("adult", "teen", "child"):
+            raise ValueError("gateway.voice_newcomer_default_kind must be 'adult', 'teen', or 'child'")
+        if not isinstance(self.voice_newcomers_can_manage, bool):
+            raise ValueError("gateway.voice_newcomers_can_manage must be boolean")
         if isinstance(self.demote_after_consecutive, bool) or not isinstance(self.demote_after_consecutive, int):
             raise ValueError("gateway.demote_after_consecutive must be an integer >= 1")
         if self.demote_after_consecutive < 1:
@@ -290,6 +302,8 @@ class DeviceRecord:
                 if (not isinstance(acct, str) or not 1 <= len(acct) <= 128 or not acct.strip()
                         or acct != acct.lower() or any(ord(ch) < 32 or ord(ch) == 127 for ch in acct)):
                     raise ValueError(f"gateway device {self.device_id!r}: account keys must be lowercase 1..128 chars")
+                if is_voice_newcomer_account(acct) is not None:
+                    raise ValueError(f"gateway device {self.device_id!r}: account key {acct!r} uses the reserved voice-newcomer format")
         elif self.attested_accounts:
             raise ValueError(f"non-gateway device {self.device_id!r} must not set attested_accounts")
 
@@ -1201,12 +1215,24 @@ def _parse_gateway(raw: Any) -> GatewayConfig:
     hard_raw = raw.get("demote_hard_below")
     hard = None if hard_raw is None else _unit_float(hard_raw, "gateway.demote_hard_below")
     identify_min = _unit_float(raw.get("identify_min_score", 0.0), "gateway.identify_min_score")
+    allow_voice_newcomers = raw.get("allow_voice_newcomers", True)
+    if not isinstance(allow_voice_newcomers, bool):
+        raise ValueError("gateway.allow_voice_newcomers must be boolean")
+    voice_kind = str(raw.get("voice_newcomer_default_kind", "adult")).strip().lower()
+    if voice_kind not in ("adult", "teen", "child"):
+        raise ValueError("gateway.voice_newcomer_default_kind must be 'adult', 'teen', or 'child'")
+    voice_newcomers_can_manage = raw.get("voice_newcomers_can_manage", False)
+    if not isinstance(voice_newcomers_can_manage, bool):
+        raise ValueError("gateway.voice_newcomers_can_manage must be boolean")
     return GatewayConfig(
         attested_adult_caps=grant,
         demote_below=demote_below,
         demote_after_consecutive=consecutive,
         demote_hard_below=hard,
         identify_min_score=identify_min,
+        allow_voice_newcomers=allow_voice_newcomers,
+        voice_newcomer_default_kind=voice_kind,
+        voice_newcomers_can_manage=voice_newcomers_can_manage,
     )
 
 
@@ -1218,6 +1244,8 @@ def _parse_attested_accounts(raw: Any, *, dev_id: str) -> dict[str, AttestedAcco
         if (not isinstance(acct, str) or not 1 <= len(acct) <= 128 or not acct.strip()
                 or acct != acct.lower() or any(ord(ch) < 32 or ord(ch) == 127 for ch in acct)):
             raise ValueError(f"gateway device {dev_id!r}: account keys must be lowercase 1..128 chars")
+        if is_voice_newcomer_account(acct) is not None:
+            raise ValueError(f"gateway device {dev_id!r}: account key {acct!r} uses the reserved voice-newcomer format")
         if not isinstance(spec, dict):
             raise ValueError(f"gateway device {dev_id!r}: attested account entry must be an object")
         person = spec.get("person")

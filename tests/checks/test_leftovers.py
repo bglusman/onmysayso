@@ -270,3 +270,33 @@ def test_default_diff_ignores_pytest_own_env_and_default_new_logger() -> None:
     assert mod.diff_snapshots(before, after) == []
     assert os.environ.get("LEFTOVER_SECRET_TOKEN") is None
     assert socket.getdefaulttimeout() is None or isinstance(socket.getdefaulttimeout(), float)
+
+
+def test_leftovers_guard_catches_leak_under_xdist(tmp_path: Path) -> None:
+    shutil.copy2(CONFTEST_PATH, tmp_path / "conftest.py")
+    (tmp_path / "test_clean.py").write_text("def test_ok(): assert True\n", encoding="utf-8")
+    (tmp_path / "test_leaky.py").write_text(
+        "import os\ndef test_leak(): os.environ['XDIST_LEFTOVER_VAR'] = '1'\n",
+        encoding="utf-8",
+    )
+    res_clean = subprocess.run(
+        [sys.executable, "-m", "pytest", "-q", "-n", "2", "--dist", "loadgroup", str(tmp_path / "test_clean.py")],
+        cwd=tmp_path, capture_output=True, text=True, timeout=30, check=False,
+    )
+    assert res_clean.returncode == 0, res_clean.stdout + res_clean.stderr
+
+    res_leak = subprocess.run(
+        [sys.executable, "-m", "pytest", "-q", "-n", "2", "--dist", "loadgroup",
+         str(tmp_path / "test_clean.py"), str(tmp_path / "test_leaky.py")],
+        cwd=tmp_path, capture_output=True, text=True, timeout=30, check=False,
+    )
+    out = res_leak.stdout + res_leak.stderr
+    assert res_leak.returncode != 0, out
+    assert "XDIST_LEFTOVER_VAR" in out
+
+
+@pytest.mark.parametrize("decorator", ["@pytest.mark.serial", "@pytest.mark.serial(reason='')", "@pytest.mark.serial(reason='   ')"])
+def test_serial_marker_requires_reason(tmp_path: Path, decorator: str) -> None:
+    res = _run_pytest(tmp_path, f"import pytest\n{decorator}\ndef test_x(): pass\n")
+    assert res.returncode != 0
+    assert "requires a non-empty reason" in (res.stdout + res.stderr)

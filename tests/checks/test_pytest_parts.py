@@ -16,13 +16,20 @@ import yaml
 from checks.pytest_parts import (
     TIMINGS_PATH,
     UNKNOWN_FILE_SECONDS,
+    _strip_xdist_args,
+    _uses_xdist,
+    _write_merged_timings,
     collect_counts,
     load_timings,
+    parse_jobs,
     parse_part,
+    refresh_timings,
     run_part,
+    run_suite,
     split_files,
     verify_counts,
     verify_job_results,
+    xdist_args,
 )
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -207,6 +214,8 @@ def test_collect_run_and_verify_end_to_end_including_empty_part(tmp_path: Path) 
         assert run_part(f"{i}/4", out, ["-q"], root=tmp_path, timings_path=timings) == 0
         part_datas.append(json.loads(out.read_text(encoding="utf-8")))
     assert sum(p["collected"] == 0 for p in part_datas) == 2
+    assert sum(p["passed"] for p in part_datas) == 3
+    assert sum(p["skipped"] for p in part_datas) == 1
     assert verify_counts(full, part_datas, 4) == []
 
 
@@ -327,3 +336,399 @@ def test_a_test_file_others_import_from_has_a_name_of_its_own() -> None:
 
 def top_is_evals(path: Path, root: Path) -> bool:
     return path.relative_to(root).parts[0] == "evals"
+
+
+# ------------------------------------------------------------------ xdist / parallel / serial / timings
+
+@pytest.mark.parametrize("raw,expected", [("auto", "auto"), ("1", 1), ("4", 4), ("20", 20)])
+def test_parse_jobs_and_xdist_args(raw: str, expected: str | int) -> None:
+    assert parse_jobs(raw) == expected
+    if expected == 1:
+        assert xdist_args(expected) == []
+    else:
+        assert xdist_args(expected) == ["-n", raw, "--dist", "loadgroup"]
+
+
+@pytest.mark.parametrize("bad", ["", "0", "-1", "abc", "1.5", " 2"])
+def test_parse_jobs_rejects_bad_values(bad: str) -> None:
+    with pytest.raises(ValueError):
+        parse_jobs(bad)
+
+
+def test_uses_and_strip_xdist_args() -> None:
+    assert not _uses_xdist(["-q"])
+    assert not _uses_xdist(["-q", "-n", "0"])
+    assert not _uses_xdist(["-q", "-n", "1"])
+    assert not _uses_xdist(["-q", "--numprocesses=1"])
+    assert _uses_xdist(["-q", "-n", "auto"])
+    assert _uses_xdist(["-q", "-n2"])
+    assert _uses_xdist(["-q", "--numprocesses=4"])
+    assert _strip_xdist_args(["-q", "-n", "auto", "--dist", "loadgroup", "-k", "ok"]) == ["-q", "-k", "ok"]
+    assert _strip_xdist_args(["-q", "-n4", "--dist=loadgroup", "--numprocesses=2"]) == ["-q"]
+
+
+def test_verify_counts_catches_duplicates_mismatch_and_unique_run() -> None:
+    full, parts = _good_fixture()
+    dup_parts = [dict(parts[0], duplicate_nodeids=["a.py::test_1"]), parts[1]]
+    assert any("exactly once" in e and "a.py::test_1" in e for e in verify_counts(full, dup_parts, 2))
+
+    mm_parts = [dict(parts[0], collection_mismatch="worker gw1 collected 1 items vs 2"), parts[1]]
+    assert any("disagreed on collection" in e for e in verify_counts(full, mm_parts, 2))
+
+    uniq_parts = [dict(parts[0], unique_run=1), parts[1]]
+    assert any("unique tests" in e for e in verify_counts(full, uniq_parts, 2))
+
+
+def test_xdist_run_part_and_serial_isolation_verify_exact_counts(tmp_path: Path) -> None:
+    (tmp_path / "pyproject.toml").write_text(
+        '[tool.pytest.ini_options]\ntestpaths = ["tests"]\n'
+        'markers = ["serial(reason): run alone"]\n',
+        encoding="utf-8",
+    )
+    shutil.copy2(ROOT / "conftest.py", tmp_path / "conftest.py")
+    tdir = tmp_path / "tests"
+    tdir.mkdir()
+    marker_file = tmp_path / "seen.jsonl"
+    (tdir / "test_mixed.py").write_text(
+        "import json, os, pytest\n"
+        f"OUT = {str(marker_file)!r}\n"
+        "@pytest.mark.parametrize('x', [1, 2, 3])\n"
+        "def test_par(x):\n"
+        "    with open(OUT, 'a') as f: f.write(json.dumps({'t': f'par-{x}', 'w': os.environ.get('PYTEST_XDIST_WORKER')}) + '\\n')\n"
+        "    assert x > 0\n"
+        "@pytest.mark.serial(reason='shares a single marker')\n"
+        "def test_ser():\n"
+        "    with open(OUT, 'a') as f: f.write(json.dumps({'t': 'ser', 'w': os.environ.get('PYTEST_XDIST_WORKER')}) + '\\n')\n"
+        "def test_skip(): pytest.skip('s')\n"
+        "@pytest.mark.xfail\n"
+        "def test_xf(): assert False\n",
+        encoding="utf-8",
+    )
+    (tdir / "test_only_serial.py").write_text(
+        "import os, pytest\n"
+        "@pytest.mark.serial(reason='exclusive')\n"
+        "def test_alone(): assert 'PYTEST_XDIST_WORKER' not in os.environ\n",
+        encoding="utf-8",
+    )
+    timings = tmp_path / "timings.json"
+    timings.write_text('{"tests/test_mixed.py": 10.0, "tests/test_only_serial.py": 5.0}\n', encoding="utf-8")
+
+    full_path = tmp_path / "full.json"
+    rc, full = collect_counts(full_path, root=tmp_path)
+    assert rc == 0 and full["collected"] == 7
+    assert full["serial_files"] == ["tests/test_mixed.py", "tests/test_only_serial.py"]
+
+    part_datas = []
+    for i in (1, 2):
+        out = tmp_path / f"part-{i}.json"
+        assert run_part(f"{i}/2", out, ["-q", "-n", "2", "--dist", "loadgroup"], root=tmp_path, timings_path=timings) == 0
+        part_datas.append(json.loads(out.read_text(encoding="utf-8")))
+    assert verify_counts(full, part_datas, 2) == []
+    assert sum(p["passed"] for p in part_datas) == 5
+    assert sum(p["skipped"] for p in part_datas) == 1
+    assert sum(p["xfailed"] for p in part_datas) == 1
+
+    seen = [json.loads(line) for line in marker_file.read_text(encoding="utf-8").splitlines()]
+    by_test = {row["t"]: row["w"] for row in seen}
+    assert sorted(by_test) == ["par-1", "par-2", "par-3", "ser"]
+    assert all(by_test[f"par-{x}"] is not None for x in (1, 2, 3))
+    assert by_test["ser"] is None
+
+
+def test_run_suite_isolates_serial_tests_and_honors_serial_flag(tmp_path: Path) -> None:
+    (tmp_path / "pyproject.toml").write_text(
+        '[tool.pytest.ini_options]\ntestpaths = ["tests"]\n'
+        'markers = ["serial(reason): run alone"]\n',
+        encoding="utf-8",
+    )
+    shutil.copy2(ROOT / "conftest.py", tmp_path / "conftest.py")
+    tdir = tmp_path / "tests"
+    tdir.mkdir()
+    seen_file = tmp_path / "suite_seen.jsonl"
+    (tdir / "test_suite.py").write_text(
+        "import json, os, pytest\n"
+        f"OUT = {str(seen_file)!r}\n"
+        "@pytest.mark.parametrize('i', [1, 2, 3])\n"
+        "def test_par(i):\n"
+        "    with open(OUT, 'a') as f: f.write(json.dumps({'t': f'par-{i}', 'w': os.environ.get('PYTEST_XDIST_WORKER')}) + '\\n')\n"
+        "@pytest.mark.serial(reason='alone')\n"
+        "def test_ser():\n"
+        "    with open(OUT, 'a') as f: f.write(json.dumps({'t': 'ser', 'w': os.environ.get('PYTEST_XDIST_WORKER')}) + '\\n')\n"
+        "    assert 'PYTEST_XDIST_WORKER' not in os.environ\n",
+        encoding="utf-8",
+    )
+    assert run_suite(2, ["-q"], root=tmp_path) == 0
+    par_seen = {r["t"]: r["w"] for r in (json.loads(line) for line in seen_file.read_text(encoding="utf-8").splitlines())}
+    assert sorted(par_seen) == ["par-1", "par-2", "par-3", "ser"]
+    assert all(par_seen[f"par-{i}"] is not None for i in (1, 2, 3))
+    assert par_seen["ser"] is None
+
+    seen_file.unlink()
+    assert run_suite(1, ["-q"], root=tmp_path) == 0
+    ser_seen = {r["t"]: r["w"] for r in (json.loads(line) for line in seen_file.read_text(encoding="utf-8").splitlines())}
+    assert sorted(ser_seen) == ["par-1", "par-2", "par-3", "ser"]
+    assert all(w is None for w in ser_seen.values())
+
+
+def test_run_suite_isolates_suffix_file_and_dynamic_serial_markers(tmp_path: Path) -> None:
+    (tmp_path / "pyproject.toml").write_text(
+        '[tool.pytest.ini_options]\ntestpaths = ["tests"]\n'
+        'markers = ["serial(reason): run alone"]\n',
+        encoding="utf-8",
+    )
+    shutil.copy2(ROOT / "conftest.py", tmp_path / "conftest.py")
+    tdir = tmp_path / "tests"
+    tdir.mkdir()
+    seen_file = tmp_path / "dyn_seen.jsonl"
+    (tdir / "conftest.py").write_text(
+        "import pytest\n"
+        "def pytest_collection_modifyitems(items):\n"
+        "    for item in items:\n"
+        "        if item.name == 'test_hook_serial':\n"
+        "            item.add_marker(pytest.mark.serial(reason='added by hook'))\n",
+        encoding="utf-8",
+    )
+    (tdir / "serial_helper.py").write_text(
+        "import pytest\nSHARED_MARK = pytest.mark.serial(reason='imported mark')\n",
+        encoding="utf-8",
+    )
+    (tdir / "suite_test.py").write_text(
+        "import json, os, pytest\n"
+        f"OUT = {str(seen_file)!r}\n"
+        "@pytest.mark.serial(reason='suffix file')\n"
+        "def test_suffix_serial():\n"
+        "    with open(OUT, 'a') as f: f.write(json.dumps({'t': 'suffix', 'w': os.environ.get('PYTEST_XDIST_WORKER')}) + '\\n')\n",
+        encoding="utf-8",
+    )
+    (tdir / "test_dynamic.py").write_text(
+        "import json, os\n"
+        f"OUT = {str(seen_file)!r}\n"
+        "def test_hook_serial():\n"
+        "    with open(OUT, 'a') as f: f.write(json.dumps({'t': 'hook', 'w': os.environ.get('PYTEST_XDIST_WORKER')}) + '\\n')\n"
+        "def test_normal():\n"
+        "    with open(OUT, 'a') as f: f.write(json.dumps({'t': 'normal', 'w': os.environ.get('PYTEST_XDIST_WORKER')}) + '\\n')\n",
+        encoding="utf-8",
+    )
+    (tdir / "test_imported.py").write_text(
+        "import json, os\n"
+        "from serial_helper import SHARED_MARK\n"
+        "pytestmark = SHARED_MARK\n"
+        f"OUT = {str(seen_file)!r}\n"
+        "def test_imp_serial():\n"
+        "    with open(OUT, 'a') as f: f.write(json.dumps({'t': 'imported', 'w': os.environ.get('PYTEST_XDIST_WORKER')}) + '\\n')\n",
+        encoding="utf-8",
+    )
+    assert run_suite(2, ["-q"], root=tmp_path) == 0
+    seen = {r["t"]: r["w"] for r in (json.loads(line) for line in seen_file.read_text(encoding="utf-8").splitlines())}
+    assert sorted(seen) == ["hook", "imported", "normal", "suffix"]
+    assert seen["normal"] is not None
+    assert seen["suffix"] is None
+    assert seen["hook"] is None
+    assert seen["imported"] is None
+
+
+def test_serial_invocations_override_pytest_addopts(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    (tmp_path / "pyproject.toml").write_text(
+        '[tool.pytest.ini_options]\ntestpaths = ["tests"]\n'
+        'markers = ["serial(reason): run alone"]\n',
+        encoding="utf-8",
+    )
+    shutil.copy2(ROOT / "conftest.py", tmp_path / "conftest.py")
+    tdir = tmp_path / "tests"
+    tdir.mkdir()
+    seen_file = tmp_path / "addopts_seen.jsonl"
+    (tdir / "test_a.py").write_text(
+        "import json, os, pytest\n"
+        f"OUT = {str(seen_file)!r}\n"
+        "def test_par():\n"
+        "    with open(OUT, 'a') as f: f.write(json.dumps({'t': 'par', 'w': os.environ.get('PYTEST_XDIST_WORKER')}) + '\\n')\n"
+        "@pytest.mark.serial(reason='alone')\n"
+        "def test_ser():\n"
+        "    with open(OUT, 'a') as f: f.write(json.dumps({'t': 'ser', 'w': os.environ.get('PYTEST_XDIST_WORKER')}) + '\\n')\n",
+        encoding="utf-8",
+    )
+    timings = tmp_path / "timings.json"
+    timings.write_text('{"tests/test_a.py": 1.0}\n', encoding="utf-8")
+    monkeypatch.setenv("PYTEST_ADDOPTS", "-n 2 --tb=short")
+
+    assert run_suite(1, ["-q"], root=tmp_path) == 0
+    s1 = {r["t"]: r["w"] for r in (json.loads(line) for line in seen_file.read_text(encoding="utf-8").splitlines())}
+    assert s1 == {"par": None, "ser": None}
+
+    seen_file.unlink()
+    assert run_suite(2, ["-q"], root=tmp_path) == 0
+    s2 = {r["t"]: r["w"] for r in (json.loads(line) for line in seen_file.read_text(encoding="utf-8").splitlines())}
+    assert s2["par"] is not None and s2["ser"] is None
+
+    seen_file.unlink()
+    out = tmp_path / "part.json"
+    assert run_part("1/1", out, ["-q", "-n", "2", "--dist", "loadgroup"], root=tmp_path, timings_path=timings) == 0
+    sp = {r["t"]: r["w"] for r in (json.loads(line) for line in seen_file.read_text(encoding="utf-8").splitlines())}
+    assert sp["par"] is not None and sp["ser"] is None
+
+
+def test_marker_filters_combine_with_serial_isolation(tmp_path: Path) -> None:
+    (tmp_path / "pyproject.toml").write_text(
+        '[tool.pytest.ini_options]\ntestpaths = ["tests"]\n'
+        'markers = ["serial(reason): run alone", "keep: keep test", "onlyser: only serial"]\n',
+        encoding="utf-8",
+    )
+    shutil.copy2(ROOT / "conftest.py", tmp_path / "conftest.py")
+    tdir = tmp_path / "tests"
+    tdir.mkdir()
+    seen_file = tmp_path / "marker_seen.jsonl"
+    (tdir / "test_markers.py").write_text(
+        "import json, os, pytest\n"
+        f"OUT = {str(seen_file)!r}\n"
+        "def _rec(name):\n"
+        "    with open(OUT, 'a') as f: f.write(json.dumps({'t': name, 'w': os.environ.get('PYTEST_XDIST_WORKER')}) + '\\n')\n"
+        "@pytest.mark.keep\n"
+        "def test_keep_par(): _rec('keep_par')\n"
+        "@pytest.mark.keep\n"
+        "@pytest.mark.onlyser\n"
+        "@pytest.mark.serial(reason='exclusive')\n"
+        "def test_keep_ser(): _rec('keep_ser')\n"
+        "def test_drop_par(): _rec('drop_par')\n"
+        "@pytest.mark.serial(reason='exclusive')\n"
+        "def test_drop_ser(): _rec('drop_ser')\n",
+        encoding="utf-8",
+    )
+    timings = tmp_path / "timings.json"
+    timings.write_text('{"tests/test_markers.py": 1.0}\n', encoding="utf-8")
+
+    assert run_suite(2, ["-q", "-m", "keep"], root=tmp_path) == 0
+    s_suite = {r["t"]: r["w"] for r in (json.loads(line) for line in seen_file.read_text(encoding="utf-8").splitlines())}
+    assert sorted(s_suite) == ["keep_par", "keep_ser"]
+    assert s_suite["keep_par"] is not None and s_suite["keep_ser"] is None
+
+    seen_file.unlink()
+    out = tmp_path / "part.json"
+    assert run_part("1/1", out, ["-q", "-n", "2", "--dist", "loadgroup", "-m", "keep"], root=tmp_path, timings_path=timings) == 0
+    s_part = {r["t"]: r["w"] for r in (json.loads(line) for line in seen_file.read_text(encoding="utf-8").splitlines())}
+    assert sorted(s_part) == ["keep_par", "keep_ser"]
+    assert s_part["keep_par"] is not None and s_part["keep_ser"] is None
+
+    seen_file.unlink()
+    out2 = tmp_path / "part_onlyser.json"
+    assert run_part("1/1", out2, ["-q", "-n", "2", "--dist", "loadgroup", "-m", "onlyser"], root=tmp_path, timings_path=timings) == 0
+    s_only = {r["t"]: r["w"] for r in (json.loads(line) for line in seen_file.read_text(encoding="utf-8").splitlines())}
+    assert s_only == {"keep_ser": None}
+
+
+def test_refresh_timings_merges_drops_stale_and_skips_on_failure(tmp_path: Path) -> None:
+    (tmp_path / "pyproject.toml").write_text('[tool.pytest.ini_options]\ntestpaths = ["tests"]\n', encoding="utf-8")
+    tdir = tmp_path / "tests"
+    tdir.mkdir()
+    (tdir / "test_a.py").write_text("import time\ndef test_a(): time.sleep(0.05)\n", encoding="utf-8")
+    (tdir / "test_b.py").write_text("def test_b(): assert True\n", encoding="utf-8")
+    timings = tmp_path / "timings.json"
+    timings.write_text('{"tests/test_stale.py": 9.99, "tests/test_a.py": 0.01}\n', encoding="utf-8")
+
+    assert refresh_timings(timings, ["-q", "-n", "2", "--dist", "loadgroup"], root=tmp_path) == 0
+    updated = load_timings(timings)
+    assert "tests/test_stale.py" not in updated
+    assert set(updated) == {"tests/test_a.py", "tests/test_b.py"}
+    assert updated["tests/test_a.py"] >= 0.04
+
+    # A failing run must not overwrite existing timings.
+    before = timings.read_text(encoding="utf-8")
+    (tdir / "test_fail.py").write_text("def test_f(): assert False\n", encoding="utf-8")
+    assert refresh_timings(timings, ["-q"], root=tmp_path) != 0
+    assert timings.read_text(encoding="utf-8") == before
+
+
+def test_refresh_timings_isolates_serial_and_sums_mixed_and_skips_on_failure(tmp_path: Path) -> None:
+    (tmp_path / "pyproject.toml").write_text(
+        '[tool.pytest.ini_options]\ntestpaths = ["tests"]\n'
+        'markers = ["serial(reason): run alone"]\n',
+        encoding="utf-8",
+    )
+    shutil.copy2(ROOT / "conftest.py", tmp_path / "conftest.py")
+    tdir = tmp_path / "tests"
+    tdir.mkdir()
+    seen_file = tmp_path / "timings_seen.jsonl"
+    (tdir / "test_mixed.py").write_text(
+        "import json, os, time, pytest\n"
+        f"OUT = {str(seen_file)!r}\n"
+        "def test_par():\n"
+        "    time.sleep(0.06)\n"
+        "    with open(OUT, 'a') as f: f.write(json.dumps({'t': 'par', 'w': os.environ.get('PYTEST_XDIST_WORKER')}) + '\\n')\n"
+        "@pytest.mark.serial(reason='exclusive')\n"
+        "def test_ser():\n"
+        "    time.sleep(0.06)\n"
+        "    with open(OUT, 'a') as f: f.write(json.dumps({'t': 'ser', 'w': os.environ.get('PYTEST_XDIST_WORKER')}) + '\\n')\n"
+        "    assert 'PYTEST_XDIST_WORKER' not in os.environ\n",
+        encoding="utf-8",
+    )
+    timings = tmp_path / "timings.json"
+    assert refresh_timings(timings, ["-q", "-n", "2", "--dist", "loadgroup"], root=tmp_path) == 0
+    seen = {r["t"]: r["w"] for r in (json.loads(line) for line in seen_file.read_text(encoding="utf-8").splitlines())}
+    assert seen["par"] is not None and seen["ser"] is None
+    updated = load_timings(timings)
+    assert updated["tests/test_mixed.py"] >= 0.10
+
+    before = timings.read_text(encoding="utf-8")
+    (tdir / "test_mixed.py").write_text(
+        "import time, pytest\n"
+        "def test_par(): time.sleep(0.02)\n"
+        "@pytest.mark.serial(reason='exclusive')\n"
+        "def test_ser(): assert False\n",
+        encoding="utf-8",
+    )
+    assert refresh_timings(timings, ["-q", "-n", "2", "--dist", "loadgroup"], root=tmp_path) != 0
+    assert timings.read_text(encoding="utf-8") == before
+
+
+def test_write_merged_timings_locks_and_writes_atomically(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from concurrent.futures import ThreadPoolExecutor
+
+    tdir = tmp_path / "tests"
+    tdir.mkdir()
+    for i in range(40):
+        (tdir / f"test_{i}.py").write_text("def test_ok(): pass\n", encoding="utf-8")
+    timings = tmp_path / "timings.json"
+
+    def writer(start: int) -> None:
+        for i in range(start, start + 20):
+            _write_merged_timings(timings, {f"tests/test_{i}.py": float(i)}, replace=False, root=tmp_path)
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        f1 = pool.submit(writer, 0)
+        f2 = pool.submit(writer, 20)
+        f1.result()
+        f2.result()
+    loaded = load_timings(timings)
+    assert len(loaded) == 40
+    assert all(loaded[f"tests/test_{i}.py"] == float(i) for i in range(40))
+
+    before = timings.read_text(encoding="utf-8")
+
+    def boom(_src: str | os.PathLike[str], _dst: str | os.PathLike[str]) -> None:
+        raise RuntimeError("interrupted replace")
+
+    monkeypatch.setattr(os, "replace", boom)
+    with pytest.raises(RuntimeError, match="interrupted replace"):
+        _write_merged_timings(timings, {"tests/test_0.py": 999.0}, replace=False, root=tmp_path)
+    assert timings.read_text(encoding="utf-8") == before
+    assert not list(tmp_path.glob("*.tmp"))
+
+
+@pytest.mark.parametrize("args,env_extra", [
+    (["--jobs", "0"], {}),
+    (["--jobs", "bad"], {}),
+    ([], {"ONMYSAYSO_PYTEST_JOBS": "0"}),
+    ([], {"ONMYSAYSO_PYTEST_JOBS": "nope"}),
+])
+def test_scripts_check_rejects_invalid_jobs(args: list[str], env_extra: dict[str, str]) -> None:
+    bash = shutil.which("bash")
+    assert bash is not None
+    env = {**os.environ, **env_extra}
+    res = subprocess.run([bash, str(ROOT / "scripts" / "check"), *args], env=env, capture_output=True, text=True, check=False)
+    assert res.returncode == 2
+
+
+def test_shared_state_suites_are_xdist_grouped() -> None:
+    client_proto = (ROOT / "tests/conformance/client_protocol/test_client_protocol.py").read_text(encoding="utf-8")
+    assert 'pytest.mark.xdist_group("client_protocol_server")' in client_proto
+    browser_conf = (ROOT / "apps/household-admin/tests/browser/conftest.py").read_text(encoding="utf-8")
+    assert 'pytest.mark.xdist_group("admin-browser")' in browser_conf

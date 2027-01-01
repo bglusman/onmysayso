@@ -31,7 +31,7 @@ if TYPE_CHECKING:  # the fast path pulls in the onmysayso libs; the plain shim d
     from ha_voice_shim.identity import IdentityRuntime
 
 log = logging.getLogger("ha_voice_shim")
-MODEL_NAME = "librarian"
+MODEL_NAME = "sayso"
 UNAVAILABLE = "Sorry, my thinking brain is not answering right now."
 MAX_BODY = 4_000_000
 EMPTY = "Sorry, I did not catch an answer to that."
@@ -379,9 +379,9 @@ def make_handler(upstream: Upstream, model: str, fast: FastPath | None = None,
         def do_GET(self) -> None:
             if self.path == "/api/tags":
                 self._send({"models": [{"name": MODEL_NAME, "model": MODEL_NAME, "modified_at": _now(), "size": 0,
-                                        "digest": "librarian-shim", "details": {}}]})
+                                        "digest": "sayso-shim", "details": {}}]})
             elif self.path == "/v1/models":
-                self._send({"object": "list", "data": [{"id": MODEL_NAME, "object": "model", "owned_by": "librarian"}]})
+                self._send({"object": "list", "data": [{"id": MODEL_NAME, "object": "model", "owned_by": "sayso"}]})
             elif self.path in ("/", "/api/version"):
                 self._send({"version": "0.6.0"})
             else:

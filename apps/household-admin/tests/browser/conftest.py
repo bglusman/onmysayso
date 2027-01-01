@@ -54,9 +54,14 @@ def pytest_configure(config: pytest.Config) -> None:
 
 def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item]) -> None:
     """Only what is asked for: a run for the other browsers leaves out what is tried in Chromium alone."""
+    here = Path(__file__).parent
+    for item in items:
+        if here in item.path.parents:
+            # OPEN keeps one browser process per folder; keep these tests on one worker under --dist loadgroup.
+            item.add_marker(pytest.mark.xdist_group("admin-browser"))
     def in_another(item: pytest.Item) -> bool:
         ids = getattr(getattr(item, "callspec", None), "id", "").split("-")
-        return bool(ASKED) and Path(__file__).parent in item.path.parents and ids[0] in EVERY and ids[0] not in ASKED
+        return bool(ASKED) and here in item.path.parents and ids[0] in EVERY and ids[0] not in ASKED
     if out := [i for i in items if in_another(i)]:
         config.hook.pytest_deselected(items=out)
         items[:] = [i for i in items if i not in out]

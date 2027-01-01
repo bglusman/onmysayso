@@ -22,10 +22,10 @@ from ha_voice_shim.server import EMPTY, UNAVAILABLE
 
 OFFICE = ""  # set by --light; no default on purpose, so nothing real is switched by accident
 # (sentence, kind, light state expected afterwards or None). Direct sentences go to HA's built-in agent (local
-# intents and the Apple TV conversation trigger); llm sentences go to the Librarian agent. A pipeline with
+# intents and the Apple TV conversation trigger); llm sentences go to the Say-So agent. A pipeline with
 # prefer_local_intents tries the first and falls back to the second; REST cannot run a pipeline, so the two
 # stages are exercised separately here.
-AGENTS = {"direct": "conversation.home_assistant", "llm": "conversation.librarian"}
+AGENTS = {"direct": "conversation.home_assistant", "llm": "conversation.sayso"}
 # (sentence, kind, light state expected afterwards or None, regex the spoken reply must match or None, continues the
 # previous sentence's conversation). Cases with a light state switch it; the rest are read-only.
 SCRIPT_SENTENCES = {"open Foo on the Apple TV"}

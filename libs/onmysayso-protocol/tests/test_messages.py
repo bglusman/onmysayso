@@ -34,6 +34,9 @@ def test_every_message_survives_encode_then_parse():
                   "@alice:example.org", m.InlineSpeakerCheck(score=None, mixed=True))),
               m.SpeakerIdentify("@alice:example.org", "both", score=0.91),
               m.SpeakerIdentify("@alice:example.org", "account", score=None),
+              m.SpeakerIdentify("voice-robin-a1b2c3d4", "voice", score=0.88, introduced_role="adult"),
+              m.SpeakerIdentify("voice-robin-a1b2c3d4", "voice", score=0.88, introduced_role="teen"),
+              m.SpeakerIdentify("voice-robin-a1b2c3d4", "voice", score=0.88, introduced_role="child"),
               m.SpeakerCheck("t4", "@alice:example.org", score=0.12, mixed=False),
               m.SpeakerCheck("t5", "@alice:example.org", score=None, mixed=True),
               m.ListenStart(), m.ListenStart("wake"), m.ListenStart("button"), m.ListenStart("followup"),
@@ -53,6 +56,8 @@ def test_every_message_survives_encode_then_parse():
               m.ListeningMode("t1", "wake_word"), m.ListeningMode("t2", "always"),
               m.Error("busy", "in progress", turn_id="t1")]
     assert [m.parse_client(m.encode(x)) for x in client] == client
+    assert "introduced_role" not in m.to_dict(m.SpeakerIdentify("@alice:example.org", "account"))
+    assert m.to_dict(m.SpeakerIdentify("voice-robin-a1b2c3d4", "voice", score=0.88, introduced_role="adult"))["introduced_role"] == "adult"
     assert [m.parse_server(m.encode(x)) for x in server] == server
     assert "features" not in m.to_dict(m.HelloOk(1, "s2", "normal", True, False))
     assert m.to_dict(m.HelloOk(1, "s3", "normal", True, False, features=["speaker_attestation"]))["features"] == [
@@ -103,6 +108,12 @@ def test_unknown_fields_are_ignored_but_unknown_types_are_not():
     '{"type":"speaker.identify","account":"@a:b","score":0.5,"method":"magic"}',
     '{"type":"speaker.identify","account":"@a:b","score":0.5}',
     '{"type":"speaker.identify","account":"@a:b","account":"@c:d","score":0.5,"method":"voice"}',
+    '{"type":"speaker.identify","account":"voice-robin-a1b2c3d4","score":0.5,"method":"voice","introduced_role":"admin"}',
+    '{"type":"speaker.identify","account":"voice-robin-a1b2c3d4","score":0.5,"method":"voice","introduced_role":"guest"}',
+    '{"type":"speaker.identify","account":"voice-robin-a1b2c3d4","score":0.5,"method":"voice","introduced_role":""}',
+    '{"type":"speaker.identify","account":"voice-robin-a1b2c3d4","score":0.5,"method":"voice","introduced_role":123}',
+    '{"type":"speaker.identify","account":"voice-robin-a1b2c3d4","score":0.5,"method":"voice","introduced_role":true}',
+    '{"type":"speaker.identify","account":"voice-robin-a1b2c3d4","score":0.5,"method":"voice","introduced_role":"adult","introduced_role":"child"}',
     '{"type":"speaker.check","turn_id":"t1","account":"@a:b","score":1.5,"mixed":false}',
     '{"type":"speaker.check","turn_id":"t1","account":"@a:b","score":NaN,"mixed":false}',
     '{"type":"speaker.check","turn_id":"t1","account":"@a:b","score":0.5,"mixed":"no"}',

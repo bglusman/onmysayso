@@ -366,7 +366,7 @@ def test_what_nobody_was_told_of_ends_with_a_turn_that_fails(tmp_path: Path) -> 
 # ------------------------------------------------------------------------------------------ 3: stop
 
 
-@pytest.mark.parametrize("words", ["stop", "Stop.", "Please stop it now", "cancel that", "Librarian, stop"])
+@pytest.mark.parametrize("words", ["stop", "Stop.", "Please stop it now", "cancel that", "Say So, stop"])
 def test_stop_ends_it_says_so_and_leaves_things_as_they_are(tmp_path: Path, words: str) -> None:
     async def case(h: House) -> None:
         await h.call.say(ASK)

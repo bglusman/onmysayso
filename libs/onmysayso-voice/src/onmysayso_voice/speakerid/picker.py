@@ -334,12 +334,20 @@ class SavedVoices:
         """All or nothing."""
         stamp = self._stamp_now()
         store = ProfileStore() if stamp is None else ProfileStore.load(self._path)
-        known = {n: a for n, a in self._accounts.items() if n in store.roles}
+        known = {n: a for n, a in self._accounts.items() if n in store.roles and n not in store.introduced}
+        used_accounts = {*self._accounts.values(), self._unknown}
+        introduced_accounts: dict[str, str] = {}
+        for name, meta in store.introduced.items():
+            if name in store.roles and name not in self._accounts and meta.account not in used_accounts:
+                known[name] = meta.account
+                introduced_accounts[name] = meta.account
+                used_accounts.add(meta.account)
         picker = self._make(store, known) if known else None
         if picker is not None and self._picker is not None:
             picker.goes_on_from(self._picker)
         self.store, self._picker, self._stamp, self.voice_of = store, picker, stamp, {a: n for n, a in known.items()}
-        log.info("%d of the %d people of this device have a saved voice", len(known), len(self._accounts))
+        self.introduced_accounts = introduced_accounts
+        log.info("%d of the %d people of this device have a saved voice", len(known), len(self._accounts) + len(introduced_accounts))
 
     def _stamp_now(self) -> bytes | None:
         """What the file holds, not when it was written: two changes within one tick of the file system's clock have the same time."""
