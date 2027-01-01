@@ -123,7 +123,7 @@ def test_the_guided_start_is_unchanged_and_an_invitation_during_play_is_a_move(t
     async def case() -> None:
         async with voice_call(tmp_path, _bad_game_model) as (call, _, _llm):
             assert "Who is playing?" in await call.say("Let's play a game of questions")
-            await call.say("one with librarian")
+            await call.say("one with say so")
             await call.say("I know the rules")
             said = await call.say(INVITATIONS[0])  # the serve: the AI answers it (or slips), the game does not start over
             assert said and said not in FIRST_REPLIES
