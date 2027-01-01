@@ -51,7 +51,7 @@ Verified by automated tests and live household use (as of 2026-12-28):
 
 ## Renting the models
 
-No big computer is needed for the models if you rent them: about 10 dollars a month plus tax for the decision model (OpenCode Go), plus the chat model by use (not tried by us), with hearing and speaking still on your own computer. Rented, more natural voices such as ElevenLabs are not supported. [\* Details and cautions](docs/HOSTED-MODELS.md)
+No big computer is needed for the models if you rent them: about 10 dollars a month plus tax for the decision model (OpenCode Go), plus the chat model by use (not tried by us), with hearing and speaking still on your own computer. Rented, more natural voices (ElevenLabs, OpenAI, Gemini) work in the [push-to-talk demo](apps/ptt-demo/README.md), not yet in room satellites or calls; that is planned. [\* Details and cautions](docs/HOSTED-MODELS.md)
 
 > **\* Caution:** the provider's terms may not allow this, and your account could be blocked. What is said leaves your house as text, also after "private" or "off the record".
 
