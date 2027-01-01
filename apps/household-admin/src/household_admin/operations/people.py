@@ -326,6 +326,10 @@ def remove(ctx: Context, draft: Draft, args: dict[str, Any]) -> str:
                     changes[("people", table)] = kept
             if set(people.get("children", [])) & lost:
                 changes[("people", "children")] = [c for c in people["children"] if c not in lost]
+            alike = people.get("sounds_alike", [])
+            if any(set(group) & lost for group in alike):
+                left = [[v for v in group if v not in lost] for group in alike]
+                changes[("people", "sounds_alike")] = [group for group in left if len(set(group)) > 1] or None  # one alone is no pair
             draft.set_satellite(device_id, changes)
     (draft.household.get("people") or {}).pop(name, None)
     return f"Remove {name}"

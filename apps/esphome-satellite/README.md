@@ -87,7 +87,8 @@ and deletes nothing lasting, and it cannot cancel all timers at once. It does no
 
 **People who sound alike.** Two saved voices that are easily confused are noticed by themselves, and one of them must then be ahead of the other by twice `margin`.
 Voices learned only in a quiet place can hide that they will be confused across a room. If you know that two people sound alike, name them: `sounds_alike = [["alex", "sam"]]`.
-They are then always held to twice the margin. One is less often taken for the other, and both are asked more often who is speaking. It is empty by default, and takes
+They are then always held to twice the margin. One is less often taken for the other, and both are asked more often who is speaking. It never gives a turn more rights: one that is not
+clearly ahead counts as an unknown voice, in a call too. It is empty by default, and takes
 names from `accounts` and `newcomers`. Learn such voices in the room where they will be used as well as up close ("Meet Alex" adds to what is known; `learn` on the command line replaces it).
 
 In a **shared room**, a remark that only goes on from your last one has your rights only if it also sounds like you. A very

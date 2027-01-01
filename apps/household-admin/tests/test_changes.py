@@ -374,3 +374,14 @@ def test_two_programs_on_one_folder_wait_for_each_other(home: Home, page: Page) 
     with pytest.raises(store.Refused, match="meantime"):
         other.apply(preview, draft, now, by="other")
     assert home.household["language"] == "French"
+
+
+def test_removing_somebody_takes_them_out_of_who_sounds_alike(home: Home, page: Page) -> None:
+    """Otherwise the satellite would not start: it knows the name no more."""
+    groups = {"kitchen-speaker": [["maya", "theo"]], "living-room-speaker": [["maya", "jonas", "theo"], ["ida", "theo"]], "kids-room-speaker": [["maya", "ida"]]}
+    files = {name: home.folder / "satellites" / f"{name}.toml" for name in groups}
+    for name, file in files.items():
+        file.write_text(file.read_text().replace("[people]\n", f"[people]\nsounds_alike = {json.dumps(groups[name])}\n", 1))
+    page.do("people.remove", {"name": "Theo"})
+    left = {name: tomllib.loads(file.read_text())["people"].get("sounds_alike") for name, file in files.items()}
+    assert left == {"kitchen-speaker": None, "living-room-speaker": [["maya", "jonas"]], "kids-room-speaker": [["maya", "ida"]]}
