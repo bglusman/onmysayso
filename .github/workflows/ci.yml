@@ -213,11 +213,18 @@ jobs:
           path: traces/
           retention-days: 7
 
-  # Help against new flaky tests on pull requests (~6 min budget). No retry, no allowed-to-fail list.
-  flaky:
-    name: flaky (changed tests)
+  # Every new or changed test must pass required rounds covering every flaky kind, sharded by (test x round)
+  # across a matrix sized from checks/pytest_timings.json. Plan and reports travel as artifacts.
+  # On pull_request events, selection, exceptions, runner and verify execute from the base commit checkout.
+  # First introduction of the gate (when base lacks checks/flaky.py) falls back with a loud warning and bootstrap=true.
+  flaky-plan:
+    name: flaky plan
     runs-on: ubuntu-latest
-    timeout-minutes: 8
+    timeout-minutes: 10
+    outputs:
+      shards: ${{ steps.plan.outputs.shards }}
+      parts: ${{ steps.plan.outputs.parts }}
+      has_work: ${{ steps.plan.outputs.has_work }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -228,22 +235,50 @@ jobs:
           version: ${{ env.UV_VERSION }}
           python-version: ${{ env.PYTHON_VERSION }}
           enable-cache: false
-      # node: tests of the web page's JavaScript.
-      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
-        with:
-          node-version: "26"
-      - name: Repeat changed test files under varied conditions
-        if: github.event_name == 'pull_request'
+      - name: Select new and changed tests
+        id: plan
         env:
+          EVENT: ${{ github.event_name }}
           BASE: ${{ github.event.pull_request.base.sha }}
-        run: ./scripts/check --flaky --base "$BASE" --budget 300
-      - name: Non-PR note
-        if: github.event_name != 'pull_request'
-        run: echo "flaky check runs on pull requests; nightly-flaky.yml runs the full suite on main"
+        run: |
+          mkdir -p "$RUNNER_TEMP/flaky-plan"
+          plan_file="$RUNNER_TEMP/flaky-plan/plan.json"
+          cleanup() { [ -d "$RUNNER_TEMP/base" ] && git worktree remove --force "$RUNNER_TEMP/base" >/dev/null 2>&1 || true; }
+          trap cleanup EXIT
+          if [ "$EVENT" = "pull_request" ]; then
+            uv sync --locked --quiet
+            git worktree add --detach --quiet "$RUNNER_TEMP/base" "$BASE"
+            if grep -qs -- "--github-output" "$RUNNER_TEMP/base/checks/flaky.py"; then
+              (cd "$RUNNER_TEMP/base" && PYTHONPATH="$RUNNER_TEMP/base" "$GITHUB_WORKSPACE/.venv/bin/python" -m checks.flaky plan --base "$BASE" --root "$GITHUB_WORKSPACE" --exceptions "$RUNNER_TEMP/base/checks/flaky_exceptions.toml" --out "$plan_file" --github-output "$GITHUB_OUTPUT")
+            else
+              echo "::warning::base commit has no gate of this kind (first introduction); running planner from PR checkout"
+              "$GITHUB_WORKSPACE/.venv/bin/python" -m checks.flaky plan --base "$BASE" --root "$GITHUB_WORKSPACE" --bootstrap --out "$plan_file" --github-output "$GITHUB_OUTPUT"
+            fi
+          else
+            python3 -m checks.flaky plan --empty --out "$plan_file" --github-output "$GITHUB_OUTPUT"
+          fi
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: flaky-plan
+          path: ${{ runner.temp }}/flaky-plan/plan.json
+          overwrite: true
+          retention-days: 7
+
+  flaky:
+    name: flaky (${{ matrix.part }})
+    needs: [flaky-plan]
+    strategy:
+      fail-fast: false
+      matrix:
+        part: ${{ fromJSON(needs.flaky-plan.outputs.shards) }}
+    uses: ./.github/workflows/flaky-part.yml
+    with:
+      part: ${{ matrix.part }}
+      base_sha: ${{ github.event.pull_request.base.sha }}
 
   # Closing gate required by branch protection (exact name: check). Always runs so a skipped or cancelled part fails here.
   check:
-    needs: [checks, pytest-count, pytest-1, pytest-2, pytest-3, pytest-4, pytest-5, pytest-6, pytest-7, pytest-8, core, rest, admin-browser, flaky, livekit-image]
+    needs: [checks, pytest-count, pytest-1, pytest-2, pytest-3, pytest-4, pytest-5, pytest-6, pytest-7, pytest-8, core, rest, admin-browser, flaky-plan, flaky, livekit-image]
     if: always()
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -253,6 +288,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          fetch-depth: 0
           persist-credentials: false
       - name: Every required job succeeded
         env:
@@ -269,6 +305,7 @@ jobs:
           R_core: ${{ needs.core.result }}
           R_rest: ${{ needs.rest.result }}
           R_admin_browser: ${{ needs.admin-browser.result }}
+          R_flaky_plan: ${{ needs.flaky-plan.result }}
           R_flaky: ${{ needs.flaky.result }}
           R_livekit_image: ${{ needs.livekit-image.result }}
         run: |
@@ -304,6 +341,39 @@ jobs:
               parts.append(str(p))
           sys.exit(subprocess.call([sys.executable, "-m", "checks.pytest_parts", "verify", "--full", str(tmp / "full.json"), "--parts", str(n), *parts]))
           '
+      - name: Download flaky plan artifact
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: flaky-plan
+          path: ${{ runner.temp }}/flaky-plan
+      - name: Download flaky shard reports
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: flaky-report-*
+          path: ${{ runner.temp }}/flaky-reports
+          merge-multiple: true
+      - name: Every selected flaky test completed required rounds
+        env:
+          EVENT: ${{ github.event_name }}
+          BASE: ${{ github.event.pull_request.base.sha }}
+          FLAKY_PARTS: ${{ needs.flaky-plan.outputs.parts }}
+          PLAN_FILE: ${{ runner.temp }}/flaky-plan/plan.json
+          REPORTS_DIR: ${{ runner.temp }}/flaky-reports
+        run: |
+          code_dir="$GITHUB_WORKSPACE"
+          cleanup() { [ -d "$RUNNER_TEMP/base" ] && git worktree remove --force "$RUNNER_TEMP/base" >/dev/null 2>&1 || true; }
+          trap cleanup EXIT
+          if [ "$EVENT" = "pull_request" ]; then
+            git worktree add --detach --quiet "$RUNNER_TEMP/base" "$BASE"
+            if grep -qs -- "--github-output" "$RUNNER_TEMP/base/checks/flaky.py"; then
+              code_dir="$RUNNER_TEMP/base"
+            else
+              echo "::warning::base commit has no gate of this kind (first introduction); running verify from PR checkout"
+            fi
+          fi
+          report_files=()
+          while IFS= read -r -d '' f; do report_files+=("$f"); done < <(find "$REPORTS_DIR" -maxdepth 1 -name '*.json' -print0 | sort -z)
+          (cd "$code_dir" && PYTHONPATH="$code_dir" python3 -m checks.flaky verify --plan "$PLAN_FILE" --parts "$FLAKY_PARTS" "${report_files[@]}")
       - name: Direct push to main detection
         if: success() && github.event_name == 'push' && github.ref == 'refs/heads/main' && !github.event.created
         env:

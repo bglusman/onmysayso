@@ -266,7 +266,7 @@ def test_workflows_keep_security_invariants_and_closing_check() -> None:
     jobs = ci["jobs"]
     n_parts = int(ci["env"]["PYTEST_PARTS"])
     expected_pytest = [f"pytest-{i}" for i in range(1, n_parts + 1)]
-    expected_needs = {"checks", "pytest-count", *expected_pytest, "core", "rest", "admin-browser", "flaky", "livekit-image"}
+    expected_needs = {"checks", "pytest-count", *expected_pytest, "core", "rest", "admin-browser", "flaky-plan", "flaky", "livekit-image"}
 
     # Closing job named exactly `check`, never skipped, push-to-main guard permission scoped to it.
     closing = jobs["check"]

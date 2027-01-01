@@ -25,11 +25,17 @@ unset UV_ENV_FILE
 uv sync --locked
 ./scripts/check                      # what CI runs: ruff, pyright, all tests, the policy proofs if dafny is installed, a privacy scan, gitleaks if installed
 ./scripts/check --impacted           # before a push: the cheap checks and the tests your change touches, about 3 minutes; the full run happens at GitHub
+./scripts/check --flaky-new          # before a pull request: prove every new or changed test (vs origin/main) is steady across every flaky kind
 ./scripts/check --part checks        # cheap checks only (lint, typing, privacy scan, gitleaks)
 ./scripts/check --part pytest:3/8    # one balanced shard of the root pytest suite
 ./scripts/check --lib onmysayso-voice    # one library alone
 ```
 
+- **Every new or changed test must be proven steady before merging.** Before opening a pull request, run
+  `./scripts/check --flaky-new` (it compares against `origin/main`, selects only new or changed tests by node id, and
+  fails if any test does not finish the required passing rounds across every kind in the run cycle). Tests that truly
+  cannot be repeated (for example, real browser suites) need an explicit entry with a reason in
+  `checks/flaky_exceptions.toml`.
 - **A test must fail without your change.** Try it: take the change out and run the test. A test that passes either way proves nothing.
 - Do not weaken or skip a test to get through. If one is wrong, say so and why.
 - Commit subjects follow [Conventional Commits](https://www.conventionalcommits.org), at most 72 characters: `fix(voice): keep a quiet first word`.
@@ -43,8 +49,9 @@ uv sync --locked
 When a test passes sometimes and fails sometimes, do not guess:
 
 1. **Repeat it:** run `./scripts/check --flaky path/to/test_file.py` (it cycles plain, a sluggish asyncio loop, shuffled
-   order, a busy machine, after and before other files in the same suite, and another `PYTHONHASHSEED`/`TZ`). When it fails, keep the one
-   repro command it prints. Use `pytest --leftovers-per-test` if the root `conftest.py` check flags state left by a file.
+   order, a busy machine, brief event-loop and thread stalls, after and before other files in the same suite, and another
+   `PYTHONHASHSEED`/`TZ`). When it fails, keep the one repro command it prints. Running out of time or skipping a test
+   fails the check. Use `pytest --leftovers-per-test` if the root `conftest.py` check flags state left by a file.
 2. **Write down what the test shares:** clock, order, files, ports, threads, logging, environment, or queue of a
    transport. Anything left behind after the file runs belongs in teardown (or a fixture that restores it).
 3. **Force the bad moment instead of waiting for it:** hold the lock, step the clock, or let the slow side be slow so

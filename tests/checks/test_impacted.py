@@ -245,6 +245,33 @@ def test_the_tests_of_the_core_get_a_process_of_their_own() -> None:
     assert len(impacted._partition(files[5:], {}, 4)) == 4
 
 
+def test_changed_files_handles_non_ascii_names(tmp_path: Path) -> None:
+    base = _init_repo(tmp_path)
+    _write(tmp_path, "tests/test_café.py", "def test_ok(): assert True\n")
+    _git(tmp_path, "add", "tests/test_café.py")
+    _git(tmp_path, "commit", "-q", "-m", "test: non-ascii")
+    _write(tmp_path, "tests/test_café.py", "def test_ok(): assert 1 == 1\n")
+    _write(tmp_path, "tests/test_naïve.py", "def test_new(): assert True\n")
+    changed = impacted.changed_files(base, root=tmp_path)
+    assert "tests/test_café.py" in changed
+    assert "tests/test_naïve.py" in changed
+
+
+def test_changed_helper_propagates_through_conftest_and_txt_data(tmp_path: Path) -> None:
+    _write(tmp_path, "pyproject.toml", '[tool.pytest.ini_options]\ntestpaths = ["tests"]\n')
+    _write(tmp_path, "tests/helpers/shared.py", "VAL = 1\n")
+    _write(tmp_path, "tests/conftest.py", "from helpers import shared\nX = shared.VAL\n")
+    _write(tmp_path, "tests/test_one.py", "def test_one(): assert True\n")
+    _write(tmp_path, "tests/data/sample.txt", "hello\n")
+    _write(tmp_path, "tests/test_reader.py", "from pathlib import Path\nP = Path(__file__).parent / 'data' / 'sample.txt'\ndef test_r(): pass\n")
+
+    p_helper = impacted.plan(["tests/helpers/shared.py"], root=tmp_path, seconds_map={})
+    assert {t for t, _, _ in p_helper.impacted} == {"tests/test_one.py", "tests/test_reader.py"}
+
+    p_data = impacted.plan(["tests/data/sample.txt"], root=tmp_path, seconds_map={})
+    assert {t for t, _, _ in p_data.impacted} == {"tests/test_reader.py"}
+
+
 def test_env_var_controls_jobs(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     base = _init_repo(tmp_path)
     pids_file = tmp_path / "pids.jsonl"

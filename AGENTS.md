@@ -4,6 +4,9 @@ Rules that CI enforces are not repeated here; `checks/` and `tests/` are the spe
 
 ## Gate
 - Before a push, run `./scripts/check --impacted` (cheap checks plus impacted tests up to the time budget; partial).
+  Before opening a pull request, run `./scripts/check --flaky-new`: every new or changed test (against `origin/main`,
+  by node id) must pass the required number of rounds across every flaky kind (including `stall`), never fewer.
+  Exceptions need an explicit entry with a reason in `checks/flaky_exceptions.toml`.
   The full `./scripts/check` run happens at GitHub and stays the gate; never push with a known failing test.
 
 ## Judgment calls (no check can make these for you)
