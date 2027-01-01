@@ -1737,3 +1737,46 @@ def test_round5_p3_the_light_blue_on_wake_answers_open_colour_question(tmp_path:
             await cfg.brain.shutdown()
 
     asyncio.run(case())
+
+
+def _light_requests_of_each(tmp_path: Path, script: list[str]) -> list[list[str]]:
+    app, cfg, _llm, home = _make_app(
+        tmp_path, decision_client=_LightsDecisionClient(),
+        decisions_cfg={"router": "gemini-decision-2", "routes": ["lights", "alarms", "reminders"]},
+    )
+    out: list[list[str]] = []
+
+    async def go() -> None:
+        await cfg.brain.startup()
+        try:
+            async with _WSSession(app) as s:
+                await s.hello("hh-alice", "alice-secret-token")
+                for i, text in enumerate(script):
+                    home.requests.clear()
+                    await s.send({"type": "turn.start", "turn_id": f"t{i}", "input": "text", "text": text})
+                    await s.until("reply.done")
+                    out.append(list(home.requests))
+        finally:
+            await cfg.brain.shutdown()
+
+    asyncio.run(go())
+    return out
+
+
+@pytest.mark.parametrize("between", ["set an alarm for seven tomorrow morning", "remind me to call mom at 5 pm"])
+@pytest.mark.parametrize("fix", ["undo that", "undo"])
+def test_light_undo_is_gone_once_something_else_was_set(tmp_path: Path, between: str, fix: str) -> None:
+    sent = _light_requests_of_each(tmp_path, ["turn off the kitchen lights", between, fix])
+    assert sent[0] and sent[-1] == []
+
+
+def test_light_undo_stays_after_talk(tmp_path: Path) -> None:
+    sent = _light_requests_of_each(tmp_path, ["turn off the kitchen lights", "thanks", "undo that"])
+    assert any("turn on" in request for request in sent[-1]), sent
+
+
+def test_light_undo_after_a_new_change_takes_back_only_that(tmp_path: Path) -> None:
+    sent = _light_requests_of_each(tmp_path, [
+        "turn off the kitchen lights", "set an alarm for seven tomorrow morning", "turn on the office lamp", "undo that",
+    ])
+    assert sent[-1] and all("office" in request.lower() for request in sent[-1]), sent

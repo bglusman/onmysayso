@@ -7,7 +7,7 @@ import threading
 import time
 from collections import OrderedDict
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any
 
 from onmysayso_tools.form import OPEN_FORM_TTL_S, FormKey
@@ -259,6 +259,8 @@ class LightHistoryEntry:
     colour: str | None = None
     before: tuple[LightSnapshot, ...] = ()
     expires_at: float = 0.0
+    changes: int = 0  # the count of changing turns when this was done, see ``FormStore.changes``
+    undoable: bool = True  # False once something else was changed or set: "undo that" means that then
 
 
 class LightHistory:
@@ -298,12 +300,20 @@ class LightHistory:
             colour=entry.colour,
             before=entry.before,
             expires_at=self._clock() + self._ttl_s,
+            changes=entry.changes,
+            undoable=entry.undoable,
         )
         with self._lock:
             self._entries[key] = stored
             self._entries.move_to_end(key)
             while len(self._entries) > self._max_entries:
                 self._entries.popitem(last=False)
+
+    def amend(self, key: FormKey, **fields: Any) -> None:
+        """Change stamps on the stored entry without extending its time limit."""
+        with self._lock:
+            if (entry := self._entries.get(key)) is not None:
+                self._entries[key] = replace(entry, **fields)
 
     def clear(self, key: FormKey) -> None:
         with self._lock:

@@ -145,16 +145,24 @@ class ListHistory:
     def clear(self, key: FormKey) -> None:
         self._store.clear(key)
 
-    def expire(self, key: FormKey, turn: int) -> None:
-        """Forget a change once another turn has come after the last one that was about lists."""
+    def expire(self, key: FormKey, changes: int) -> None:
+        """Forget a change once something else was changed or set after it: "undo that" would mean that."""
         of = self._store.peek(key)
-        if of is not None and turn - of.values.get("turn", turn) not in (0, 1):
+        if of is not None and changes - of.values.get("changes", changes) > 1:
             self._store.clear(key)
 
-    def mark(self, key: FormKey, turn: int) -> None:
-        """This turn was about lists: the change stays the last thing done. Its time limit is not extended."""
+    def just_said(self, key: FormKey, turn: int) -> bool:
+        """Whether only turns about lists came since the change, so "that" still means it."""
+        of = self._store.peek(key)
+        return of is not None and turn - of.values.get("turn", turn) <= 1
+
+    def mark(self, key: FormKey, *, turn: int, changes: int | None = None) -> None:
+        """Stamp a turn that was about lists, with ``changes`` if it made this change. The time limit is not extended."""
         if (of := self._store.peek(key)) is not None:
-            cast(dict[str, Any], of.values)["turn"] = turn
+            values = cast(dict[str, Any], of.values)
+            values["turn"] = turn
+            if changes is not None:
+                values["changes"] = changes
 
 
 @dataclass(frozen=True)
@@ -752,12 +760,19 @@ class ListSkill:
     def execute_parsed(self, parsed: ParsedListTurn, env: ListTurnEnv, *, store: FormStore | None = None, handons: HandOnCounter | None = None) -> ListResponse:
         """Single validation and execution gate shared by both the plain parser and the chat-model tool."""
         s = store or self.form_store
-        turn = s.turns(env.key)
-        self.history.expire(env.key, turn)
+        before = self._recall(env.key, s)
         resp = self._execute(parsed, env, s, handons or self.handons)
         if resp.kind != "handon":
-            self.history.mark(env.key, turn)
+            self._stamp(env.key, s, before)
         return resp
+
+    def _recall(self, key: FormKey, store: FormStore) -> ListHistoryEntry | None:
+        self.history.expire(key, store.changes(key))
+        return self.history.get(key)
+
+    def _stamp(self, key: FormKey, store: FormStore, before: ListHistoryEntry | None) -> None:
+        made = self.history.get(key) is not before
+        self.history.mark(key, turn=store.turns(key), changes=store.changes(key) if made else None)
 
     def _execute(self, parsed: ParsedListTurn, env: ListTurnEnv, s: FormStore, h: HandOnCounter) -> ListResponse:
         started = time.perf_counter()
@@ -811,11 +826,10 @@ class ListSkill:
 
     def handle_open(self, text: str, env: ListTurnEnv, *, store: FormStore | None = None, handons: HandOnCounter | None = None) -> ListResponse | None:
         s = store or self.form_store
-        turn = s.turns(env.key)
-        self.history.expire(env.key, turn)
+        before = self._recall(env.key, s)
         resp = self._answer_open(text, env, s, handons or self.handons)
         if resp is not None and resp.kind != "handon":
-            self.history.mark(env.key, turn)
+            self._stamp(env.key, s, before)
         return resp
 
     def _answer_open(self, text: str, env: ListTurnEnv, s: FormStore, h: HandOnCounter) -> ListResponse | None:
@@ -908,10 +922,9 @@ class ListSkill:
         s, h = store or self.form_store, handons or self.handons
         if (reply := self.handle_open(text, env, store=s, handons=h)) is not None:
             return reply
-        turn = s.turns(env.key)
-        self.history.expire(env.key, turn)
-        if (corr := parse_split_correction(text)) is not None and (entry := self.history.get(env.key)) is not None and (fixed := self._do_correct_split(corr, entry, env, time.perf_counter())) is not None:
-            self.history.mark(env.key, turn)
+        entry = self._recall(env.key, s)
+        if (corr := parse_split_correction(text)) is not None and entry is not None and self.history.just_said(env.key, s.turns(env.key)) and (fixed := self._do_correct_split(corr, entry, env, time.perf_counter())) is not None:
+            self._stamp(env.key, s, entry)
             return fixed
         with self._known_lock:
             known = list(self._known_names)

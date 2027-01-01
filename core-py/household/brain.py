@@ -454,6 +454,9 @@ class _TurnLog:
     heard_instead: str = ""  # nothing was said, because what was done is heard; this is what it was
     addr_lock: threading.Lock = field(default_factory=threading.Lock)
     addr_logged: bool = False
+    changed: bool = False  # a skill answered in code may have changed or set something
+    only_looked: bool = False  # a skill answered in code and changed nothing
+    model_facts: TurnFacts | None = None  # ``facts`` of a turn that went on to the chat model
     mark_turn: bool = False
     mark_skip_memory: bool = False
     mark_tainted: bool = False
@@ -464,6 +467,14 @@ class _TurnLog:
         if self.acted_on is None and _NOT_THE_HOME & set(self.route.get("tools") or ()):
             return ()
         return self.about if self.acted_on is None else self.acted_on
+
+    def surely_changed_nothing(self) -> bool:
+        """For "undo that". True only where it is known: whatever is answered elsewhere in code counts as a change."""
+        if self.changed or PROGRAM_TOOL in (self.route.get("tools") or ()):
+            return False
+        if self.model_facts is not None:
+            return not self.model_facts.called
+        return self.only_looked or self.route.get("via") == "unsure_wake"
 
     def mark(self, name: str) -> None:
         self.timestamps[name] = (time.perf_counter() - self.started) * 1000
@@ -1621,6 +1632,7 @@ class HouseholdAgent(Agent):
             *(k for s in (skills_reg.all() if skills_reg is not None else ())
               if s.name in names and s.tool is None and s.changes and s.direct_reply for k in s.kinds)],
             skills=skills_reg)
+        turn_log.model_facts = facts
         facts.concerns, facts.now = facts.concerns or bool(about), now
         # What the core says itself when the model checks nothing. An alarm can be the house's, and "remind me" is said of anything.
         if "set_timer" in names and says_any(command, ("timer", "countdown")):
@@ -3838,9 +3850,9 @@ class HouseholdBrain:
             if turn_programs is not None:  # first: the rollback cancels whatever still belongs to the turn
                 turn_programs.turn_over(reply="".join(chunks), failed=outcome != "complete",
                                         ended=WITHDRAWN.said if not still_valid() else INTERRUPTED if outcome == "cancelled" else "")
-            # Something was said to us and answered: what was done before it is no longer the last thing (see "undo that").
+            # Something was said to us: whether it changed or set something decides what "undo that" may still mean.
             if outcome != "ignored" and assistant.form_key is not None:
-                self._form_store.end_turn(assistant.form_key)
+                self._form_store.end_turn(assistant.form_key, changed=outcome != "complete" or not turn_log.surely_changed_nothing())
             if outcome != "complete" or not still_valid():
                 device_timers.rollback()
                 if turn_log.facts is not None:

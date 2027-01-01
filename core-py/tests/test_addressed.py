@@ -1368,9 +1368,9 @@ def test_speech_not_meant_for_the_assistant_is_not_counted_as_a_turn(tmp_path: P
         keys: list[Any] = []
         count = brain._form_store.end_turn
 
-        def end_turn(key: Any) -> None:
+        def end_turn(key: Any, *, changed: bool) -> None:
             keys.append(key)
-            count(key)
+            count(key, changed=changed)
 
         brain._form_store.end_turn = end_turn  # type: ignore[method-assign]
         await _identify(brain, dev, conn)

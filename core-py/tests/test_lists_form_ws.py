@@ -2499,28 +2499,63 @@ def _say(app: Any, cfg: Any, script: list[str]) -> list[str]:
     return replies
 
 
-@pytest.mark.parametrize("between", [
-    "set a timer for ten minutes", "set an alarm for seven tomorrow morning", "announce dinner is ready",
-    "tell me about cats and dogs",
-])
-@pytest.mark.parametrize("fix", ["undo that", "no, that's one thing"])
-def test_a_list_change_is_left_alone_once_something_else_was_done(tmp_path: Path, between: str, fix: str) -> None:
+_CHANGES = ["set an alarm for seven tomorrow morning", "remind me to call mom at 5 pm", "announce dinner is ready"]
+_TALK = ["thanks", "tell me about cats and dogs", "what is on the shopping list"]
+
+
+def _run_after_add(tmp_path: Path, between: list[str], fix: str) -> tuple[list[str], list[str]]:
     ha = FakeTodoHa({"todo.shopping_list": ("Shopping List", [])})
     app, cfg, _llm, ha, _handler = _make_app(
         tmp_path, fake_ha=ha, routes=["lists", "timers", "alarms", "reminders", "announce"],
         decision_client=_ListsDecisionClient(),
     )
-    replies = _say(app, cfg, ["add milk and eggs to the shopping list", between, fix])
-    assert ha.active_summaries("todo.shopping_list") == ["milk", "eggs"]
+    replies = _say(app, cfg, ["add milk and eggs to the shopping list", *between, fix])
+    return replies, ha.active_summaries("todo.shopping_list")
+
+
+@pytest.mark.parametrize("between", _CHANGES)
+@pytest.mark.parametrize("fix", ["undo that", "no, that's one thing"])
+def test_a_list_change_is_left_alone_once_something_else_was_set(tmp_path: Path, between: str, fix: str) -> None:
+    replies, left = _run_after_add(tmp_path, [between], fix)
+    assert left == ["milk", "eggs"]
     assert "Undid" not in replies[-1] and "Fixed" not in replies[-1]
 
 
-@pytest.mark.parametrize(("fix", "left"), [("undo that", []), ("no, that's one thing", ["milk and eggs"])])
-def test_reading_the_list_does_not_end_the_undo(tmp_path: Path, fix: str, left: list[str]) -> None:
+@pytest.mark.parametrize("between", _TALK)
+def test_talk_and_reading_do_not_end_the_undo(tmp_path: Path, between: str) -> None:
+    assert _run_after_add(tmp_path, [between], "undo that")[1] == []
+
+
+@pytest.mark.parametrize(("between", "left"), [
+    ("what is on the shopping list", ["milk and eggs"]), ("tell me about cats and dogs", ["milk", "eggs"]),
+])
+def test_one_thing_is_only_about_what_was_just_said(tmp_path: Path, between: str, left: list[str]) -> None:
+    assert _run_after_add(tmp_path, [between], "no, that's one thing")[1] == left
+
+
+@pytest.mark.parametrize(("call", "left"), [
+    (("set_timer", {"seconds": 600}), ["milk"]), (("get_time", {}), []),
+    (("lists", {"action": "read"}), []), (("lists", {"action": "add", "items": ["tea"]}), ["milk"]),
+])
+def test_what_the_chat_model_did_decides_whether_undo_stays(tmp_path: Path, call: tuple[str, dict[str, Any]], left: list[str]) -> None:
     ha = FakeTodoHa({"todo.shopping_list": ("Shopping List", [])})
-    app, cfg, _llm, ha, _handler = _make_app(tmp_path, fake_ha=ha, decision_client=_ListsDecisionClient())
-    _say(app, cfg, ["add milk and eggs to the shopping list", "what is on the shopping list", fix])
+    app, cfg, _llm, ha, _handler = _make_app(
+        tmp_path, fake_ha=ha, llm_client=FakeLLM(call), decision_client=_ListsDecisionClient(),
+    )
+    _say(app, cfg, ["add milk to the shopping list", "do that thing for the tea", "undo that"])
+    # the tea the model added is then the last change, and is what is taken back
     assert ha.active_summaries("todo.shopping_list") == left
+
+
+def test_a_turn_that_broke_off_counts_as_a_change(tmp_path: Path) -> None:
+    class _Breaks(FakeLLM):
+        def chat(self, messages: Any, tools: Any, **_kw: Any) -> Any:
+            raise RuntimeError("gone")
+
+    ha = FakeTodoHa({"todo.shopping_list": ("Shopping List", [])})
+    app, cfg, _llm, ha, _handler = _make_app(tmp_path, fake_ha=ha, llm_client=_Breaks(), decision_client=_ListsDecisionClient())
+    _say(app, cfg, ["add milk to the shopping list", "tell me about cats and dogs", "undo that"])
+    assert ha.active_summaries("todo.shopping_list") == ["milk"]
 
 
 @pytest.mark.parametrize(("question", "reply"), [
