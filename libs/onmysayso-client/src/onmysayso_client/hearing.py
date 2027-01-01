@@ -9,7 +9,7 @@ import math
 import sys
 import time
 from array import array
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import replace
 from typing import Any
 
@@ -237,13 +237,20 @@ def _session_sounds_alike(people: People, inner: Any, known: KnownBy | None, acc
                                              saved=known.saved, alike=is_alike))
 
 
-def _introduced_role_for(introduced: Mapping[str, str], roles: Mapping[str, Role], account: str) -> str | None:
+def _introduced_role_for(
+    introduced: Mapping[str, str],
+    roles: Mapping[str, Role],
+    account: str,
+    children: Collection[str] = (),
+) -> str | None:
     """Role string from the voice file for a voice-introduced ``account`` (never a configured account), else ``None``."""
     acct = account.strip().lower()
     for name, intro_acct in introduced.items():
         if intro_acct.strip().lower() == acct:
             role = roles.get(name)
-            return role.value if role is not None else None
+            if role is None:
+                return None
+            return Role.CHILD.value if name in children else role.value
     return None
 
 
@@ -306,7 +313,7 @@ class CeilingPicker:
 
     def introduced_role_for(self, account: str) -> str | None:
         """Role attested by the local voice file for a voice-introduced ``account``, or ``None``."""
-        return _introduced_role_for(self._introduced, self._roles, account)
+        return _introduced_role_for(self._introduced, self._roles, account, self._people.children)
 
     def _carried_rights(self, known: KnownBy | None, account: str) -> bool:
         """Whether this turn may have the full rights of who it is taken for. A turn that only goes on from somebody's
@@ -422,7 +429,7 @@ class CallAccountPicker:
 
     def introduced_role_for(self, account: str) -> str | None:
         """Role attested by the local voice file for a voice-introduced ``account``, or ``None``."""
-        return _introduced_role_for(self._introduced, self._roles, account)
+        return _introduced_role_for(self._introduced, self._roles, account, self._people.children)
 
     def _sounds_like_account(self, inner: Any, known: KnownBy | None, account: str) -> bool:
         """Whether this utterance sounds like ``account`` (this turn's voice, or a session still sounding alike)."""

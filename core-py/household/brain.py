@@ -2959,8 +2959,9 @@ class HouseholdBrain:
                     if msg.method in ("voice", "both") and (rec := self._records.get(device.device_id)) is not None and msg.account in rec.attested_accounts:
                         self._note_heard(rec.attested_accounts[msg.account].person, device.device_id, conn)
                     self.timers.schedule_deliver_due(device.device_id)
-            if event is not None:
-                await conn.send_msg(event)
+            await conn.send_msg(
+                event if event is not None else m.SpeakerState(account=msg.account, state="identified", reason="identified")
+            )
             send = getattr(conn, "send_stoppable", None)
             if (event is None or event.reason != "identify_refused") and not state.smoke and send is not None:
                 running, here = self._is_stoppable(device, state), self._plays_here(state)

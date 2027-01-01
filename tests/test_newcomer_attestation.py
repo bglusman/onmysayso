@@ -20,8 +20,8 @@ from household_admin.live import RealLive
 from household_admin.operations.people import people_list
 from household_admin.store import Draft
 from onmysayso_client.core_brain import SPOKEN_ERRORS, CoreBrain
-from onmysayso_client.hearing import CeilingPicker
-from onmysayso_client.people import People, build_people_wiring
+from onmysayso_client.hearing import CallAccountPicker, CeilingPicker
+from onmysayso_client.people import People, build_people_wiring, voice_ceiling
 from onmysayso_client.settings import CoreConfig
 from onmysayso_protocol import messages as m
 from onmysayso_voice.speakerid.access import HIGH_HARM, PROFILES, Cap
@@ -273,10 +273,22 @@ def _build_satellite_brain(
     core: HouseholdBrain,
     devices: dict[str, Device],
     profiles: Path,
+    *,
+    people: People | None = None,
+    reidentify_min_score: float = 0.6,
+    turn_timeout_s: float = 10.0,
 ) -> tuple[CoreBrain, CeilingPicker, _InProcessSession]:
     sess = _InProcessSession(core, devices)
-    cb = CoreBrain(CoreConfig("ws://127.0.0.1:8765/ws", "kitchen", "SAT_TOKEN"), TOKEN, room="kitchen", session=sess)  # type: ignore[arg-type]
-    people = People(profiles, "campplus", {"alex": ALEX_ACCT}, "k-someone", 0.4, 0.05, 180.0)
+    cfg = CoreConfig(
+        "ws://127.0.0.1:8765/ws",
+        "kitchen",
+        "SAT_TOKEN",
+        reidentify_min_score=reidentify_min_score,
+        turn_timeout_s=turn_timeout_s,
+    )
+    cb = CoreBrain(cfg, TOKEN, room="kitchen", session=sess)  # type: ignore[arg-type]
+    if people is None:
+        people = People(profiles, "campplus", {"alex": ALEX_ACCT}, "k-someone", 0.4, 0.05, 180.0)
     picker, _ = build_people_wiring(
         people,
         cb,
@@ -617,3 +629,393 @@ def test_admin_people_list_matches_core_for_adult_newcomer(tmp_path: Path) -> No
         assert rights[high]["allowed"] is False and rights[high]["answer"] == "no"
     js_text = Path("apps/household-admin/src/household_admin/static/screens/people.js").read_text(encoding="utf-8")
     assert "keeps voice-introduced accounts restricted" not in js_text
+
+
+def test_repeat_identify_always_replies_with_speaker_state(tmp_path: Path) -> None:
+    profiles = tmp_path / "voices.npz"
+    _write_profiles(profiles, robin_role=Role.ADULT)
+    core, devices, light_calls = _make_core(
+        tmp_path,
+        gateway_overrides={"allow_voice_newcomers": True, "identify_min_score": 0.7},
+    )
+    llm = _LightLLM()
+    core._local_llm = llm  # type: ignore[assignment]
+    core._hosted_llm = None
+    cb, picker, sess = _build_satellite_brain(
+        tmp_path, core, devices, profiles, reidentify_min_score=0.6, turn_timeout_s=5.0,
+    )
+
+    async def run() -> None:
+        try:
+            acct = await picker.pick(b"")
+            access_adult = access_for(Tier.ADULT, None)
+            access_adult = type(access_adult)(**{**access_adult.__dict__, "person": acct})
+            reply1 = await cb.reply(
+                "Turn on the office light", [], access_adult,
+                check=TurnCheck(pcm=b"", score=0.9, mixed=False),
+                known_by=picker.known_by, turn_source="wake",
+            )
+            assert "Light result:" in reply1 and len(light_calls) == 1
+
+            # Repeat identify with the same role on an already-identified slot: GatewayRegistry.identify()
+            # returns None, yet brain.py MUST still reply with speaker.state so the client does not time out.
+            client = cb._clients[ROBIN_ACCT]
+            ok = await client._identify(score=0.9, method="voice", timeout_s=0.5, introduced_role="adult")
+            assert ok is True
+
+            # After a refused lowering at score=0.65 (< identify_min_score=0.7), the slot is already
+            # lowered to child while still identified; a follow-up identify with child at score=0.9 must
+            # also receive speaker.state immediately rather than hanging for turn_timeout_s.
+            _write_profiles(profiles, robin_role=Role.CHILD)
+            await picker.pick(b"")
+            reply2 = await cb.reply(
+                "Turn on the office light", [], access_adult,
+                check=TurnCheck(pcm=b"", score=0.65, mixed=False),
+                known_by=picker.known_by, turn_source="wake",
+            )
+            assert "cannot control lights" in reply2
+            assert reply2 != SPOKEN_ERRORS["core_down"]
+            ok_child = await client._identify(score=0.9, method="voice", timeout_s=0.5, introduced_role="child")
+            assert ok_child is True
+            state = next(iter(core._sessions.values()))
+            assert state.gateway is not None
+            assert state.gateway.view_for(ROBIN_ACCT).ceiling == "child"
+            assert len(sess.sockets) == 1
+        finally:
+            await cb.close()
+            await core.shutdown()
+
+    asyncio.run(run())
+
+
+def test_demoted_account_forwards_role_lowerings_without_dropping_turn(tmp_path: Path) -> None:
+    profiles = tmp_path / "voices.npz"
+    _write_profiles(profiles, robin_role=Role.ADULT)
+    core, devices, light_calls = _make_core(
+        tmp_path,
+        gateway_overrides={
+            "allow_voice_newcomers": True,
+            "demote_below": 0.15,
+            "demote_after_consecutive": 1,
+            "identify_min_score": 0.7,
+        },
+    )
+    llm = _LightLLM()
+    core._local_llm = llm  # type: ignore[assignment]
+    core._hosted_llm = None
+    cb, picker, sess = _build_satellite_brain(
+        tmp_path, core, devices, profiles, reidentify_min_score=0.6, turn_timeout_s=5.0,
+    )
+
+    async def run() -> None:
+        try:
+            acct = await picker.pick(b"")
+            access_adult = access_for(Tier.ADULT, None)
+            access_adult = type(access_adult)(**{**access_adult.__dict__, "person": acct})
+            reply1 = await cb.reply(
+                "Turn on the office light", [], access_adult,
+                check=TurnCheck(pcm=b"", score=0.9, mixed=False),
+                known_by=picker.known_by, turn_source="wake",
+            )
+            assert "Light result:" in reply1 and len(light_calls) == 1
+            ws = sess.sockets[0]
+            state = next(iter(core._sessions.values()))
+            assert state.gateway is not None
+            assert state.gateway.view_for(ROBIN_ACCT).ceiling == "adult"
+
+            # Demote the account via a bad turn check (score < demote_below).
+            reply_dem = await cb.reply(
+                "Turn on the office light", [], access_adult,
+                check=TurnCheck(pcm=b"", score=0.05, mixed=False),
+                known_by=picker.known_by, turn_source="wake",
+            )
+            assert "cannot control lights" in reply_dem and len(light_calls) == 1
+            client = cb._clients[ROBIN_ACCT]
+            assert client._demoted is True
+
+            # Lower adult -> teen while demoted with weak voice: must reach core and must not drop the turn.
+            _write_profiles(profiles, robin_role=Role.TEEN)
+            await picker.pick(b"")
+            reply_teen = await cb.reply(
+                "Turn on the office light", [], access_adult,
+                check=TurnCheck(pcm=b"", score=0.2, mixed=False),
+                known_by=picker.known_by, turn_source="wake",
+            )
+            assert reply_teen not in SPOKEN_ERRORS.values()
+            assert "cannot control lights" in reply_teen
+            assert state.gateway.view_for(ROBIN_ACCT).ceiling == "unknown"
+            assert state.gateway._slots[ROBIN_ACCT].ceiling == "teen"
+
+            # Lower teen -> child while still demoted with weak voice: slot must become child (not stay teen).
+            _write_profiles(profiles, robin_role=Role.CHILD)
+            await picker.pick(b"")
+            reply_child = await cb.reply(
+                "Turn on the office light", [], access_adult,
+                check=TurnCheck(pcm=b"", score=0.2, mixed=False),
+                known_by=picker.known_by, turn_source="wake",
+            )
+            assert reply_child not in SPOKEN_ERRORS.values()
+            assert "cannot control lights" in reply_child
+            assert state.gateway._slots[ROBIN_ACCT].ceiling == "child"
+
+            # Remove introduction record while still demoted with weak voice: slot must become unknown.
+            _write_profiles(profiles, robin_role=None)
+            await picker.pick(b"")
+            reply_gone = await cb.reply(
+                "Turn on the office light", [], access_adult,
+                check=TurnCheck(pcm=b"", score=0.2, mixed=False),
+                known_by=picker.known_by, turn_source="wake",
+            )
+            assert reply_gone not in SPOKEN_ERRORS.values()
+            assert "cannot control lights" in reply_gone
+            assert state.gateway._slots[ROBIN_ACCT].ceiling == "unknown"
+
+            # Reauthenticating now stays unknown (never regains teen/adult).
+            reply_reauth = await cb.reply(
+                "Turn on the office light", [], access_adult,
+                check=TurnCheck(pcm=b"", score=0.9, mixed=False),
+                known_by=picker.known_by, turn_source="wake",
+            )
+            assert "cannot control lights" in reply_reauth and len(light_calls) == 1
+            assert state.gateway.view_for(ROBIN_ACCT).ceiling == "unknown"
+
+            ident_frames = [f for f in ws.sent_frames if f.get("type") == "speaker.identify"]
+            assert [f.get("introduced_role") for f in ident_frames] == ["adult", "teen", "child", None, None]
+            assert [f.get("method") for f in ident_frames[1:4]] == ["account", "account", "account"]
+            assert all(f.get("score") is None for f in ident_frames[1:4])
+        finally:
+            await cb.close()
+            await core.shutdown()
+
+    asyncio.run(run())
+
+
+def test_lowered_then_restored_before_accepted_identify_restores_role(tmp_path: Path) -> None:
+    # Subcase A: non-demoted slot, identify_min_score=0.7 refuses score=0.65 after lowering to child.
+    profiles_a = tmp_path / "a" / "voices.npz"
+    profiles_a.parent.mkdir()
+    _write_profiles(profiles_a, robin_role=Role.ADULT)
+    core_a, devices_a, lights_a = _make_core(
+        tmp_path / "a",
+        gateway_overrides={"allow_voice_newcomers": True, "identify_min_score": 0.7},
+    )
+    llm_a = _LightLLM()
+    core_a._local_llm = llm_a  # type: ignore[assignment]
+    core_a._hosted_llm = None
+    cb_a, picker_a, sess_a = _build_satellite_brain(
+        tmp_path / "a", core_a, devices_a, profiles_a, reidentify_min_score=0.6, turn_timeout_s=5.0,
+    )
+
+    # Subcase B: demoted slot, weak voice lowers to child (refused), then restored to adult before reauth.
+    profiles_b = tmp_path / "b" / "voices.npz"
+    profiles_b.parent.mkdir()
+    _write_profiles(profiles_b, robin_role=Role.ADULT)
+    core_b, devices_b, lights_b = _make_core(
+        tmp_path / "b",
+        gateway_overrides={
+            "allow_voice_newcomers": True,
+            "demote_below": 0.15,
+            "demote_after_consecutive": 1,
+            "identify_min_score": 0.7,
+        },
+    )
+    llm_b = _LightLLM()
+    core_b._local_llm = llm_b  # type: ignore[assignment]
+    core_b._hosted_llm = None
+    cb_b, picker_b, sess_b = _build_satellite_brain(
+        tmp_path / "b", core_b, devices_b, profiles_b, reidentify_min_score=0.6, turn_timeout_s=5.0,
+    )
+
+    async def run() -> None:
+        try:
+            acct_a = await picker_a.pick(b"")
+            access_adult = access_for(Tier.ADULT, None)
+            access_adult = type(access_adult)(**{**access_adult.__dict__, "person": acct_a})
+            reply1 = await cb_a.reply(
+                "Turn on the office light", [], access_adult,
+                check=TurnCheck(pcm=b"", score=0.9, mixed=False),
+                known_by=picker_a.known_by, turn_source="wake",
+            )
+            assert "Light result:" in reply1 and len(lights_a) == 1
+            state_a = next(iter(core_a._sessions.values()))
+            assert state_a.gateway is not None
+
+            # Lower to child and send score=0.65 (refused by identify_min_score=0.7, lowers core grant to child).
+            _write_profiles(profiles_a, robin_role=Role.CHILD)
+            await picker_a.pick(b"")
+            reply2 = await cb_a.reply(
+                "Turn on the office light", [], access_adult,
+                check=TurnCheck(pcm=b"", score=0.65, mixed=False),
+                known_by=picker_a.known_by, turn_source="wake",
+            )
+            assert "cannot control lights" in reply2 and len(lights_a) == 1
+            assert state_a.gateway.view_for(ROBIN_ACCT).ceiling == "child"
+
+            # Restore to adult BEFORE any accepted identify -> next turn MUST re-attest adult.
+            _write_profiles(profiles_a, robin_role=Role.ADULT)
+            await picker_a.pick(b"")
+            reply3 = await cb_a.reply(
+                "Turn on the office light", [], access_adult,
+                check=TurnCheck(pcm=b"", score=0.9, mixed=False),
+                known_by=picker_a.known_by, turn_source="wake",
+            )
+            assert "Light result:" in reply3 and len(lights_a) == 2
+            assert state_a.gateway.view_for(ROBIN_ACCT).ceiling == "adult"
+            roles_a = [f.get("introduced_role") for f in sess_a.sockets[0].sent_frames if f.get("type") == "speaker.identify"]
+            assert roles_a == ["adult", "child", "adult"]
+
+            # Subcase B: demote, lower to child on weak voice, restore to adult, then strong voice reauth.
+            acct_b = await picker_b.pick(b"")
+            access_b = access_for(Tier.ADULT, None)
+            access_b = type(access_b)(**{**access_b.__dict__, "person": acct_b})
+            assert "Light result:" in await cb_b.reply(
+                "Turn on the office light", [], access_b,
+                check=TurnCheck(pcm=b"", score=0.9, mixed=False),
+                known_by=picker_b.known_by, turn_source="wake",
+            )
+            state_b = next(iter(core_b._sessions.values()))
+            assert state_b.gateway is not None
+            await cb_b.reply(
+                "Turn on the office light", [], access_b,
+                check=TurnCheck(pcm=b"", score=0.05, mixed=False),
+                known_by=picker_b.known_by, turn_source="wake",
+            )
+            _write_profiles(profiles_b, robin_role=Role.CHILD)
+            await picker_b.pick(b"")
+            reply_b_low = await cb_b.reply(
+                "Turn on the office light", [], access_b,
+                check=TurnCheck(pcm=b"", score=0.2, mixed=False),
+                known_by=picker_b.known_by, turn_source="wake",
+            )
+            assert reply_b_low not in SPOKEN_ERRORS.values()
+            assert state_b.gateway._slots[ROBIN_ACCT].ceiling == "child"
+
+            _write_profiles(profiles_b, robin_role=Role.ADULT)
+            await picker_b.pick(b"")
+            reply_b_restored = await cb_b.reply(
+                "Turn on the office light", [], access_b,
+                check=TurnCheck(pcm=b"", score=0.9, mixed=False),
+                known_by=picker_b.known_by, turn_source="wake",
+            )
+            assert "Light result:" in reply_b_restored and len(lights_b) == 2
+            assert state_b.gateway.view_for(ROBIN_ACCT).ceiling == "adult"
+            roles_b = [f.get("introduced_role") for f in sess_b.sockets[0].sent_frames if f.get("type") == "speaker.identify"]
+            assert roles_b == ["adult", "child", "adult"]
+        finally:
+            await cb_a.close()
+            await core_a.shutdown()
+            await cb_b.close()
+            await core_b.shutdown()
+
+    asyncio.run(run())
+
+
+def test_people_children_caps_attested_role_and_set_voice_kind(tmp_path: Path) -> None:
+    import pytest
+    from household_admin.store import Refused
+
+    profiles = tmp_path / "voices.npz"
+    _write_profiles(profiles, robin_role=Role.ADULT)
+    people = People(
+        profiles,
+        "campplus",
+        {"alex": ALEX_ACCT},
+        "k-someone",
+        0.4,
+        0.05,
+        180.0,
+        newcomers={"robin": "k-robin"},
+        children=("robin",),
+    )
+    core, devices, light_calls = _make_core(tmp_path)
+    llm = _LightLLM()
+    core._local_llm = llm  # type: ignore[assignment]
+    core._hosted_llm = None
+    cb, picker, sess = _build_satellite_brain(tmp_path, core, devices, profiles, people=people)
+
+    # Also verify CallAccountPicker obeys [people] children for attested role.
+    call_picker = CallAccountPicker(_FakeVoiceInner(), people, unknown_ceiling=Tier.RESTRICTED)  # type: ignore[arg-type]
+
+    async def run() -> None:
+        try:
+            acct = await picker.pick(b"")
+            assert acct == ROBIN_ACCT
+            assert voice_ceiling(people, Tier.RESTRICTED, ROBIN_ACCT, picker._roles, recognized=True, introduced=picker._introduced) is Tier.RESTRICTED
+            assert picker.introduced_role_for(ROBIN_ACCT) == "child"
+            await call_picker.pick(b"")
+            assert call_picker.introduced_role_for(ROBIN_ACCT) == "child"
+
+            access_adult = access_for(Tier.ADULT, None)
+            access_adult = type(access_adult)(**{**access_adult.__dict__, "person": acct})
+            reply = await cb.reply(
+                "Turn on the office light", [], access_adult,
+                check=TurnCheck(pcm=b"", score=0.92, mixed=False),
+                known_by=picker.known_by, turn_source="wake",
+            )
+            assert "cannot control lights" in reply
+            assert light_calls == []
+            ident_frames = [f for f in sess.sockets[0].sent_frames if f.get("type") == "speaker.identify"]
+            assert len(ident_frames) == 1 and ident_frames[0]["introduced_role"] == "child"
+            state = next(iter(core._sessions.values()))
+            assert state.gateway is not None
+            assert state.gateway.view_for(ROBIN_ACCT).ceiling == "child"
+        finally:
+            await cb.close()
+            await core.shutdown()
+
+    asyncio.run(run())
+
+    # Admin API: introduced_voices, people.list, and people.set_voice_kind all enforce [people] children.
+    sat_toml = (
+        f'[device]\nhost = "127.0.0.1"\n'
+        f'[room]\nname = "kitchen"\nkind = "shared"\naccount = "k-someone"\n'
+        f'[core]\nurl = "ws://127.0.0.1:8765"\ndevice_id = "kitchen-sat"\ntoken_env = "T"\n'
+        f'[stt]\nhost = "127.0.0.1"\nport = 10300\n'
+        f'[tts]\nhost = "127.0.0.1"\nport = 10200\n'
+        f'[people]\nprofiles = "{profiles}"\nunknown = "k-someone"\n'
+        f'accounts = {{ alex = "{ALEX_ACCT}" }}\n'
+        f'newcomers = {{ robin = "k-robin" }}\n'
+        f'children = ["robin"]\n'
+    )
+    household = {
+        "version": 1,
+        "state_dir": str(tmp_path / "admin-state"),
+        "llm": {"url": "http://127.0.0.1:8080", "model": "local"},
+        "ha": {"url": "http://127.0.0.1:8123", "token": "tok", "dry_run": True},
+        "gateway": {"allow_voice_newcomers": True},
+        "devices": [{
+            "device_id": "kitchen-sat",
+            "token_sha256": "a" * 64,
+            "user": None,
+            "ceiling": "unknown",
+            "gateway": True,
+            "attested_accounts": {ALEX_ACCT: {"person": "Alex", "ceiling": "adult"}},
+        }],
+    }
+    draft = Draft(household=household, satellites={"kitchen-sat": sat_toml}, labels={"satellites": {"kitchen-sat": {"name": "Kitchen"}}})
+
+    class _Ws:
+        def current(self) -> Any:
+            return type("Snap", (), {"draft": draft, "cfg": parse_config(household)})()
+
+        def config(self) -> Any:
+            return parse_config(household)
+
+    ws = _Ws()
+    live = RealLive(ws, core=("127.0.0.1", 8765))  # type: ignore[arg-type]
+    ctx = type("Ctx", (), {"ws": ws, "live": live})()
+    assert live.introduced_voices()["kitchen-sat"]["robin"]["role"] == "child"
+    listing = people_list(ctx, {})  # type: ignore[arg-type]
+    robin_row = next(p for p in listing["people"] if p["name"] == "Robin")
+    rights = {r["right"]: r for r in robin_row["rights"]}
+    assert robin_row["role"] == "child"
+    assert rights["DEVICE_CONTROL"]["allowed"] is False and rights["DEVICE_CONTROL"]["answer"] == "no"
+
+    with pytest.raises(Refused, match="child"):
+        live.set_voice_kind("kitchen-sat", "robin", "adult")
+    assert ProfileStore.load(profiles).roles["robin"] is Role.ADULT
+    with pytest.raises(Refused, match="child"):
+        live.set_voice_kind("kitchen-sat", "robin", "teen")
+    assert ProfileStore.load(profiles).roles["robin"] is Role.ADULT
+    live.set_voice_kind("kitchen-sat", "robin", "child")
+    assert ProfileStore.load(profiles).roles["robin"] is Role.CHILD

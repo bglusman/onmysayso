@@ -185,8 +185,8 @@ client                                   server
   The server grants no more than the household's settings grant that role (never high-harm capabilities), and takes
   `teen` and `child` limits from policy. A `voice-<name>-<hex>` account sent without `introduced_role` stays
   `unknown`. A later `speaker.identify` on the same open connection with a lower `introduced_role` or without it
-  drops rights immediately (including when `score` is below `identify_min_score` or the slot is demoted), and returns
-  `speaker.state` when the grant changed.
+  drops rights immediately (including when `score` is below `identify_min_score` or the slot is demoted). Every
+  `speaker.identify` is answered with `speaker.state`.
 - Conformance: a non-gateway device sending `speaker.identify` (with or without `introduced_role`) gets
   `error{bad_message}` without closing; a gateway device sending `introduced_role` for a configured account gets
   `speaker.state{unknown,identify_refused}`.
@@ -414,7 +414,7 @@ The server counts any other notify as delivered once the frame is sent: only hou
 {"type":"speaker.state","account":"@alice:example.org","state":"identified","reason":"identified"}
 ```
 
-Sent to gateway devices when an account slot changes state or an identification is refused. `state` is
+Sent to gateway devices in reply to every `speaker.identify` and when an account slot changes state. `state` is
 `identified | unknown`; `reason` is `identified | demoted | identify_refused`.
 
 ### `speaker.removed`

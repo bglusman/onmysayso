@@ -112,6 +112,11 @@ def _require_local_peer(response: Any) -> None:
 
 
 FULL_CAPS = access_for(Tier.ADULT, None).caps
+_ROLE_RANK: dict[str | None, int] = {None: 0, "child": 1, "teen": 2, "adult": 3}
+
+
+def _is_role_lowering(current_role: str | None, last_sent: str | None) -> bool:
+    return _ROLE_RANK.get(current_role, 0) < _ROLE_RANK.get(last_sent, 0)
 
 
 def _limit_for(access: TurnAccess) -> str | None:
@@ -733,16 +738,17 @@ class _CoreClient:
                     raise
 
             current_role = self._role_for() if self._role_for is not None else None
-            if self._demoted:
-                if check is not None and not check.mixed and check.score is not None and check.score >= self._cfg.reidentify_min_score:
-                    ok = await self._identify(
-                        score=check.score, method="voice", timeout_s=self._cfg.turn_timeout_s,
-                        introduced_role=current_role,
-                    )
-                    if not ok:
-                        return SPOKEN_ERRORS["not_identified"]
-            elif current_role != self._sent_introduced_role:
-                if check is not None and not check.mixed and check.score is not None and check.score >= self._cfg.reidentify_min_score:
+            strong_voice = (
+                check is not None
+                and not check.mixed
+                and check.score is not None
+                and check.score >= self._cfg.reidentify_min_score
+            )
+            role_changed = current_role != self._sent_introduced_role
+            if role_changed or (self._demoted and strong_voice):
+                lowering = _is_role_lowering(current_role, self._sent_introduced_role)
+                if strong_voice:
+                    assert check is not None and check.score is not None
                     ok = await self._identify(
                         score=check.score, method="voice", timeout_s=self._cfg.turn_timeout_s,
                         introduced_role=current_role,
@@ -753,7 +759,10 @@ class _CoreClient:
                         introduced_role=current_role,
                     )
                 if not ok:
-                    return SPOKEN_ERRORS["not_identified"]
+                    if lowering:
+                        self._sent_introduced_role = current_role
+                    else:
+                        return SPOKEN_ERRORS["not_identified"]
 
             ws = self._ws
             if ws is None or ws.closed:

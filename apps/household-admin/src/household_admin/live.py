@@ -142,12 +142,15 @@ class RealLive:
         return {i: {"state": "unknown", "says": "No news of it", "last_seen": last.get(i), "muted": None, "playing": "",
                     "version_state": "unknown", "version_says": "not known"} for i in ids}
 
-    def _voice_file(self, device_id: str) -> Path | None:
+    def _satellite_people(self, device_id: str) -> Any | None:
         text = self._ws.current().draft.satellites.get(device_id)
         try:
-            people = satellite_config(tomllib.loads(text)).people if text is not None else None
+            return satellite_config(tomllib.loads(text)).people if text is not None else None
         except ValueError:
             return None
+
+    def _voice_file(self, device_id: str) -> Path | None:
+        people = self._satellite_people(device_id)
         try:
             return people.profiles if people is not None and people.profiles.is_file() else None
         except PermissionError:
@@ -169,13 +172,15 @@ class RealLive:
         out: dict[str, dict[str, dict[str, Any]]] = {}
         for device_id in self._ws.current().draft.satellites:
             if (file := self._voice_file(device_id)) is not None:
+                people = self._satellite_people(device_id)
+                children = set(people.children) if people is not None else set()
                 try:
                     store = ProfileStore.load(file)
                     if store.introduced:
                         out[device_id] = {
                             name: {
                                 "account": meta.account,
-                                "role": store.roles[name].value,
+                                "role": "child" if name in children else store.roles[name].value,
                                 "by": meta.by,
                                 "day": meta.day,
                                 "at": meta.at,
@@ -250,13 +255,19 @@ class RealLive:
         if file is None:
             raise Refused("The voices of this satellite are kept on its own computer.", code="not_here",
                           hint=f"Ask a known adult to change {voice} there.")
+        people = self._satellite_people(device_id)
+        children = people.children if people is not None else ()
         with changing(file) as store:
             if voice not in store.roles:
                 raise not_found("saved voice of that name")
             if voice not in store.introduced:
                 raise Refused(f"{voice.title()} is configured in the household settings, not introduced by voice.",
                               code="bad_input", status=400)
-            store.roles[voice] = Role(role)
+            target_role = Role(role)
+            if voice in children and target_role is not Role.CHILD:
+                raise Refused(f"{voice.title()} is listed as a child in this satellite's settings.",
+                              code="bad_input", status=400)
+            store.roles[voice] = target_role
 
     def more_skills(self) -> tuple[Skill, ...]:
         return ()
