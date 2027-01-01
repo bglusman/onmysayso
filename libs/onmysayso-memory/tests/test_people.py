@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import threading
 import time
 
 import pytest
@@ -171,15 +172,32 @@ class SlowPeople(LocalPeopleMemory):
 
 
 def test_context_miss_over_budget_returns_empty_then_fills_the_cache(tmp_path):
-    slow = SlowPeople(LogMemory(tmp_path / "m.sqlite"), 0.2)
+    release = threading.Event()
+    entered = threading.Event()
+    timed_out: list[bool] = []
+
+    class GatedPeople(SlowPeople):
+        def context(self, person, utterance):
+            self.calls += 1
+            entered.set()
+            if not release.wait(5.0):
+                timed_out.append(True)
+            return f"ctx for {person} #{self.calls}"
+
+    slow = GatedPeople(LogMemory(tmp_path / "m.sqlite"), 0.0)
     f = ContextFetcher(slow, budget_s=0.02)
-    t0 = time.perf_counter()
-    assert f.get(ROBIN) == ""
-    assert time.perf_counter() - t0 < 0.15
-    time.sleep(0.3)
-    t0 = time.perf_counter()
-    assert f.get(ROBIN) == "ctx for robin #1"
-    assert time.perf_counter() - t0 < 0.01  # a cache hit costs nothing
+    try:
+        assert f.get(ROBIN) == ""
+        assert entered.wait(2.0)
+        assert not timed_out, "context miss waited for the blocked fetch"
+        release.set()
+        deadline = time.monotonic() + 2.0
+        while f.get(ROBIN) != "ctx for robin #1" and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert f.get(ROBIN) == "ctx for robin #1"
+        assert slow.calls == 1  # served from cache, never re-fetched
+    finally:
+        release.set()
 
 
 def test_context_stale_value_is_served_and_refreshed_in_the_background(tmp_path):

@@ -9,6 +9,8 @@ HERE = Path(__file__).parent
 sys.path.insert(0, str(HERE))
 # The end-to-end test runs the real core with the LiveKit agent's fixture (fake model and Home Assistant), not a copy of it.
 sys.path.insert(0, str(HERE.parents[1] / "livekit-agent" / "tests"))
+# test_scenes needs it too, but some tests import that module while running, which the leftover guard reports
+sys.path.insert(0, str(HERE.parents[2] / "core-py"))
 
 
 @pytest.hookimpl(tryfirst=True)

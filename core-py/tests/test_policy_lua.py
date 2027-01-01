@@ -54,7 +54,7 @@ from household.decisions import (  # noqa: E402
     decide,
 )
 from household.policy_engine import DECISION_NAMES, PolicyDispatcher, PolicyLimits, PolicySpec  # noqa: E402
-from household.policy_lua import LuaPolicyEngine  # noqa: E402
+from household.policy_lua import LuaPolicyEngine, script_time  # noqa: E402
 from onmysayso_programs.runner import run_program  # noqa: E402
 from onmysayso_voice.speakerid.access import Cap, DeviceProfile  # noqa: E402
 from household.authority import ProfileName  # noqa: E402
@@ -706,13 +706,13 @@ def test_nested_delegation_shares_deadline_and_step_budget(caplog: pytest.LogCap
         limits=PolicyLimits(timeout_ms=20, max_steps=5_000_000, max_delegate_depth=4),
     )
     caplog.clear()
-    t0 = time.monotonic()
+    t0 = script_time()
     with caplog.at_level(logging.WARNING, logger=pe.__name__):
         res_wall = d_wall.decide("memory_keep", mk_facts)
-    elapsed_ms = (time.monotonic() - t0) * 1000.0
+    cpu_ms = (script_time() - t0) * 1000.0
     assert res_wall.value == MemoryKeepOutcome(may_log=False, zone_refuses=True, write_request_log=False, append_memory=False)
-    assert elapsed_ms < 45.0, f"nested delegation outran shared deadline: {elapsed_ms:.1f}ms"
-    assert any("TimeoutError" in r.message for r in caplog.records)
+    assert cpu_ms < 45.0, f"nested delegation outran shared CPU deadline: {cpu_ms:.1f}ms"
+    assert any("TimeoutError" in r.message and "limit=cpu" in r.message for r in caplog.records)
 
     # 2. Deterministic clock: child timeout stops parent immediately after delegate returns.
     ticks = iter([0.0, 0.0, 0.0, 0.0, 0.0, 0.012, 0.012, 0.012])
@@ -817,11 +817,11 @@ def test_delegate_override_keeps_left_out_nullable_facts() -> None:
 ])
 def test_table_heavy_loop_holds_decision_deadline(source: str) -> None:
     d = _dispatcher(source, limits=PolicyLimits())
-    t0 = time.monotonic()
+    t0 = script_time()
     res = d.decide("hosted_allowed", _guest_facts())
-    elapsed_ms = (time.monotonic() - t0) * 1000.0
+    cpu_ms = (script_time() - t0) * 1000.0
     assert res.value == HostedAllowedOutcome(allowed=False)
-    assert elapsed_ms < 35.0, f"deadline overrun: {elapsed_ms:.1f}ms (limit 20ms)"
+    assert cpu_ms < 35.0, f"CPU deadline overrun: {cpu_ms:.1f}ms (limit 20ms)"
 
 
 @pytest.mark.parametrize("size", [255, 256, 300])

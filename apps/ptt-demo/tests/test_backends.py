@@ -191,3 +191,14 @@ def test_chatterbox_reference_is_encoded_once_at_load() -> None:
     kw = precondition("chatterbox", Cb(), tts_kwargs("chatterbox", exaggeration=0.7, reference="/r.wav"))
     assert kw["conds"] == ("conds", "/r.wav", 24000, 0.7) and "ref_audio" not in kw
     assert precondition("qwen3-tts-1.7b", None, {"ref_audio": "/r.wav"}) == {"ref_audio": "/r.wav"}
+
+
+def test_speaker_sink_write_before_start_raises_runtime_error(monkeypatch) -> None:
+    import sys
+    import types
+    from ptt_demo.backends import SpeakerSink
+
+    monkeypatch.setitem(sys.modules, "sounddevice", types.SimpleNamespace())
+    sink = SpeakerSink()
+    with pytest.raises(RuntimeError, match="not started"):
+        sink.write(np.zeros(4, dtype=np.float32))

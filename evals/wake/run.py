@@ -379,7 +379,7 @@ def _build_cutoffs_by_model(model_specs: Sequence[ModelSpec]) -> list[tuple[floa
 
 def _load_pymicro_wakeword() -> tuple[Any, Any]:
     try:
-        from pymicro_wakeword import MicroWakeWord, MicroWakeWordFeatures
+        from pymicro_wakeword import MicroWakeWord, MicroWakeWordFeatures  # pyright: ignore[reportMissingImports] - optional eval-only dependency
     except ImportError as exc:
         raise OptionalDependencyError(
             "pymicro_wakeword is not installed; install it separately to run evals.wake.run."

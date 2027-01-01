@@ -462,8 +462,12 @@ class _LLMProbe:
                     self.error = exc
                     raise
                 messages = [{"role": "system", "content": edited}, *messages[1:]]
-        had = cancel is not None and cancel.trace is not None
-        trace = cancel.trace if had else TurnTrace()
+        if cancel is not None and cancel.trace is not None:
+            had = True
+            trace = cancel.trace
+        else:
+            had = False
+            trace = TurnTrace()
         start_idx = len(trace.calls)
         if cancel is not None and not had:
             cancel.trace = trace
@@ -563,7 +567,8 @@ async def _run_case(
 ) -> dict[str, Any]:
     _validate_go_url(model_cfg)
     speaker = str(case.get("speaker") or "adult").lower()
-    settings = case.get("settings") if isinstance(case.get("settings"), dict) else {}
+    settings_raw = case.get("settings")
+    settings: dict[str, Any] = settings_raw if isinstance(settings_raw, dict) else {}
     ask_first, style = bool(case.get("ask_first", settings.get("ask_first", False))), str(case.get("style", settings.get("style", "")) or "")
     previous = [str(x) for x in (case.get("previous") or [])]
     require_go = _is_go_model(model_cfg)
@@ -590,6 +595,7 @@ async def _run_case(
         }
         cfg = build_household_config(parse_config(raw, environ=os.environ), skills=_build_fake_skills())
         brain, fake_ha, usage = cfg.brain, _FakeHA(), {}
+        assert brain is not None
         brain._ha = fake_ha
         if brain._home is not None:
             brain._home._ha = fake_ha

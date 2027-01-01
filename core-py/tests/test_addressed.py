@@ -9,6 +9,7 @@ import itertools
 import json
 import logging
 import sys
+import threading
 import time
 from pathlib import Path
 from types import SimpleNamespace
@@ -353,23 +354,39 @@ def test_log_mode_records_without_dropping_and_off_mode_skips_call(tmp_path: Pat
 
 def test_log_mode_judges_off_reply_path_and_still_records_verdict(tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:
     async def run() -> None:
-        noul_off = FakeNoulClient(0.01, delay_s=0.6)
-        b_off, _, d_off, c_off = _make_brain(tmp_path / "off", noul=noul_off, decisions={"router": "gemini-decision-2", "addressed": "off"})
-        await _identify(b_off, d_off, c_off)
-        t0 = time.perf_counter()
-        assert await _say(b_off, d_off, c_off, "pass the salt", turn_id="t0", turn_source="followup") == ["Sure, done."]
-        off_s = time.perf_counter() - t0
+        release = threading.Event()
+        entered = threading.Event()
+        returned = threading.Event()
+        timed_out: list[bool] = []
 
-        noul_log = FakeNoulClient(0.01, delay_s=0.6)
+        class _GatedNoul(FakeNoulClient):
+            def systemone(self, model: str, state: str, questions: dict[str, str]) -> tuple[dict[str, float], None, float]:
+                self.calls.append((model, json.loads(state), dict(questions)))
+                entered.set()
+                if not release.wait(5.0):
+                    timed_out.append(True)
+                returned.set()
+                return {"addressed": float(self.score)}, None, 1.0
+
+        noul_log = _GatedNoul(0.01)
         b_log, llm_log, d_log, c_log = _make_brain(tmp_path / "log", noul=noul_log, decisions={"router": "gemini-decision-2", "addressed": "log"})
         await _identify(b_log, d_log, c_log)
-        with caplog.at_level(logging.INFO, logger="core_py.brain"):
-            t1 = time.perf_counter()
-            out = await _say(b_log, d_log, c_log, "pass the salt", turn_id="t1", turn_source="followup")
-            log_s = time.perf_counter() - t1
-            assert out == ["Sure, done."] and len(llm_log.calls) == 1
-            assert log_s - off_s < 0.2, f"log mode added {log_s - off_s:.3f}s"
-            rec = _wait_addressed_record(caplog)
+        try:
+            with caplog.at_level(logging.INFO, logger="core_py.brain"):
+                t0 = time.monotonic()
+                out = await _say(b_log, d_log, c_log, "pass the salt", turn_id="t1", turn_source="followup")
+                elapsed = time.monotonic() - t0
+                # Reply must complete while the log-mode decision call is still blocked on release.
+                assert out == ["Sure, done."] and len(llm_log.calls) == 1
+                assert elapsed < 0.5, f"log mode blocked reply for {elapsed:.2f}s"
+                assert not returned.is_set(), "log mode blocked waiting for the decision call"
+                assert entered.wait(2.0), "log-mode decision call never started"
+                assert not returned.is_set(), "log mode completed the decision call before release"
+                release.set()
+                rec = _wait_addressed_record(caplog)
+        finally:
+            release.set()
+        assert not timed_out
         assert len(noul_log.calls) == 1
         assert rec["addressed"] == {"p": 0.01, "src": "followup", "mode": "log", "ignored": False, "would_ignore": True}
 

@@ -270,7 +270,8 @@ def add_emphasis(asst: Assistant, a: argparse.Namespace) -> None:
     asst.c.emph_log = Path.home() / "onmysayso-data" / "runs" / "ptt" / "emphasis.jsonl" if known else None
     if asst.c.emph_log is not None:
         asst.c.emph_log.parent.mkdir(parents=True, exist_ok=True)
-    st = {k: asst.c.calibration.state(k) for k in ("timer", "recipe", "light", "weather")} if known else "guest"
+    st = ({k: asst.c.calibration.state(k) for k in ("timer", "recipe", "light", "weather")}
+          if known and asst.c.calibration is not None else "guest")
     print(f"emphasis: shadow {a.emphasis} user={asst.c.user if known else 'guest'} calibration={st}", flush=True)
 
 
@@ -337,6 +338,7 @@ def run_mic(asst: Assistant, a: argparse.Namespace) -> None:
 
     def stop() -> np.ndarray:
         nonlocal stream
+        assert stream is not None
         stream.stop()
         stream.close()
         stream = None

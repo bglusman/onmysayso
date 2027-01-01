@@ -520,11 +520,13 @@ def _collect_set_diffs(old_hh: dict[str, Any], new_hh: dict[str, Any]) -> tuple[
             lines.append(f"household.{pname}: added {_ascii(word)}")
         out[path] = lines
 
-    old_gw = old_hh.get("gateway") if isinstance(old_hh.get("gateway"), dict) else {}
-    new_gw = new_hh.get("gateway") if isinstance(new_hh.get("gateway"), dict) else {}
+    old_gw_raw = old_hh.get("gateway")
+    new_gw_raw = new_hh.get("gateway")
+    old_gw: dict[str, Any] = old_gw_raw if isinstance(old_gw_raw, dict) else {}
+    new_gw: dict[str, Any] = new_gw_raw if isinstance(new_gw_raw, dict) else {}
     old_def = old_gw.get("attested_adult_caps", "all_but_high_harm")
     new_def = new_gw.get("attested_adult_caps", "all_but_high_harm")
-    if isinstance(old_hh.get("gateway"), dict) and isinstance(new_hh.get("gateway"), dict) and ("attested_adult_caps" in old_gw or "attested_adult_caps" in new_gw):
+    if isinstance(old_gw_raw, dict) and isinstance(new_gw_raw, dict) and ("attested_adult_caps" in old_gw or "attested_adult_caps" in new_gw):
         oset = _expand_caps(old_gw.get("attested_adult_caps"), "adult")
         nset = _expand_caps(new_gw.get("attested_adult_caps"), "adult")
         if oset is not None and nset is not None and (oset != nset or old_gw.get("attested_adult_caps") == new_gw.get("attested_adult_caps")):

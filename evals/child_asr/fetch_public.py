@@ -52,6 +52,7 @@ def fetch_ocean(directory: Path) -> list[dict[str, str]]:
             "dataset": "mispeech/speechocean762", "config": "default", "split": "test",
             "offset": offset, "length": 100,
         })
+        assert isinstance(page, dict)
         for entry in page["rows"]:
             item = entry["row"]
             age = item.get("age")

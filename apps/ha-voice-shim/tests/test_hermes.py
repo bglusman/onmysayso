@@ -66,14 +66,15 @@ def test_the_longest_prefix_wins():
 def test_a_saturated_pool_fails_at_once_instead_of_queueing():
     gate = threading.Event()
     b = HermesBackend(lambda q: gate.wait(5) and "late", timeout=0.05)
-    for _ in range(4):
-        with pytest.raises(TimeoutError):
-            b.answer("hang")
-    t0 = time.perf_counter()
-    with pytest.raises(Exception, match="busy"):
-        b.answer("fifth")
-    assert time.perf_counter() - t0 < 0.04
-    gate.set()
+    try:
+        for _ in range(4):
+            with pytest.raises(TimeoutError):
+                b.answer("hang")
+        # If the pool queued instead of rejecting, this would block on gate and return "late" or TimeoutError.
+        with pytest.raises(Exception, match="busy"):
+            b.answer("fifth")
+    finally:
+        gate.set()
 
 
 def test_owner_configured_prefixes_and_defaults():
@@ -175,11 +176,29 @@ def test_hermes_failure_falls_back_to_the_local_model_with_a_spoken_notice(make_
 
 
 def test_the_deadline_bounds_the_whole_turn(make_fast, kit):
+    gate = threading.Event()
+    entered = threading.Event()
+    returned = threading.Event()
+
+    def slow(_q: str) -> str:
+        entered.set()
+        gate.wait(5.0)
+        returned.set()
+        return "late"
+
     fp = make_fast(kit.FakeRouter(None))
-    h = hermes_says("late", delay=2.0, timeout=0.1)
-    t0 = time.perf_counter()
-    chat(kit.user("ask Hermes anything"), llm_says("local"), "Q", fp, h)
-    assert time.perf_counter() - t0 < 1.0
+    h = HermesBackend(slow, timeout=0.1)
+    t0 = time.monotonic()
+    try:
+        out = chat(kit.user("ask Hermes anything"), llm_says("local"), "Q", fp, h)
+        elapsed = time.monotonic() - t0
+        assert entered.is_set(), "Hermes backend was never called"
+        assert not returned.is_set(), "turn waited for the blocked Hermes backend"
+        assert elapsed < 0.5, f"turn took {elapsed:.2f}s (deadline=0.1s)"
+        assert kit.rows(fp)[0]["hermes_error"] == "TimeoutError"
+        assert NOTICE in say(out) and "local" in say(out)
+    finally:
+        gate.set()
 
 
 def test_fall_back_notice_when_the_local_model_also_fails(make_fast, kit):
