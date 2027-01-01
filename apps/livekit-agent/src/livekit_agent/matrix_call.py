@@ -327,7 +327,8 @@ class CallSession:
         try:
             transport = self._transport = LiveKitTransport(room, self._ids.resolve, agent_identity=self._cfg.agent_name,
                                                            playback_rate=self._cfg.tts_sample_rate, **self._transport_kwargs)
-            core_task = asyncio.create_task(self._build_core(self._cfg, room=self._room).run(transport))
+            core = self._build_core(self._cfg, room=self._room)
+            core_task = asyncio.create_task(core.run(transport))
             await publisher.start()  # visible in the call only once we can hear and speak
             self.joined = True
             log.info("joined the call in %s", self._room)

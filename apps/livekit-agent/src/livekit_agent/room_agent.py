@@ -25,7 +25,7 @@ from onmysayso_client.settings import ConfigError, secret
 from livekit_agent.brain import ShimBrain
 from livekit_agent.config import Config, load_config, wake_word_status_line
 from livekit_agent.encryption import encryption_for
-from livekit_agent.lk_transport import CallStream, LiveKitTransport, directory_resolver
+from livekit_agent.lk_transport import LiveKitTransport, directory_resolver
 from livekit_agent.silero_gate import SileroVoice
 from livekit_agent.wyoming_stt import WyomingSTT
 from livekit_agent.wyoming_tts import WyomingTTS
@@ -171,12 +171,6 @@ def build_core(cfg: Config, environ: Mapping[str, str] | None = None, *, room: s
                      barge_pause=cfg.barge_in_pause)
 
 
-def play_in_call(core: VoiceCore, transport: LiveKitTransport, rate: int) -> None:
-    """A book the core plays "here" sounds in this call."""
-    if callable(set_sink := getattr(core._brain, "set_stream_sink", None)):  # the shim brain has none
-        set_sink(CallStream(transport, rate))
-
-
 # Module level, not a closure: job processes are spawned and the entrypoint must be importable by name.
 server = AgentServer()
 
@@ -197,7 +191,6 @@ async def entrypoint(ctx: JobContext) -> None:
         transport = LiveKitTransport(ctx.room, directory_resolver(cfg.participants), agent_identity=ctx.room.local_participant.identity,
                                      playback_rate=cfg.tts_sample_rate)
         core = build_core(cfg, room=room)
-        play_in_call(core, transport, cfg.tts_sample_rate)
         await core.run(transport)
         return
     session = build_session(cfg, silero.VAD.load())

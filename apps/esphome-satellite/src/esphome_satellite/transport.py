@@ -17,7 +17,9 @@ import logging
 import time
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
 
-from onmysayso_voice.transport import BargeIn, PlaybackPolicy, Speaker, SpeakerStream, Transport, VoiceActivity, WakeGate
+from onmysayso_voice.transport import (
+    BargeIn, PlaybackPolicy, Speaker, SpeakerStream, StreamUrlAdapter, Transport, TransportCapabilities, VoiceActivity, WakeGate,
+)
 from onmysayso_voice.transport.segment import FRAME_BYTES
 from esphome_satellite.audio_server import AudioServer, Clip
 from esphome_satellite.device import Device, Ev
@@ -115,6 +117,25 @@ class EspTransport(Transport):
         if self._pressed:
             return TurnSource.BUTTON
         return TurnSource.WAKE if self._asked else TurnSource.FOLLOWUP
+
+    def capabilities(self) -> TransportCapabilities:
+        if not callable(getattr(self.device, "play_media_url", None)):
+            return TransportCapabilities()
+
+        def play(_sid: str, url: str, _kind: str, _title: str, _seek: float | None, vol: int | None) -> None:
+            if vol is not None and callable(ctrl := getattr(self.device, "control_media", None)):
+                ctrl("volume", vol)
+            self.device.play_media_url(url)
+
+        def control(_sid: str, action: str, vol: int | None) -> None:
+            if callable(ctrl := getattr(self.device, "control_media", None)):
+                ctrl(action, vol)
+
+        def bind_state(cb: Callable[[str], None] | None) -> None:
+            if hasattr(self.device, "on_media"):
+                self.device.on_media = cb if cb is not None else (lambda _state: None)
+
+        return TransportCapabilities(stream=StreamUrlAdapter(play=play, control=control, bind_state=bind_state))
 
     # -- Transport ---------------------------------------------------------------------------------------------------------
     async def join(self) -> None:

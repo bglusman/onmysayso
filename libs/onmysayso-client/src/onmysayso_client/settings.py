@@ -23,6 +23,9 @@ class Endpoint:
     port: int
 
 
+KNOWN_CAPABILITIES = ("stream",)
+
+
 @dataclass(frozen=True)
 class CoreConfig:
     url: str                         # wss:// URL of core-py, or ws:// on the house network (no query string)
@@ -37,6 +40,7 @@ class CoreConfig:
     voice_profiles: str | None = None
     heartbeat_s: float | None = None  # ping an idle connection this often, so a dead tunnel is noticed (None: never)
     stream_url: str | None = None  # reachable HTTP(S) base URL devices use to fetch /stream/<token> when url is loopback
+    disable_capabilities: tuple[str, ...] = ()  # declared transport capabilities withheld from hello and unwired
 
 
 def secret(env_name: str | None, environ: Mapping[str, str] | None = None) -> str | None:
@@ -87,7 +91,7 @@ VOICE_CHECKS = ("off", "windows")
 _CORE_KEYS = frozenset({
     "url", "device_id", "token_env", "connect_timeout_s", "turn_timeout_s",
     "reidentify_min_score", "voice_check", "voice_labels", "voice_model", "voice_profiles",
-    "stream_url",
+    "stream_url", "disable_capabilities",
 })
 
 
@@ -175,6 +179,23 @@ def core_section(raw: dict[str, Any], errors: list[str]) -> CoreConfig | None:
                 errors.append("[core] stream_url must not be a loopback address (devices cannot reach 127.0.0.1 or localhost)")
             else:
                 stream_url = su.rstrip("/")
+    disable_capabilities: list[str] = []
+    if "disable_capabilities" in sec and sec["disable_capabilities"] is not None:
+        raw_dis = sec["disable_capabilities"]
+        if not isinstance(raw_dis, list) or not all(isinstance(x, str) and x.strip() for x in raw_dis):
+            errors.append("[core] disable_capabilities must be a list of capability names")
+        else:
+            seen_dis: set[str] = set()
+            for item in raw_dis:
+                name = item.strip().lower()
+                if name not in KNOWN_CAPABILITIES:
+                    errors.append(
+                        f"[core] disable_capabilities contains unknown capability {item!r} "
+                        f"(known: {', '.join(KNOWN_CAPABILITIES)})"
+                    )
+                elif name not in seen_dis:
+                    seen_dis.add(name)
+                    disable_capabilities.append(name)
     return CoreConfig(
         url=url,
         device_id=device_id,
@@ -187,6 +208,7 @@ def core_section(raw: dict[str, Any], errors: list[str]) -> CoreConfig | None:
         voice_model=voice_model if isinstance(voice_model, str) else None,
         voice_profiles=voice_profiles if isinstance(voice_profiles, str) else None,
         stream_url=stream_url,
+        disable_capabilities=tuple(disable_capabilities),
     )
 
 

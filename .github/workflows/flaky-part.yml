@@ -22,7 +22,7 @@ env:
 jobs:
   run:
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -69,9 +69,9 @@ jobs:
           fi
           if python3 -c 'import json, sys; p = json.load(open(sys.argv[1])); sys.exit(0 if p.get("expected_nodeids") and not p.get("errors") else 1)' "$PLAN_FILE"; then
             uv sync --locked --quiet
-            (cd "$code_dir" && PYTHONPATH="$code_dir" "$GITHUB_WORKSPACE/.venv/bin/python" -m checks.flaky part "$PART" --plan "$PLAN_FILE" --out "$OUT_FILE" --root "$GITHUB_WORKSPACE" --budget 300)
+            (cd "$code_dir" && PYTHONPATH="$code_dir" "$GITHUB_WORKSPACE/.venv/bin/python" -m checks.flaky part "$PART" --plan "$PLAN_FILE" --out "$OUT_FILE" --root "$GITHUB_WORKSPACE" --budget 900)
           else
-            (cd "$code_dir" && PYTHONPATH="$code_dir" python3 -m checks.flaky part "$PART" --plan "$PLAN_FILE" --out "$OUT_FILE" --root "$GITHUB_WORKSPACE" --budget 300)
+            (cd "$code_dir" && PYTHONPATH="$code_dir" python3 -m checks.flaky part "$PART" --plan "$PLAN_FILE" --out "$OUT_FILE" --root "$GITHUB_WORKSPACE" --budget 900)
           fi
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()

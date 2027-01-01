@@ -20,3 +20,12 @@ def test_longer_pause_waits_cut_fewer_sentences_and_report_added_wait() -> None:
 
     text = format_report(report)
     assert "0.6s" in text and "0.9s" in text and "1.2s" in text and "+   600 ms" in text
+
+
+def test_long_wait_outlasts_the_clip_tail() -> None:
+    # The default 1.8 s tail ends before the room's maximum wait.
+    sample = default_corpus()[0]
+    report = evaluate_clips([(sample.name, sample.category, synthesize(sample, seed=0), 1)], (3.0,))
+    row = report["results"]["3.0s"]
+    assert row["total_utterances"] == 1
+    assert row["mean_uncut_end_silence_ms"] == row["effective_hang_ms"] == 3000
