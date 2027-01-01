@@ -34,7 +34,7 @@ from onmysayso_protocol import messages as proto_m
 from onmysayso_tools.announce import external_input
 from onmysayso_tools.audiobookshelf import AbsBook, AbsClient, AbsError
 from onmysayso_tools.ha import PLAYER_FREE, AllowlistError, HaClient, HaError
-from onmysayso_tools.music_kinds import kind_asked, kind_words
+from onmysayso_tools.music_kinds import kind_asked, kind_words, may_be_a_title
 from onmysayso_tools.outcome import Changed, Failed, Heard, Looked, Malformed, Unsure, Untried
 from onmysayso_tools.spotify import Found, SpotifyClient, SpotifyError, key, matches_name, music_name, words
 from onmysayso_tools.stream_proxy import STOP_REPORT_GRACE_S, IterableStreamSource, StreamChunkSource, StreamGrant, StreamRegistry
@@ -514,8 +514,9 @@ def _ma_pick(results: Mapping[str, list[dict[str, Any]]], query: str, mtype: str
                 return difflib.SequenceMatcher(None, run, "".join(key(h.found.name).split())).ratio()
 
             people = [h for h in hits if h.kind == "artist" and (source <= h.title or nearness(h) >= _ALIKE)]
-            # Somebody called that comes before a better-known one whose name only contains it.
-            people.sort(key=lambda h: (nearness(h) < _ALIKE, -backing(h), -nearness(h), h.rank))
+            # Somebody called that comes before one whose name only contains it, unless that one is far better known.
+            most = max(map(backing, people), default=0)
+            people.sort(key=lambda h: (nearness(h) < _ALIKE or 2 * backing(h) < most, -backing(h), -nearness(h), h.rank))
             known = [h for h in people if backing(h)]  # an unknown artist called "Frozen" does not sing the songs of the film
             if known and not wanted & _ALBUM_WORDS:
                 return known[0].found
@@ -1548,10 +1549,12 @@ class MediaTool:
         if named_book and not books:
             return REFUSED_BOOK if self.config.audiobooks and self.abs is not None else NO_BOOKS
         # "Play some jazz" asks for a kind of music: a playlist or a station, not a song or a book that is called "Jazz".
-        style = "" if origin or asked_book else kind_asked(query, said)
+        searches = self.config.music_backend in ("spotify", "music_assistant")  # Plex takes the words as they are
+        style = kind_asked(query, said) if searches and not (origin or asked_book) else ""
+        doubtful = bool(style) and may_be_a_title(query)  # "My House": a song of exactly that name comes first
         hits: list[AbsBook] = []
         ebook_hits: list[Any] = []
-        if style and not about_books:
+        if style and not (about_books or doubtful):
             books = has_ebooks = False
         if books and (asked_book or by_author or not asked_music):
             hits = self._books_called(query, loose=asked_book or about_books)
@@ -1590,9 +1593,16 @@ class MediaTool:
             if (name := music_name(style or query)) is None:
                 return Malformed("error: query must be just the name of an artist, album, song or playlist")
             try:
-                found = self.spotify.find(name, "playlist" if style else mtype)
-                if style and found is not None and not _of_kind(style, found.name):
-                    found = None
+                if doubtful and (titled_as := music_name(query)) is not None:
+                    found = self.spotify.find(titled_as, mtype)
+                    if found is not None and found.exact and words(found.name) == words(query):
+                        style = ""
+                    else:
+                        found = None
+                if found is None:
+                    found = self.spotify.find(name, "playlist" if style else mtype)
+                    if style and found is not None and not _of_kind(style, found.name):
+                        found = None
             except SpotifyError as e:
                 if not (hits or ebook_hits):
                     raise
@@ -1621,6 +1631,8 @@ class MediaTool:
                 if entry_id is None:
                     problem = Untried(f"error: the {room} speaker is not a Music Assistant player.",
                                       f"the {room} speaker is not a Music Assistant player")
+                elif doubtful and (found := self._ma_titled(entry_id, query, mtype)) is not None:
+                    style = ""
                 elif style:
                     found, titled = self._ma_find_kind(entry_id, style, mtype)
                     if found is None and not (hits or ebook_hits):
@@ -1648,7 +1660,7 @@ class MediaTool:
                                among="Music Assistant has nothing for {n} of those", name=query,
                                named=f"Music Assistant has nothing called {query}")
         # Part of a book's title, and no music of that very name: the book is offered, never another song started.
-        if (not (problem or hits or ebook_hits or origin or style) and books and not asked_music
+        if (searches and not (problem or hits or ebook_hits or origin or style) and books and not asked_music
                 and len(_title_key(query).split()) > 1 and (found is None or not found.exact)
                 and (near := self._books_called(query, loose=True))):
             if len(near) > 1:
@@ -1738,6 +1750,14 @@ class MediaTool:
                     if song:  # chosen among all of them: a well-known band of that name stays the band
                         found = _ma_pick({**results, "tracks": [*(results.get("tracks") or ()), *song]}, query, mtype, origin, known_for=known_for)
         return found, nearest
+
+    def _ma_titled(self, entry_id: str, query: str, mtype: str | None) -> Found | None:
+        """Something called exactly these words, "the" and "my" included."""
+        if (name := _ma_name(query)) is None:
+            return None
+        results = self.ha.music_assistant_search(entry_id, name, media_type=mtype, limit=10)
+        same = {k: [i for i in v if words(str(i.get("name") or "")) == words(query)] for k, v in results.items()}
+        return _ma_pick(same, query, mtype)
 
     def _ma_find_kind(self, entry_id: str, style: str, mtype: str | None) -> tuple[Found | None, Found | None]:
         """A playlist or station of that kind; or, when there is none, a song or album of that very name, to ask about."""
