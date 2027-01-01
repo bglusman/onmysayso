@@ -198,7 +198,7 @@ def expect_reply_to(c: Conn, msg: dict) -> None:
         err = c.recv(timeout=5)
         assert isinstance(err, dict) and err["type"] == "error" and err["code"] == "bad_message" and not err["fatal"], err
         assert err.get("turn_id") == tid, err
-    elif kind[0] in ("speaker.identify", "speaker.check", "listen.start", "listen.end", "notify.state"):  # gateway-only: a plain device gets what an unknown type gets
+    elif kind[0] in ("speaker.identify", "speaker.check", "speaker.remove", "listen.start", "listen.end", "notify.state"):  # gateway-only: a plain device gets what an unknown type gets
         err = c.recv(timeout=5)
         assert isinstance(err, dict) and err["type"] == "error" and err["code"] == "bad_message" and not err["fatal"], err
     elif kind[0] == "stream.state":  # about a stream this connection was never given: ignored, and the connection stays open

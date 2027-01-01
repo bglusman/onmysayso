@@ -130,3 +130,45 @@ def test_mic_level_log_reports_observed_audio_duration_not_idle_gap_and_counts_z
         assert "2.0 s of audio" in msg and "3600" not in msg
         meter.feed(struct.pack("<h", 1))
         assert meter.zero_samples == 0
+
+
+def test_saved_speakers_args_and_ceiling_picker_expose_persisted_introduced_roles(tmp_path):
+    import numpy as np
+
+    from onmysayso_client.hearing import CeilingPicker, TurnSource
+    from onmysayso_client.people import People, people_speakers, saved_speakers_args
+    from onmysayso_voice.speakerid.policy import ProfileStore, Role
+
+    profiles = tmp_path / "voices.npz"
+    store = ProfileStore()
+    store.enroll("alex", Role.ADULT, [np.array([1.0, 0.0, 0.0, 0.0])])
+    store.enroll("robin", Role.TEEN, [np.array([0.0, 1.0, 0.0, 0.0])])
+    store.mark_introduced("robin", by="alex", day="2026-12-01", at=1.0, account="voice-robin-11223344")
+    # Colliding introduced entry with configured name must be ignored.
+    store.enroll("pat", Role.ADULT, [np.array([0.0, 0.0, 1.0, 0.0])])
+    store.mark_introduced("pat", by="alex", day="2026-12-01", at=2.0, account="voice-pat-55667788")
+    store.save(profiles)
+
+    people = People(
+        profiles=profiles,
+        model="campplus",
+        accounts={"alex": "room-alex"},
+        newcomers={"pat": "room-pat"},
+        unknown="room-unknown",
+        threshold=0.5,
+        margin=0.05,
+        keep_s=30.0,
+    )
+    roles, introduced = saved_speakers_args(people)
+    assert introduced == {"robin": "voice-robin-11223344"}
+    speakers = {s.identity: s.ceiling for s in people_speakers(people, Tier.RESTRICTED, ("room-unknown",), roles, introduced=introduced)}
+    assert speakers["voice-robin-11223344"] is Tier.TEEN
+    assert "voice-pat-55667788" not in speakers
+
+    # CeilingPicker.introduced_role_for loads persisted roles even before the first pick().
+    class _NoopPicker:
+        async def pick(self, pcm: bytes) -> str:
+            return "room-unknown"
+
+    cp = CeilingPicker(_NoopPicker(), people, private=False, unknown_ceiling=Tier.RESTRICTED, turn_source=lambda: TurnSource.FOLLOWUP)
+    assert cp.introduced_role_for("voice-robin-11223344") == "teen"

@@ -101,18 +101,20 @@ class Config:
         """Who this microphone stands for. The core's own device entry is the other half of the limit; this side only lowers."""
         return Speaker(self.account, Tier.ADULT if self.kind is RoomKind.PRIVATE else Tier.RESTRICTED)
 
-    def speakers(self, roles: Mapping[str, Role] | None = None) -> list[Speaker]:
+    def speakers(self, roles: Mapping[str, Role] | None = None,
+                 introduced: Mapping[str, str] | None = None) -> list[Speaker]:
         """Who this microphone can stand for, first the default one. The core's own device entry is the other half of the
         limit; this side only lowers."""
         if self.people is None:
             return [self.speaker()]
-        return people_speakers(self.people, self.unknown_ceiling, (self.account,), roles)
+        return people_speakers(self.people, self.unknown_ceiling, (self.account,), roles, introduced=introduced)
 
-    def ceiling(self, account: str, roles: Mapping[str, Role] | None, *, recognized: bool) -> Tier:
+    def ceiling(self, account: str, roles: Mapping[str, Role] | None, *, recognized: bool,
+                introduced: Mapping[str, str] | None = None) -> Tier:
         """What a turn on ``account`` may do where voices are told apart. ``recognized``: whether this turn's voice was taken to be
         somebody's. A voice that was not gets ``unknown_ceiling``, also on an account that is somebody's."""
         assert self.people is not None
-        return voice_ceiling(self.people, self.unknown_ceiling, account, roles, recognized=recognized)
+        return voice_ceiling(self.people, self.unknown_ceiling, account, roles, recognized=recognized, introduced=introduced)
 
     def who_line(self) -> str:
         if self.people is not None:
