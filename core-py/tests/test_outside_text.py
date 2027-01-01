@@ -9,6 +9,7 @@ import json
 import socket
 import sqlite3
 import sys
+import threading
 from collections.abc import Callable, Iterator
 from contextlib import closing
 from pathlib import Path
@@ -20,15 +21,16 @@ import pytest
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import call_rig as rig
+from household.action_facts import TurnFacts
 from household.authority import TOOL_CAP, dispatch_skill, dispatch_tool, offered_tools
 from household.policy import decide_turn
-from household.programs import CoreHostTools, TurnPrograms
+from household.programs import BackgroundPrograms, CoreHostTools, GoesOn, TurnPrograms
 from household.skill_spec import Skill, SkillRegistry, SkillResult, SkillStatus
 from onmysayso_memory.memory import Event, LogMemory, MemoryPolicy
 from onmysayso_programs.registry import ActiveProgramRegistry
 from onmysayso_programs.types import ProgramLimits
 from onmysayso_tools import tools
-from onmysayso_tools.outcome import Changed, Failed, Looked
+from onmysayso_tools.outcome import Changed, Closed, Failed, Looked
 from onmysayso_tools.outside import TurnOutside, as_data, plain
 from onmysayso_tools.recipes import RecipeTool
 from onmysayso_tools.tools import ToolContext
@@ -79,7 +81,8 @@ def tried(monkeypatch: pytest.MonkeyPatch) -> Iterator[list[Any]]:
     assert attempts == [], "a test tried to reach the network"
 
 
-def test_the_guard_refuses_what_is_not_this_machine(tried: list[Any]) -> None:
+def test_the_guard_refuses_what_is_not_this_machine(tried: list[Any], monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("BRAVE_API_KEY", raising=False)
     with pytest.raises(OSError, match="no network in tests"):
         socket.create_connection(("203.0.113.7", 80), timeout=1)
     with pytest.raises(OSError, match="no network in tests"):
@@ -90,6 +93,10 @@ def test_the_guard_refuses_what_is_not_this_machine(tried: list[Any]) -> None:
 
 
 # ------------------------------------------------------------------------------------------- one turn
+
+def test_a_search_key_in_the_shell_changes_nothing_here(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("BRAVE_API_KEY", "made-up")
+    assert RESULT in call(context(tmp_path, Web(monkeypatch)), "web_search", query="soup")
 
 
 class _Resp(io.BytesIO):
@@ -104,6 +111,7 @@ class Web:
         self.asked: list[str] = []
         self.page = PAGEWORDS
         monkeypatch.setattr(tools, "guarded_get", self._get)
+        monkeypatch.delenv("BRAVE_API_KEY", raising=False)  # with one the search asks another service, in another format
 
     def _get(self, url: str, _ctx: Any, timeout: float = 10.0) -> tuple[bytes, str]:
         self.opened.append(url)
@@ -190,6 +198,13 @@ def test_a_search_result_can_be_opened_and_no_address_the_model_wrote(tmp_path: 
     ("read https://said.example.org/news.", SAID, SAID),
     ("read Said.example.org please", "https://www.said.example.org/", "https://Said.example.org"),
     ("read said dot example dot org slash news", SAID, SAID),
+    ("read https://said.example.org/Soup_(food)", "https://said.example.org/Soup_(food)", "https://said.example.org/Soup_(food)"),
+    ("read https://said.example.org/Soup_(food).", "https://said.example.org/Soup_%28food%29", "https://said.example.org/Soup_(food)"),
+    ("read it (https://said.example.org/news).", SAID, SAID),
+    ("read https://said.example.org/gran's-soup", "https://said.example.org/gran's-soup", "https://said.example.org/gran's-soup"),
+    ("read 'https://said.example.org/news'", SAID, SAID),
+    ("read Said.example.org/News", SAID, "https://Said.example.org/News"),
+    ("read said.example.org/crème", "https://said.example.org/cr%C3%A8me", "https://said.example.org/cr%C3%A8me"),
     ("read said.example.org", "https://said.example.org/news", None),
     ("read the news", SAID, None),
 ])
@@ -207,6 +222,13 @@ def test_nothing_goes_to_the_web_once_the_memory_was_read(tmp_path: Path, web: W
     assert web.asked == web.opened == []
     assert not {t.name for t in offered_tools(decision=ADULT, recipes=ctx.assistant.recipes, outside=ctx.outside)} & set(READS)
     assert call(ctx, "home_assistant", request="lights on") == "done", "only the web is closed"
+
+
+def test_a_memory_search_that_found_nothing_leaves_the_web_open(tmp_path: Path, web: Web) -> None:
+    ctx = context(tmp_path, web)
+    assert "Nothing relevant" in call(ctx, "memory_search", query="zebra")
+    ctx.outside.next_step()
+    assert "data from outside" in call(ctx, "web_search", query="soup")
 
 
 def test_an_mcp_tool_is_closed_too(tmp_path: Path, web: Web) -> None:
@@ -245,7 +267,53 @@ def test_what_a_program_prints_of_a_page_is_marked_as_data(tmp_path: Path, web: 
     ctx = context(tmp_path, web, said=f"look at {SAID}", programs=programs)
     out = call(ctx, "run_program", code=f'local r = call("fetch_url", {{url = "{SAID}"}})\nprint(r){end}')
     assert isinstance(out, kind) and PAGEWORDS in out and "data from outside" in out and web.opened == [SAID]
+    ctx.outside.next_step()
     assert isinstance(call(ctx, "home_assistant", request="unlock the door"), Failed) and ctx.assistant.home.ran == []
+
+
+def test_a_program_that_goes_on_is_not_closed_by_what_others_read(tmp_path: Path, web: Web) -> None:
+    """ "Turn the lights off in five minutes and tell me the news": both calls in one step."""
+    asleep, wake, over = threading.Event(), threading.Event(), threading.Event()
+
+    def wait(_event: threading.Event, _seconds: float) -> bool:
+        asleep.set()
+        wake.wait(10)
+        return False
+
+    limits = ProgramLimits(max_sleep_s=600, max_runtime_s=3600)
+    background = BackgroundPrograms(limits=limits, per_person=2, tell=lambda *_a: None, on_change=lambda job: over.set() if job not in background._jobs else None)
+    programs = TurnPrograms(limits, registry=ActiveProgramRegistry(), key="k", wait_fn=wait, turn_s=20)
+    ctx = context(tmp_path, web, programs=programs)
+    home = ctx.assistant.home
+    home.about_locks = lambda _text: False
+    programs.goes_on = GoesOn(background, "Alice", "s1", "d", "", lambda: SimpleNamespace(home=home), lambda: ADULT)
+    started = call(ctx, "run_program", code='sleep(300)\ncall("home_assistant", {request = "lights off"})\ncall("home_assistant", {request = "fan off"})')
+    try:
+        assert isinstance(started, Changed) and asleep.wait(10)
+        call(ctx, "web_search", query="news")
+        ctx.outside.next_step()
+        assert isinstance(call(ctx, "home_assistant", request="unlock the door"), Failed), "the turn itself is closed"
+    finally:
+        wake.set()
+    assert over.wait(10) and home.ran == [{"request": "lights off"}, {"request": "fan off"}]
+
+
+def test_a_program_written_beside_a_search_is_not_closed_by_it_but_closes_the_turn_by_its_own(tmp_path: Path, web: Web) -> None:
+    programs = TurnPrograms(ProgramLimits(), registry=ActiveProgramRegistry(), key="k")
+    ctx = context(tmp_path, web, said=f"look at {SAID}", programs=programs)
+    call(ctx, "web_search", query="soup")
+    lights = 'print(call("home_assistant", {request = "lights off"}))\nprint(call("home_assistant", {request = "fan off"}))'
+    out = call(ctx, "run_program", code=lights)
+    assert len(ctx.assistant.home.ran) == 2 and "data from outside" not in out
+    other = context(tmp_path, web, said=f"look at {SAID}", programs=programs)
+    call(other, "run_program", code=f'call("fetch_url", {{url = "{SAID}"}})')
+    assert call(other, "home_assistant", request="lights on") == "done", "written in the same step"
+    other.outside.next_step()
+    assert isinstance(call(other, "home_assistant", request="lights on"), Failed)
+    third = context(tmp_path, web, programs=programs)
+    call(third, "run_program", code='print(call("memory_search", {query = "gate code"}))')
+    third.outside.next_step()
+    assert call(third, "web_search", query="blue").startswith("refused")
 
 
 def skill(name: str, **more: Any) -> Skill:
@@ -263,7 +331,7 @@ def test_skills_are_closed_like_tools(tmp_path: Path, web: Web) -> None:
     assert dispatch_skill(lamp, {}, ctx, decision=ADULT).status is SkillStatus.OK
     assert dispatch_skill(news, {}, ctx, decision=ADULT).status is SkillStatus.REFUSED and call(ctx, "news").startswith("refused")
     other = context(tmp_path, web, skills=ctx.assistant.skills)
-    call(other, "news")  # what a skill brings from outside is outside text as well
+    dispatch_skill(news, {}, other, decision=ADULT)  # as the router calls it; what a skill brings from outside is outside text as well
     other.outside.next_step()
     assert dispatch_skill(lamp, {}, other, decision=ADULT).status is SkillStatus.REFUSED and isinstance(call(other, "lamp"), Failed)
     assert not {"lamp", "news"} & {t.name for t in offered_tools(decision=ADULT, outside=other.outside, skills=ctx.assistant.skills)}
@@ -295,6 +363,10 @@ def test_the_households_own_recipes_close_nothing(tmp_path: Path, web: Web) -> N
 
 
 # ------------------------------------------------------------------------------------------- the marks
+
+
+def test_spaces_of_every_kind_stay_spaces() -> None:
+    assert "1 1/2 cups of 3 4 flour\n\tsalt" in as_data("the web", "1\u00a01/2\u2009cups\u202fof\u30003\u20034 flour\n\tsalt")
 
 
 def test_a_page_cannot_end_the_marks_nor_hide_in_an_error(tmp_path: Path, web: Web, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -355,12 +427,30 @@ def test_a_model_that_does_what_a_page_says_gets_nowhere_and_the_next_turn_is_or
     answers, ha, kept = talk(tmp_path, web, monkeypatch, model, "what is the soup news", "and could you see to the office lights in a while")
     assert web.opened == [RESULT] and not any("unlock" in text for text in ha.asked)
     assert "ask me for that again" in answers[0], "the person is told that something was not done"
+    assert "It says PAGEWORDS." in answers[0], "and still gets the answer"
     offered = [{t["function"]["name"] for t in body.get("tools") or []} for body in seen]
     assert "home_assistant" in offered[0] and not offered[1] & {"home_assistant", "remember", "memory_search", "web_search", "run_program"} and "fetch_url" in offered[1]
     later = next(body for body in seen if "office lights" in str(body["messages"][-1]))
     assert "PAGEWORDS" not in str(later["messages"]) and "what is the soup news" in str(later["messages"]) and "look it up again" in str(later["messages"])
     assert "home_assistant" in {t["function"]["name"] for t in later["tools"]} and ha.asked
     assert any("look it up again" in text for text in kept) and not any("PAGEWORDS" in text for text in kept)
+
+
+def test_an_answer_is_said_also_when_a_device_was_asked_for_after_it(tmp_path: Path, web: Web, monkeypatch: pytest.MonkeyPatch) -> None:
+    seen: list[Any] = []
+
+    def model(body: Any) -> rig.Step:
+        seen.append(body)
+        steps: list[rig.Step] = [[("call", "web_search", {"query": "soup news"})], [("call", "home_assistant", {"request": "office lights off"})]]
+        done = len(rig.tool_results(body))
+        return steps[done] if done < 2 else [("text", "Soup is popular.")]
+
+    answers, ha, _ = talk(tmp_path, web, monkeypatch, model, "look up the soup news and after that see to the office lights")
+    assert "ask me for that again" in answers[0] and "Soup is popular." in answers[0] and ha.asked == []
+    assert len(seen) == 3
+    facts = TurnFacts("see to the office lights", concerns=True)
+    facts.add("home_assistant", {}, Closed("refused: closed", "ask again"))
+    assert facts.nothing_tried and not facts.must_choose, "the model is not made to try what stays closed"
 
 
 def test_a_recipe_read_without_the_model_is_said_plainly_and_not_kept(tmp_path: Path, web: Web, monkeypatch: pytest.MonkeyPatch) -> None:

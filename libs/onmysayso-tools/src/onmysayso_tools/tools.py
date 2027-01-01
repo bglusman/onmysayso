@@ -42,7 +42,7 @@ from onmysayso_tools.alarm_time import now_in_zone
 from onmysayso_tools.ha import AllowlistError, check_readable, safe_reason
 from onmysayso_tools.logic import MAX_TIMER_S, describe_duration, describe_timers
 from onmysayso_tools.outcome import Changed, Failed, Malformed, Unsure, Untried
-from onmysayso_tools.outside import TurnOutside
+from onmysayso_tools.outside import NOTHING_REMEMBERED, TurnOutside
 from onmysayso_memory.memory import Event, MemoryPolicy, Viewer
 
 log = logging.getLogger(__name__)
@@ -626,7 +626,7 @@ def _memory_search(c: ToolContext, a: dict[str, Any]) -> str:
         scope = "person"
     hits = c.memory.search(str(a["query"]), Viewer(c.user, local=c.private or c.person_visibility, guest=c.guest), scope=scope, limit=5)
     if not hits:
-        return "Nothing relevant found in memory."
+        return NOTHING_REMEMBERED
     tz_name = getattr(c.assistant, "timezone", None) or getattr(getattr(c.assistant, "timers", None), "tz_name", None)
     return json.dumps([{"kind": e.kind, "when": now_in_zone(tz_name, e.ts).strftime("%Y-%m-%d %H:%M"),
                         "text": e.text[:400]} for e in hits])

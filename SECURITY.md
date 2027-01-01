@@ -28,7 +28,7 @@ else did it. By default a recognized voice does not get those rights.
   other tools are closed for the rest of that turn, also for programs and skills: no device, lock, timer, memory, new search or tool of an
   MCP server. What is left is the time, the weather, opening a result of that search and reading on in a recipe that was found.
   The core refuses this at each call, whatever the model wants. Your own recipe file closes nothing.
-- **Memory and the web:** after the model has searched the memory, that turn sends no search and opens no page or outside recipe.
+- **Memory and the web:** after the model has searched the memory and found something, that turn sends no search and opens no page or outside recipe.
 - **Later turns are ordinary ones,** with all their tools, because they do not hold that text: the conversation and the memory keep what you
   asked and a note that it was answered from the web, not the answer. To ask more about it, the assistant has to look it up again.
 - **Scripts:** policy scripts and small programs run in a Lua sandbox with limits on steps and memory.

@@ -32,7 +32,7 @@ from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
 from onmysayso_tools.home import HOME_TOOL, UNANSWERED
-from onmysayso_tools.outcome import Changed, Failed, Looked, LookupFailed, Malformed, Unsure, Untried, went_wrong
+from onmysayso_tools.outcome import Changed, Closed, Failed, Looked, LookupFailed, Malformed, Unsure, Untried, went_wrong
 
 from household.authority import may_change
 
@@ -142,7 +142,7 @@ class TurnFacts:
     def add(self, name: str, args: dict[str, Any], out: str) -> None:
         if isinstance(out, Failed):
             self.failed.append(_Failure(name, args, out, self.step, bool(self.spoken.strip())))
-            self.called = self.called or not isinstance(out, Untried)
+            self.called = self.called or not isinstance(out, Untried) or isinstance(out, Closed)
             return
         if isinstance(out, LookupFailed):
             self.lookup_failed.append(_LookupFailure(name, args, out, self.step))

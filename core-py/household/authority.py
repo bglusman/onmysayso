@@ -16,7 +16,7 @@ import enum
 import logging
 import re
 from collections.abc import Callable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any, assert_never
 
 from onmysayso_programs.schema import PROGRAM_TOOL, program_schema
@@ -24,7 +24,7 @@ from onmysayso_programs.types import ProgramLimits
 from onmysayso_tools.home import FORECAST_TOOL, HOME_CONTROL_TOOLS, HOME_TOOL, NO_HOME_REPLY, HomeTool
 from onmysayso_tools.media import MEDIA_TOOL, BookOffer, MediaTool
 from onmysayso_tools.media import changes as media_changes
-from onmysayso_tools.outcome import Changed, Failed, Looked, LookupFailed, Malformed, Outcome, went_wrong
+from onmysayso_tools.outcome import Changed, Closed, Failed, Looked, LookupFailed, Malformed, Outcome, went_wrong
 from onmysayso_tools.outside import CLOSED, NOT_AN_ADDRESS, TurnOutside, mark_printed, plain
 from onmysayso_tools.recipes import RECIPE_TOOL, RecipeTool, run_in_turn
 from onmysayso_tools.tools import BY_NAME, RESULT_MAX_CHARS, Tool, ToolContext, dispatch, offered
@@ -307,7 +307,13 @@ def _outside_refusal(name: str, args: dict[str, Any], outside: TurnOutside, skil
         outside.refuses(name, args, leaves_house=False) if name not in _ONLY_TELLS else None)
     if refusal is None or not may_change(name, args, skills=skills):
         return refusal
-    return Failed(refusal, CLOSED)
+    return Closed(refusal, CLOSED)
+
+
+def _note_source(skill: Skill, outside: TurnOutside) -> None:
+    """What a skill brings from outside is outside text, whoever called it."""
+    if skill.egress or skill.cap & Cap.WEB_EGRESS:
+        outside.sources.add("the web")
 
 
 @dataclass(frozen=True)
@@ -527,6 +533,7 @@ def dispatch_skill(
         if went_wrong(out):
             status = SkillStatus.REFUSED if str(out).startswith("refused") else SkillStatus.FAILED
             return SkillResult(status, value=out, reason=str(out))
+        _note_source(skill, ctx.outside)
         return SkillResult(SkillStatus.OK, value=out)
     assert skill.run is not None
     try:
@@ -537,6 +544,8 @@ def dispatch_skill(
     if not isinstance(out, SkillResult):  # pyright: ignore[reportUnnecessaryIsInstance] - untrusted skill return value
         log.warning("skill %s run failed: invalid result type %s", skill.name, type(out).__name__)
         return SkillResult(SkillStatus.FAILED, reason="invalid_result")
+    if out.status is not SkillStatus.REFUSED:
+        _note_source(skill, ctx.outside)
     return out
 
 
@@ -715,16 +724,18 @@ def _checked_dispatch(
                 return stopped
         if no_code:
             return "error: missing argument(s) ['code']"
-        out = prog.run(code, ctx=ctx, decision=decision, still_valid=still_valid)
-        return out if isinstance(out, Changed) or not ctx.outside.sources else mark_printed(out)
+        own = ctx.outside.copy()
+        out = prog.run(code, ctx=replace(ctx, outside=own), decision=decision, still_valid=still_valid)
+        if isinstance(out, Changed):  # it goes on, and nothing that it read is here
+            return out
+        ctx.outside.add(own)
+        return mark_printed(out) if own.sources else out
     if name not in BY_NAME:
         skills: SkillRegistry | None = getattr(ctx.assistant, "skills", None)
         if skills is not None and name not in TOOL_CAP and (skill := skills.get(name)) is not None and skill.tool is None:
             result = dispatch_skill(skill, args, ctx, decision=decision, still_valid=still_valid)
             if result.private and result.status is not SkillStatus.REFUSED:  # a refusal holds nothing of the list
                 ctx.assistant.core_private_reply = True
-            if skill.egress and result.status is not SkillStatus.REFUSED:
-                ctx.outside.sources.add("the web")
             spoken = safe_speak(skill, result)
             return skill_result_outcome(skill, result, spoken)
         return f"error: unknown tool {name!r}"
