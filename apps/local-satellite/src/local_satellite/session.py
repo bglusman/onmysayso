@@ -158,6 +158,7 @@ class Session:
                 reserved_names=(cfg.core.device_id, cfg.room),
                 clock=clock,
             )
+        self._voice_problem: str | None = getattr(picker, "voice_problem", None)
         if vad_factory is None:
             silero = silero_model(cfg)
             vad_factory = lambda: SileroFrames(silero)
@@ -342,6 +343,8 @@ class Session:
             state = f"ASLEEP       say \"{self.cfg.phrases[0].capitalize()}\""
         if self._calls_unknown:
             state += "   [cannot tell when a call is on: mute it yourself]"
+        if self._voice_problem:
+            state += "   [NO VOICE RECOGNITION: every voice is unknown, see the log]"
         if self.transport.microphone_silent and not self.muted and not self.in_call:
             state += "   [the microphone gives only silence: is it allowed for this terminal in System Settings, Privacy?]"
         rec_failed = self._recorder.failed if self._recorder is not None else self.core.recording_stopped

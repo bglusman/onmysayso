@@ -622,3 +622,22 @@ def test_session_includes_persisted_voice_introduced_speakers_with_stored_roles(
     s = Session(cfg, FakeRoom(), stt=Stt(), tts=Tts(0.1), brain=Brain(), picker=Picker(ALEX, SOMEONE), **parts())
     ceilings = {sp.identity: sp.ceiling for sp in s.transport.speakers}
     assert ceilings["voice-robin-aabbccdd"] is Tier.TEEN
+
+
+async def test_without_the_voice_model_the_satellite_starts_and_everybody_is_unknown(tmp_path, monkeypatch, capsys):
+    monkeypatch.setenv("HA_VENDOR_DIR", str(tmp_path / "moved"))
+    profiles = tmp_path / "voices.npz"
+    _write_profiles(profiles, {"alex": (Role.ADULT, np.eye(4)[0]), "kid": (Role.CHILD, np.eye(4)[1])})
+    cfg = config(people=PEOPLE["people"] | {"profiles": str(profiles)})
+    room, brain = FakeRoom(), Brain()
+    s = Session(cfg, room, stt=Stt("Librarian, what time is it?"), tts=Tts(0.2), brain=brain, **parts())
+    assert "NO VOICE RECOGNITION" in s.state_line()
+    task = asyncio.create_task(s.run())
+    try:
+        await until(lambda: s.transport.audio.up)
+        room.speak(wake_and(1.0))
+        await until(lambda: brain.asked)
+        assert brain.access[-1].person == SOMEONE and brain.access[-1].profile == "unknown"
+    finally:
+        s.quit()
+        await asyncio.wait_for(task, 5)

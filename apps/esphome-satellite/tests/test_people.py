@@ -1141,3 +1141,19 @@ def test_session_includes_persisted_voice_introduced_speakers_with_stored_roles(
                 vad_factory=EnergyVad, environ={"KEY": "k"})
     ceilings = {sp.identity: sp.ceiling for sp in s.transport.speakers}
     assert ceilings["voice-robin-aabbccdd"] is Tier.TEEN
+
+
+async def test_without_the_voice_model_the_device_is_served_and_everybody_is_unknown(tmp_path, monkeypatch):
+    monkeypatch.setenv("HA_VENDOR_DIR", str(tmp_path / "moved"))
+    store = ProfileStore()
+    for name in ("alex", "kid"):
+        store.enroll(name, Role.ADULT, [np.array([1.0, 0.0])])
+    store.save(tmp_path / "voices.npz")
+    dev, brain = FakeDevice(), Brain()
+    sections = {"people": PEOPLE["people"] | {"profiles": str(tmp_path / "voices.npz")}}
+    async with running(dev, Stt("one"), brain=brain, **sections) as s:
+        assert "NO VOICE RECOGNITION" in s.state_line()
+        await dev.wake()
+        await dev.say(SPEECH)
+        await until(lambda: brain.asked)
+        assert brain.access[-1].person == SOMEONE and brain.access[-1].profile == "unknown"

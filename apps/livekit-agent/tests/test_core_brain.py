@@ -703,6 +703,23 @@ def test_8_voice_windows_loads_local_profiles(raw: dict[str, Any], tmp_path: Pat
     assert check is not None and check.score == pytest.approx(1.0)
 
 
+def test_8a_a_missing_voice_model_of_the_window_check_is_named(raw: dict[str, Any], tmp_path: Path,
+                                                               monkeypatch: pytest.MonkeyPatch) -> None:
+    import numpy as np
+    from onmysayso_voice.speakerid.policy import ProfileStore, Role
+
+    store = ProfileStore()
+    store.enroll("alice", Role.ADULT, [np.array([1.0, 0.0])])
+    store.save(tmp_path / "profiles.npz")
+    monkeypatch.setenv("HA_VENDOR_DIR", str(tmp_path / "moved"))
+    config = json.loads(json.dumps(raw))
+    config["agent"] = {"engine": "core", "brain": "core"}
+    config["core"] = {"url": "ws://127.0.0.1:8765/ws", "device_id": "matrix-gw", "token_env": "TEST_TOKEN",
+                      "voice_check": "windows", "voice_model": "campplus", "voice_profiles": str(tmp_path / "profiles.npz")}
+    with pytest.raises(ConfigError, match=r"campplus_sv_en_voxceleb_16k\.onnx.*HA_VENDOR_DIR"):
+        build_core(parse_config(config, ENV), {**ENV, "TEST_TOKEN": "test-only"})
+
+
 def test_8b_core_config_rejects_invalid_combinations_urls_and_literal_token(raw: dict[str, Any]) -> None:
     # brain = "core" without [core].
     bad1 = json.loads(json.dumps(raw))

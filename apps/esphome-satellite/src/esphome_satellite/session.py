@@ -112,6 +112,7 @@ class Session:
                 reserved_names=(cfg.core.device_id, cfg.room),
                 clock=clock,
             )
+        self._voice_problem: str | None = getattr(picker, "voice_problem", None)
         policy = ResetPolicy(BargeIn(min_speech_ms=cfg.barge_in_ms, ignore_ms=ECHO_SETTLE_MS) if cfg.barge_in else None)
         policy.transport = self.transport
         voices_apart = cfg.people is not None or picker is not None
@@ -207,6 +208,8 @@ class Session:
         else:
             state = {Phase.IDLE: "ASLEEP       say its wake word or press its button", Phase.LISTENING: "LISTENING",
                      Phase.THINKING: "THINKING", Phase.SPEAKING: "SPEAKING"}[t.phase]
+        if self._voice_problem:
+            state += "   [NO VOICE RECOGNITION: every voice is unknown, see the log]"
         reason = self.wake_words_off_reason()
         if self.playback.mode == "button":
             playback_note = f"   [PLAYBACK MODE: button - {reason}]" if reason else "   [PLAYBACK MODE: button]"

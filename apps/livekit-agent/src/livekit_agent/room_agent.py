@@ -106,7 +106,7 @@ def build_core(cfg: Config, environ: Mapping[str, str] | None = None, *, room: s
         if cfg.core.voice_check == "windows":
             from pathlib import Path
 
-            from onmysayso_voice.speakerid.embedders import load_embedder
+            from onmysayso_voice.speakerid.embedders import ModelMissing, load_embedder
             from onmysayso_voice.speakerid.policy import ProfileStore
             from onmysayso_voice.speakerid.turn_check import WindowTurnChecker
 
@@ -126,6 +126,8 @@ def build_core(cfg: Config, environ: Mapping[str, str] | None = None, *, room: s
                 if not all(math.isfinite(score) for score in profiles.scores(embed(probe)).values()):
                     raise ValueError("invalid voice profile scores")
                 checker = WindowTurnChecker(embed, profiles, voice_labels=cfg.core.voice_labels)
+            except ModelMissing as exc:
+                raise ConfigError(f"could not load core voice checker: {exc}") from exc
             except Exception as exc:  # fail closed if the local model or profiles cannot load
                 raise ConfigError(f"could not load core voice checker ({type(exc).__name__})") from exc
         token = secret(cfg.core.token_env, environ)
