@@ -71,6 +71,7 @@ class About:
     tools: tuple[str, ...] = ()  # the core's tools it stands for: its rights come from them
     switch: Switch | None = None  # None: it cannot be switched off
     note: str = ""
+    route: str = ""  # the group of ``decisions.routes`` it comes with: on unless that list leaves it out
 
     def __post_init__(self) -> None:
         if not self.name or not self.title or not self.what or not self.examples:
@@ -124,16 +125,19 @@ ABOUTS: tuple[About, ...] = (
     About("programs", "Several steps in one go", "Puts a few allowed things together, such as waiting and then switching a light.",
           ("blink the lamp three times",), "", Proof.TESTED, ("run_program",), Switch("programs", default=False, section=True),
           note="It can never do more than the person asking may do."),
+    About("lists", "Shopping and to-do lists", "Adds to the lists you keep in Home Assistant, reads them out and ticks things off.",
+          ("add milk to the shopping list", "what is on the shopping list?"), "", Proof.TESTED, route="lists",
+          note="Needs the to-do lists of Home Assistant. Guests may not use them."),
+    About("alarms", "Alarms", "Wakes you at a set time, once or on the days you say.",
+          ("wake me at half past six", "what alarms do I have?"), "", Proof.TESTED, route="alarms"),
+    About("reminders", "Reminders", "Reminds you, or somebody else at home, of something at a set time.",
+          ("remind me to call the dentist at ten",), "", Proof.TESTED, route="reminders"),
     About("listening", "How it listens", "Changes, for one conversation, whether it needs its name first.",
           ("you don't need to wait for your name", "only answer when I say your name"), "", Proof.TESTED, ("set_listening_mode",)),
 )
 
 # Agreed next steps, listed so that a household can see what is missing.
 PLANNED: tuple[About, ...] = (
-    About("lists", "Shopping and to-do lists", "Adds to the lists you keep in Home Assistant and reads them out.",
-          ("add milk to the shopping list",), "", Proof.PLANNED),
-    About("reminders", "Alarms and reminders", "Wakes you, or reminds you of something at a set time.",
-          ("remind me to call the dentist at ten",), "", Proof.PLANNED),
     About("calendar", "Calendar", "Reads your day, and asks before it adds anything.",
           ("what is on tomorrow?",), "", Proof.PLANNED),
     About("news", "News, radio and podcasts", "Plays or reads from the sources you choose.",

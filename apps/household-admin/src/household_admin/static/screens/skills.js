@@ -29,7 +29,7 @@ function skill(s, open, data) {
   const no = s.who.filter((w) => !w.may).map((w) => w.name);
   return row([h("h2.big", {}, s.title), h("p.chips", {}, s.origin !== "built in" && chip("hush", "Add-on"), chip(...PROOF[s.proof]), s.leaves_house ? chip("some", "Goes online") : chip("hush", "Stays at home"))],
     h("p", {}, s.what), s.examples.length > 0 && h("ul.examples", {}, s.examples.map((e) => h("li", {}, `“${e}”`))),
-    !s.can_switch ? h("p.small.always", {}, s.origin === "built in" ? "Always there." : s.why_not) : toggle(s.title, s.on, (value) => change("skills.switch", { skill: s.name, on: value }), { disabled: Boolean(s.needs && !s.on && !Object.keys(data.music.speakers).length), key: `skill ${s.name}` }),
+    !s.can_switch ? h("p.small.always", {}, s.origin === "built in" && s.on ? "Always there." : s.why_not) : toggle(s.title, s.on, (value) => change("skills.switch", { skill: s.name, on: value }), { disabled: Boolean(s.needs && !s.on && !Object.keys(data.music.speakers).length), key: `skill ${s.name}` }),
     fold(`who ${s.name}`, "Who may, what leaves the house", h("div.more", {}, s.who.length > 0 && [h("p", {}, chip("yes", "May"), " ", yes.join(", ") || "nobody"), no.length > 0 && h("p", {}, chip("no", "May not"), " ", no.join(", "))],
       h("p", {}, h("b", {}, "Leaves the house: "), s.leaves_house || "nothing."), s.note && h("p", {}, s.note), s.who.length > 0 && h("p", {}, h("a", { href: "/people" }, "Change who may do what"))), { open }),
     s.name === "music" && music(data.music, open));

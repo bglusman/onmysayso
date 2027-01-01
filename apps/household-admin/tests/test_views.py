@@ -77,6 +77,25 @@ def test_every_switch_really_switches_the_skill_in_the_core(home: Home, page: Pa
     assert offered() is start
 
 
+@pytest.mark.parametrize("skill", ["lists", "alarms", "reminders"])
+def test_lists_alarms_and_reminders_are_there_unless_the_routes_leave_them_out(home: Home, page: Page, skill: str) -> None:
+    def row() -> dict[str, Any]:
+        return next(s for s in page.op("skills.list")["result"]["skills"] if s["name"] == skill)
+
+    def routes(value: list[str] | None) -> None:
+        household = home.household
+        if value is None:
+            household["decisions"].pop("routes")
+        else:
+            household["decisions"]["routes"] = value
+        (home.folder / "household.json").write_text(json.dumps(household))
+
+    routes(None)  # what a household has unless it says otherwise
+    assert row()["on"] is True and row()["proof"] == "tested"
+    routes(["timers", "lights"])
+    assert row()["on"] is False and "decisions.routes" in row()["why_not"]
+
+
 # ------------------------------------------------------------------ rights
 
 def test_every_right_of_the_core_has_words() -> None:
