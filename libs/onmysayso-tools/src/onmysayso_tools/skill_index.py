@@ -124,7 +124,7 @@ ABILITY_TABLE: tuple[AbilityDescription, ...] = (
                        ("what is the office temperature", "turn off the den fan", "check the front door sensor"),
                        ("ha_state", "home_assistant"), Cap.DEVICE_CONTROL, False,
                        maturity=_L, tested_date=LIVE_USE_DATE,
-                       note="Locks and covers require an identified grown-up; people, cameras, the alarm and sensors named after a person are not offered to guests and children. Without `ha.home_tool` (off by default) only allowlisted sensors can be read.",
+                       note="Locks, covers, valves and the house alarm require an identified grown-up; people, cameras, the alarm and sensors named after a person are not offered to guests and children. Without `ha.home_tool` (off by default) only allowlisted sensors can be read.",
                        llm=SkillLlm.SOMETIMES, decision_model=False),
     AbilityDescription("memory", "Memory", "use memory",
                        "Remember facts and search earlier conversations or saved facts for permitted speakers.",

@@ -90,7 +90,7 @@ Read allowlisted Home Assistant sensors and control permitted devices.
 - **Who may by default:** grown-up, teen, household, guest
 - **What leaves the house:** No extra data sent by this ability.
 - **Tested:** in daily use (as of 2026-12-28)
-- **Note:** Locks and covers require an identified grown-up; people, cameras, the alarm and sensors named after a person are not offered to guests and children. Without `ha.home_tool` (off by default) only allowlisted sensors can be read.
+- **Note:** Locks, covers, valves and the house alarm require an identified grown-up; people, cameras, the alarm and sensors named after a person are not offered to guests and children. Without `ha.home_tool` (off by default) only allowlisted sensors can be read.
 
 ### Memory
 

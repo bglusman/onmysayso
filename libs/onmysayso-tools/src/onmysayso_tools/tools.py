@@ -506,6 +506,11 @@ class FetchRefused(PermissionError):
     pass
 
 
+_NAT64 = ipaddress.ip_network("64:ff9b::/96")  # an IPv4 address behind a translator: judged as that address
+# Forms that Python may call global: the local-use translator prefix and the old IPv4-compatible addresses.
+_NOT_PUBLIC_V6 = (ipaddress.ip_network("64:ff9b:1::/48"), ipaddress.ip_network("::/96"))
+
+
 def check_target(host: str, port: int, resolve: Callable[[str, int], list[str]] = _resolve) -> str:
     """The one address fetch_url may connect to for ``host``, or FetchRefused. Every resolved address must be
     global: a name that resolves to any internal address is refused outright."""
@@ -521,7 +526,10 @@ def check_target(host: str, port: int, resolve: Callable[[str, int], list[str]] 
     for a in addrs:
         ip = ipaddress.ip_address(a.split("%", 1)[0])
         mapped = getattr(ip, "ipv4_mapped", None) or getattr(ip, "sixtofour", None)
-        if not ip.is_global or ip.is_multicast or (mapped is not None and not mapped.is_global):
+        if ip in _NAT64:
+            mapped = ipaddress.IPv4Address(int(ip) & 0xFFFFFFFF)
+        inside = getattr(ip, "is_site_local", False) or any(ip in net for net in _NOT_PUBLIC_V6)
+        if inside or not ip.is_global or ip.is_multicast or (mapped is not None and not mapped.is_global):
             raise FetchRefused(f"host {host!r} resolves to a non-public address")
     return addrs[0]
 

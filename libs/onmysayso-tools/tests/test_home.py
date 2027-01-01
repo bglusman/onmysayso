@@ -227,7 +227,7 @@ def test_run_retries_once_on_name_miss_and_never_more_than_once(miss_reply: dict
 
 
 def test_schema_hides_cover_and_lock_names_when_allow_locks_is_false() -> None:
-    assert LOCK_DOMAINS == ("lock", "cover")
+    assert LOCK_DOMAINS == ("lock", "cover", "valve", "alarm_control_panel")
     ha = FakeHA()
     tool = HomeTool(ha)
     tool.refresh()
@@ -274,7 +274,7 @@ def test_restricted_lock_entity_in_ha_data_success_is_caught_when_locks_disallow
 EXPECTED_LOCK_WORDS = (
     "lock", "unlock", "locked", "deadbolt", "door", "doors", "garage", "gate",
     "cover", "covers", "shutter", "shutters", "blind", "blinds", "curtain", "curtains",
-    "awning", "open", "close", "shut",
+    "awning", "open", "close", "shut", "valve", "valves",
 )
 
 
@@ -471,6 +471,59 @@ def test_refresh_screens_restricted_names_it_never_offers() -> None:
     assert tool.run(both, allow_locks=False, allow_people=False).startswith("refused")
     description = tool.schema(allow_locks=True)["function"]["description"]
     assert "Alex lamp" in description and "Front Bolt" not in description and "Sam phone" not in description
+
+
+GUARDED_STATES = [
+    {"entity_id": "alarm_control_panel.house", "attributes": {"friendly_name": "House Alarm"}},
+    {"entity_id": "alarm_control_panel.shed", "attributes": {"friendly_name": "Night Watch"}},
+    {"entity_id": "valve.main", "attributes": {"friendly_name": "Water Main"}},
+    {"entity_id": "light.office", "attributes": {"friendly_name": "Office Light"}},
+]
+# Who has no right to locks: an adult without it (also an unproven voice on an adult's device), and a child or teen.
+NO_LOCKS = [pytest.param(True, id="adult-or-unproven-voice"), pytest.param(False, id="child-or-teen")]
+
+
+@pytest.mark.parametrize("allow_people", NO_LOCKS)
+@pytest.mark.parametrize("request_", [
+    "disarm the alarm", "turn off the alarm", "switch the alarms off", "disarm", "is it armed", "arm the house",
+    "turn off night watch", "switch off the water main", "turn off the valve", "set an alarm for away",
+    "turn off the alarm in 5 minutes", "turn off the alarm clock and the alarm",
+])
+def test_the_alarm_and_valves_need_the_right_to_locks(request_: str, allow_people: bool) -> None:
+    ha = FakeHA(states=GUARDED_STATES)
+    tool = HomeTool(ha)
+    tool.refresh()
+    ha.requests.clear()
+    assert tool.run({"request": request_}, allow_locks=False, allow_people=allow_people).startswith("refused")
+    assert ha.requests == []
+    assert tool.about_locks(request_)
+    assert tool.run({"request": request_}, allow_locks=True, allow_people=True) == "done: Done"
+
+
+@pytest.mark.parametrize("request_", [
+    "set an alarm for 7", "set an alarm for seven tomorrow", "set me an alarm in 10 minutes", "turn off the alarm clock",
+    "cancel my 7 am alarm", "stop the wake-up alarm", "set a timer for 10 minutes", "turn off the house lights",
+    "turn on the office light",
+])
+def test_alarm_clocks_timers_and_lights_need_no_right_to_locks(request_: str) -> None:
+    tool = HomeTool(FakeHA(states=[*GUARDED_STATES, {"entity_id": "alarm_control_panel.a", "attributes": {"friendly_name": "Alarm"}}]))
+    tool.refresh()
+    assert not tool.about_locks(request_)
+
+
+def test_who_may_open_locks_but_not_ask_about_people_is_still_not_told_about_the_alarm() -> None:
+    tool = HomeTool(FakeHA(states=GUARDED_STATES))
+    tool.refresh()
+    assert tool.run({"request": "what about night watch"}, allow_locks=True, allow_people=False).startswith("refused")
+
+
+@pytest.mark.parametrize("entity", ["alarm_control_panel.house", "valve.main"])
+def test_an_alarm_or_valve_that_home_assistant_says_it_changed_is_reported(entity: str) -> None:
+    ha = FakeHA()
+    ha.converse = lambda *_a, **_kw: {"ok": True, "speech": "Done", "code": None, "targets": [entity]}  # type: ignore[method-assign]
+    tool = HomeTool(ha)
+    tool.refresh()
+    assert tool.run({"request": "goodnight"}, allow_locks=False).startswith("failed: a restricted")
 
 
 def test_a_sensor_named_after_a_person_is_kept_from_guests_in_every_way() -> None:

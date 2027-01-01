@@ -30,6 +30,10 @@ else did it. By default a recognized voice does not get those rights.
 
 - **Sound on your network.** Many voice devices send it unencrypted; the Wyoming speech servers have neither a password nor encryption.
   Keep them on a network you trust.
+- **Scenes and scripts.** Locks, covers, valves and the alarm need their own right, which is checked on the words of a request and on
+  what Home Assistant says it changed. A scene, script, automation or custom sentence that opens or disarms something under another
+  name passes both checks, also for a guest or a child. So does a plain switch wired to a door or gate. Do not expose these to the
+  voice assistant of Home Assistant. The second check only reports: what it finds has already happened.
 - **Sensors about a person.** With `ha.home_tool` on, guests, children and unknown voices are not told a sensor whose name contains the name
   of a person that Home Assistant knows ("Maya phone battery"). One with any other name ("blue tablet battery") is answered like the
   temperature of a room. Name such sensors after the person, or do not expose them to the voice assistant of Home Assistant.
