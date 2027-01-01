@@ -2,6 +2,11 @@
 
 from __future__ import annotations
 
+import os
+import threading
+from collections.abc import Iterator
+from contextlib import contextmanager
+
 import asyncio
 import contextlib
 import json
@@ -9,7 +14,7 @@ import re
 import sys
 import time
 from collections.abc import Callable, Mapping
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, cast
 
@@ -372,6 +377,7 @@ class SimConn:
     busy: bool = False
     smoke: bool = False
     in_house: bool = True
+    satellite_kind: str | None = None
     sent: list[Any] = field(default_factory=list)
     stoppable: tuple[bool, bool] = (False, False)
 
@@ -423,12 +429,14 @@ class SimBridge:
         *,
         clock: Callable[[], float] = time.monotonic,
         in_house: bool = True,
+        satellite_kind: str | None = None,
     ) -> None:
         self.brain = brain
         self.hh_dev = dev
         self.room = room
         self._clock = clock
         self._in_house = in_house
+        self._satellite_kind = satellite_kind
         self._conns: dict[str, SimConn] = {}
         self._identified: set[str] = set()
         self._notify_sink: Callable[[str, str, str, str | None, int | None], None] | None = None
@@ -501,7 +509,7 @@ class SimBridge:
         key = account.strip().lower()
         conn = self._conns.get(key)
         if conn is None:
-            conn = SimConn(key, self.room, self._deliver_notify, in_house=self._in_house)
+            conn = SimConn(key, self.room, self._deliver_notify, in_house=self._in_house, satellite_kind=self._satellite_kind)
             self._conns[key] = conn
             await self.brain.on_connect(self.hh_dev, conn)
         if key not in self._identified:
@@ -699,6 +707,21 @@ class ScriptedDecisionClient:
         return {k: (1.0 if k == "none" else 0.0) for k in options}, None
 
 
+_HOSTED_KEYS = ("OPENCODE_GO_API_KEY", "OPENCODE_API_KEY")
+_KEYS_LOCK = threading.Lock()
+
+
+@contextmanager
+def _no_hosted_keys() -> Iterator[None]:
+    """Without these the core builds no hosted decision client, and no words of the household can leave for one."""
+    with _KEYS_LOCK:
+        held = {name: os.environ.pop(name) for name in _HOSTED_KEYS if name in os.environ}
+        try:
+            yield
+        finally:
+            os.environ.update(held)
+
+
 def build_sim_brain(
     scene: Scene,
     tmp_path: Path,
@@ -729,6 +752,7 @@ def build_sim_brain(
             "library_id": "sim-lib",
         }
     rooms = sorted({scene.room, *(pl.room for pl in scene.house.players), *(lt.room for lt in scene.house.lights)})
+    place_name = (scene.place or "home").strip().lower()
     extra_devices = [
         {
             "device_id": f"room-{r}",
@@ -736,21 +760,26 @@ def build_sim_brain(
             "gateway": True,
             "ceiling": "unknown",
             "user": None,
+            "place": place_name,
             "attested_accounts": attested,
         }
         for r in rooms
         if r != device_id
     ]
+    ha_cfg: dict[str, Any] = {
+        "url": "http://127.0.0.1:9",
+        "token": "sim-fake",
+        "dry_run": False,
+        "home_tool": True,
+        "home_refresh_s": 3600.0,
+    }
     raw_cfg: dict[str, Any] = {
         "version": 1,
         "state_dir": str(tmp_path / "core_state"),
-        "timezone": "America/New_York",
         "turn_deadline_s": float(scene.settings.get("turn_deadline_s", 12.0)),
         "time_scale": float(scene.settings.get("time_scale", 1.0)),
         "announce": {"mode": "ws_only"},
         "llm": {"url": "http://127.0.0.1:9", "model": "sim-fake"},
-        "ha": {"url": "http://127.0.0.1:9", "token": "sim-fake", "dry_run": False, "home_tool": True, "home_refresh_s": 3600.0},
-        "media": media_cfg,
         "devices": [
             {
                 "device_id": device_id,
@@ -758,16 +787,33 @@ def build_sim_brain(
                 "gateway": True,
                 "ceiling": "unknown",
                 "user": None,
+                "place": place_name,
                 "attested_accounts": attested,
             },
             *extra_devices,
         ],
     }
+    if place_name == "home":
+        raw_cfg["timezone"] = "America/New_York"
+        raw_cfg["ha"] = ha_cfg
+        raw_cfg["media"] = media_cfg
+    else:
+        raw_cfg["places"] = {
+            place_name: {
+                "timezone": "America/New_York",
+                "ha": ha_cfg,
+                "media": media_cfg,
+            }
+        }
     addressed_cfg = scene.settings.get("addressed")
+    decisions_cfg: dict[str, Any] = {}
     if isinstance(addressed_cfg, dict):
-        raw_cfg["decisions"] = {"addressed": str(addressed_cfg.get("mode", "on"))}
+        decisions_cfg["addressed"] = str(addressed_cfg.get("mode", "on"))
+    if decisions_cfg:
+        raw_cfg["decisions"] = decisions_cfg
     cfg = parse_household_config(raw_cfg, environ={"SIM_ABS_TOKEN": "sim-abs-fake"})
-    brain = HouseholdBrain(cfg)
+    with _no_hosted_keys():  # the core reads these from the process itself: a simulated house must not find the real ones
+        brain = HouseholdBrain(cfg)
     if isinstance(addressed_cfg, dict):
         from household.skill_router import SkillRouter
 
@@ -775,16 +821,17 @@ def build_sim_brain(
     ha = InProcessHa(scene.house)
     abs_fake = InProcessAbs(scene.house.books) if scene.house.books else None
 
-    # Inject our real HaClient subclass (in-memory HTTP _req) and fake ABS.
-    brain._ha = ha
-    if brain._home is not None:
-        brain._home._ha = ha
-    if brain._media is not None:
-        brain._media.ha = ha
-        brain._media.abs = abs_fake  # type: ignore[assignment]
+    # Inject our real HaClient subclass (in-memory HTTP _req) and fake ABS into the scene's place.
+    pl_obj = brain._places[place_name]
+    brain._places[place_name] = replace(pl_obj, ha=ha)
+    if pl_obj.home is not None:
+        pl_obj.home._ha = ha
+    if pl_obj.media is not None:
+        pl_obj.media.ha = ha
+        pl_obj.media.abs = abs_fake  # type: ignore[assignment]
     brain._local_llm = llm  # type: ignore[assignment]
-    if brain._home is not None:
-        brain._home.refresh()
+    if pl_obj.home is not None:
+        pl_obj.home.refresh()
     hh_dev = cfg.web_devices()[device_id]
     return brain, hh_dev, ha, abs_fake
 

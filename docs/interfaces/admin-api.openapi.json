@@ -1258,7 +1258,8 @@
            "remind_others",
            "books",
            "carried_yes",
-           "alarm_stop"
+           "alarm_stop",
+           "mistake_capture"
           ],
           "description": "a decision, as behaviour.list names it"
          },
@@ -1442,7 +1443,8 @@
            "remind_others",
            "books",
            "carried_yes",
-           "alarm_stop"
+           "alarm_stop",
+           "mistake_capture"
           ],
           "description": "a decision, as behaviour.list names it"
          },
@@ -1572,7 +1574,8 @@
            "remind_others",
            "books",
            "carried_yes",
-           "alarm_stop"
+           "alarm_stop",
+           "mistake_capture"
           ],
           "description": "a decision, as behaviour.list names it"
          },
@@ -5072,7 +5075,7 @@
   "/api/v1/privacy/delete_record": {
    "post": {
     "operationId": "privacy.delete_record",
-    "summary": "Deletes everything in the record of requests.",
+    "summary": "Deletes everything in the record of requests, marked moments and their local scenes.",
     "tags": [
      "privacy"
     ],

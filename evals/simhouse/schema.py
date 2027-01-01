@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
@@ -14,6 +15,7 @@ DEFAULT_SCENES_DIR = Path(__file__).resolve().parent / "scenes"
 _VALID_ROLES = frozenset({"adult", "teen", "child", "guest"})
 _VALID_ROOM_KINDS = frozenset({"private", "shared"})
 _VALID_WAKE_WORDS = frozenset({"off", "required"})
+_PLACE_RE = re.compile(r"^[a-z][a-z0-9_-]*$")
 
 # Single source of truth for allowed expectation kinds and their parameter names.
 # Tested equal to checks.py in test_simhouse.py.
@@ -46,7 +48,7 @@ CHECK_SPECS: dict[str, frozenset[str]] = {
 }
 
 SCENE_KEYS = frozenset({
-    "name", "description", "skills", "when", "room", "satellites",
+    "name", "description", "skills", "when", "place", "room", "satellites",
     "settings", "people", "house", "lines", "expect", "known_issue",
 })
 SETTINGS_KEYS = frozenset({
@@ -55,7 +57,7 @@ SETTINGS_KEYS = frozenset({
     "recording", "use_people", "still_learning", "llm_delay_s", "stt_delay_s",
     "tts_delay_s", "turn_deadline_s", "time_scale", "bad_claim", "bad_claim_kind",
     "timeout_s", "allow_zero_turns", "echo_guard_s", "variation_seed", "variation_index",
-    "barge_in_min_words", "trust_wake_model", "addressed",
+    "barge_in_min_words", "trust_wake_model", "addressed", "may_leave_house",
 })
 PERSON_KEYS = frozenset({"name", "role", "voice", "known", "account", "newcomer", "voice_similarity"})
 HOUSE_KEYS = frozenset({"default_room", "lights", "players", "books", "tracks", "weather", "fail_targets"})
@@ -215,6 +217,7 @@ class Scene:
     settings: dict[str, Any] = field(default_factory=dict)
     known_issue: str = ""
     source_path: str = ""
+    place: str = "home"
 
 
 def _parse_person(raw: dict[str, Any], idx: int) -> PersonSpec:
@@ -377,6 +380,9 @@ def parse_scene(data: dict[str, Any], *, source_path: str = "") -> Scene:
     if not name:
         raise ValueError("scene name must not be empty")
     room = str(data.get("room", "kitchen")).strip().lower()
+    place = str(data.get("place", "home")).strip().lower()
+    if not _PLACE_RE.fullmatch(place):
+        raise ValueError(f"scene {name!r}: invalid place {place!r} (expected lowercase letters, digits, '-' or '_')")
     sats_raw = data.get("satellites", "all")
     if sats_raw == "all":
         satellites = SATELLITES
@@ -438,6 +444,7 @@ def parse_scene(data: dict[str, Any], *, source_path: str = "") -> Scene:
         settings=settings,
         known_issue=str(data.get("known_issue", "")).strip(),
         source_path=source_path,
+        place=place,
     )
 
 
@@ -464,6 +471,7 @@ def scene_to_dict(scene: Scene) -> dict[str, Any]:
         "description": scene.description,
         "skills": list(scene.skills),
         "when": scene.when,
+        "place": scene.place,
         "room": scene.room,
         "satellites": list(scene.satellites),
         "settings": dict(scene.settings),
