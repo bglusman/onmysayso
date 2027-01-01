@@ -805,11 +805,10 @@ def test_children_may_not_play_unless_the_household_says_so(tmp_path):
         parse_config({**raw, "questions_allow_children": "yes"}, environ={})
 
 
-def test_child_voice_turn_gates_game_and_includes_child_play_prompt(tmp_path):
+def test_child_voice_turn_gates_game_and_includes_child_play_prompt(tmp_path, monkeypatch):
     import asyncio
     tests_dir = str(Path(__file__).resolve().parent)
-    if tests_dir not in sys.path:
-        sys.path.insert(0, tests_dir)
+    monkeypatch.syspath_prepend(tests_dir)
     from call_rig import Call, voice_call
     from household.questions import CHILD_PLAY_PROMPT, GAME_DESCRIPTION, GROWN_UP_REPLY
 

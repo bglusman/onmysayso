@@ -33,7 +33,7 @@ INVITATIONS = [
     "that can wait for now would you like to play a game of questions",  # the same, transcribed without punctuation
     "Hey Librarian, would you like to play a game of questions?",
     "Librarian, do you want to play a game of questions with me?",
-    "Would you like to play a game of questions, Librarian?",
+    "Would you like to play a game of questions, Say So?",
     "Do you want to play questions?",
     "Wanna play a game of questions?",
     "Do you wanna play a round of questions?",

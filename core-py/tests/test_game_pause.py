@@ -20,7 +20,7 @@ from household.questions import QUESTION_SCHEMA, Questions, RoomQuestions, contr
 GAME_KEY = ("gw", "!room:example.org")
 KEY = ("g", "r")
 PAUSING = ["stop", "Stop.", "Stop now, please.", "Please stop", "Could you stop?", "Librarian, stop", "That's all.",
-           "Okay, that's all, thanks", "Librarian, that's all", "That's all, Librarian.", "that's it", "all done",
+           "Okay, that's all, thanks", "Librarian, that's all", "That's all, Say So.", "that's it", "all done",
            "pause", "Pause the game.", "Pause, please", "Okay, pause the game now",
            "stop the game", "Librarian, stop the game", "Please stop the game", "Could you stop the game now?"]
 RESUMING = ["continue", "Resume.", "Keep going", "Okay, continue.", "Continue the game", "Librarian, resume the game please",
