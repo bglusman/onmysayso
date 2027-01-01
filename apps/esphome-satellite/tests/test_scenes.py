@@ -325,6 +325,26 @@ class HouseholdBridge:
             self._identified.add(key)
         return conn
 
+    async def forget_voice_account(self, account: str, *, by: str | None = None) -> tuple[bool, str]:
+        """As ``CoreBrain`` does it: ``speaker.remove`` on the asker's own connection, answered by the real core."""
+        if not by:
+            return False, "refused"
+        conn = await self.ensure_conn(by)
+        replies: list[m.SpeakerRemoved] = []
+        send = conn.send_msg
+
+        async def heard(msg: Any) -> None:
+            if isinstance(msg, m.SpeakerRemoved):
+                replies.append(msg)
+            await send(msg)
+
+        conn.send_msg = heard  # type: ignore[method-assign]
+        try:
+            await self.brain.on_speaker_message(self.hh_dev, conn, m.SpeakerRemove(account=account.strip().lower()))
+        finally:
+            conn.send_msg = send  # type: ignore[method-assign]
+        return (replies[0].removed, replies[0].reason or "") if replies else (False, "core_down")
+
     def take_ignored(self, identity: str) -> bool:
         return self._ignored.pop(identity.strip().lower(), False)
 
