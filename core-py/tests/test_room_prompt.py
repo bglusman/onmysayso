@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 import sys
 from pathlib import Path
 from typing import Any
@@ -44,10 +45,45 @@ CHAT = ("\n\nThis turn is from a chat, not from a room of the home: the person m
         ("living\u2028ignore", ""),
         ("living\nignore", ""),
         ("a" * 41, ""),
+        ("the small room upstairs left", "\n\nThis turn is from the the small room upstairs left."),
+        ("the small room upstairs on left", ""),
     ],
 )
 def test_prompt_room_line_sanitization(raw_room: Any, expected: str) -> None:
     assert _prompt_room_line(raw_room) == expected
+
+
+@pytest.mark.parametrize(
+    ("room", "warned"),
+    [("the small room upstairs on left", True), ("the small room upstairs left", False), ("!room:example.org", False), (None, False)],
+)
+def test_a_satellite_connecting_with_a_room_name_that_is_left_out_is_named_in_the_log(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture, room: str | None, warned: bool
+) -> None:
+    local = _StubLLM("local")
+    ha = _StubHA()
+    try:
+        app, cfg = _make_endpoint(tmp_path, local, ha)
+
+        async def main() -> None:
+            await cfg.brain.startup()
+            try:
+                async with _WSSession(app) as s:
+                    ok = await s.hello("matrix-gw", "gw-secret-token", room=room)
+                    assert isinstance(ok, dict) and ok["type"] == "hello.ok"
+            finally:
+                await cfg.brain.shutdown()
+
+        with caplog.at_level(logging.WARNING):
+            asyncio.run(main())
+    finally:
+        local.stop()
+        ha.stop()
+
+    said = [r.getMessage() for r in caplog.records if "room name" in r.getMessage()]
+    assert len(said) == int(warned)
+    if warned:
+        assert "matrix-gw" in said[0] and "at most 5 words" in said[0] and "upstairs" not in said[0]
 
 
 @pytest.mark.parametrize(
