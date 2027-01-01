@@ -122,7 +122,8 @@
       "weather",
       "alarms",
       "reminders",
-      "announce"
+      "announce",
+      "calculator"
     ],
     "target_picker": "exact",
     "addressed": "log",

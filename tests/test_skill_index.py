@@ -12,6 +12,7 @@ from typing import Any
 import pytest
 from onmysayso_programs.types import ProgramLimits
 from onmysayso_tools.builtin_routes import BUILTIN_ROUTE_NAMES, load_builtin_routes
+from onmysayso_tools.calculator_skill import CALCULATOR_SKILL
 from onmysayso_tools.home import HOME_TOOL
 from onmysayso_tools.skill_index import (
     ABILITY_BY_ID,
@@ -41,6 +42,7 @@ if str(CORE_PY) not in sys.path:
 from household.authority import TOOL_CAP, offered_tools, skill_refusal  # noqa: E402
 from household.policy import decide_turn  # noqa: E402
 from household.policy_engine import PolicyDispatcher  # noqa: E402
+from household.skill_spec import SkillRegistry  # noqa: E402
 from household.skills import MAX_SPOKEN_WORDS, skill_listing  # noqa: E402
 
 _ALL_PROFILES: tuple[tuple[str, str, str | None, bool], ...] = (
@@ -71,7 +73,7 @@ def _decision(ceiling: str, user: str | None, guest_hint: bool, *, private: bool
     return decide_turn(ceiling=ceiling, user=user, mode="private" if private else "normal", guest_hint=guest_hint)
 
 
-def _offered_names(dec: Any) -> set[str]:
+def _offered_names(dec: Any, *, skills: SkillRegistry | None = None) -> set[str]:
     dummy: Any = _Dummy()
     return {
         t.name
@@ -83,6 +85,7 @@ def _offered_names(dec: Any) -> set[str]:
             listening=SimpleNamespace(),
             media=dummy,
             recipes=dummy,
+            skills=skills,
         )
     }
 
@@ -223,7 +226,7 @@ def test_every_ability_row_matches_authority_across_all_profiles() -> None:
         who_text = entry.who_may()
         for label, ceiling, user, guest_hint in _ALL_PROFILES:
             dec = _decision(ceiling, user, guest_hint, private=False)
-            offered = _offered_names(dec)
+            offered = _offered_names(dec, skills=SkillRegistry((CALCULATOR_SKILL,)))
             expected_allowed = label in who_text.split(" (")[0].split(", ")
             for tool_name in entry.tools:
                 if tool_name == "run_program":
@@ -274,6 +277,10 @@ def test_what_can_you_do_names_alarms_reminders_announcements_the_game_and_learn
     assert len(said.split()) <= MAX_SPOKEN_WORDS
     assert "learning mode" in (skill_listing("what can you do", names | {f"srv{i}__tool" for i in range(3)}, socratic_available=True) or "")
     assert "announcements" not in (skill_listing("what can you do", names - {"announce"}) or "")
+    assert "do sums and unit conversions" in (skill_listing("what can you do", {"get_time", "calculator"}) or "")
+    assert "conversions" not in (skill_listing("what can you do", {"get_time"}) or "")
+    everything = skill_listing("what can you do", set(TOOL_CAP) | {"alarms", "reminders", "announce", "calculator"}, socratic_available=True) or ""
+    assert "say start learning mode" in everything and len(everything.split()) <= MAX_SPOKEN_WORDS, everything
 
 
 def test_spoken_what_can_you_do_is_at_most_45_words_and_per_person() -> None:
