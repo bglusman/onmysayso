@@ -12,6 +12,8 @@ LLM tool-calling bench with its household case sets and scorer.
 - `onmysayso_bench.eval_cases`, `.household_cases` (case sets), `.eval_score` (turn scoring).
 - `onmysayso_bench.router_eval`: `python -m onmysayso_bench.router_eval --backends ...` scores routers on the
   intents test split and records rows; `onmysayso_bench.replay` re-decides stored scores at new thresholds.
+- `onmysayso_bench.hardware`: `python -m onmysayso_bench.hardware --out run.json ...` and `--compare a.json b.json`
+  benchmark chat, decision, STT, TTS, and speaker embedding with a privacy-safe report (`docs/BENCHMARKING.md`).
 
 ## Standalone
 Internal dependencies: onmysayso-router, onmysayso-providers.

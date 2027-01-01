@@ -36,6 +36,10 @@ def params_match(gold: dict[str, Any], pred: dict[str, Any]) -> bool:
     return all(k in pred and _norm(pred[k]) == _norm(v) for k, v in gold.items())
 
 
+def _mean_or_none(vals: list[bool]) -> float | None:
+    return round(float(np.mean(vals)), 3) if vals else None
+
+
 def score(rows: list[dict[str, Any]], res: list[RouteResult]) -> dict[str, Any]:
     skill_rows = [(r, o) for r, o in zip(rows, res, strict=True) if r["kind"] == "skill"]
     nonskill = [(r, o) for r, o in zip(rows, res, strict=True) if r["kind"] != "skill"]
@@ -46,19 +50,17 @@ def score(rows: list[dict[str, Any]], res: list[RouteResult]) -> dict[str, Any]:
     lat = np.array([o.latency_ms for o in res])
     m = {
         "n": len(rows),
-        "skill_acc": round(float(np.mean(correct)), 3),
-        "skill_recall": round(float(np.mean([o.skill == r["skill"] for r, o in skill_rows])), 3),
-        "wrong_skill_rate": round(float(np.mean(
-            [o.skill is not None and o.skill != r["skill"] for r, o in skill_rows])), 3),
-        "false_fast_path_rate": round(float(np.mean([o.skill is not None for _, o in nonskill])), 3),
-        "ffp_open": round(float(np.mean([o.skill is not None for _, o in opn])), 3),
-        "ffp_ambiguous": round(float(np.mean([o.skill is not None for _, o in amb])), 3),
-        "ambiguity_detection": round(float(np.mean([o.ambiguous for _, o in amb])), 3),
-        "ambiguous_flag_on_skill": round(float(np.mean([o.ambiguous for _, o in skill_rows])), 3),
-        "param_exact": round(float(np.mean([params_match(r["params"], o.params)
-                                            for r, o in routed_ok])), 3) if routed_ok else None,
-        "p50_ms": round(float(np.percentile(lat, 50)), 1),
-        "p95_ms": round(float(np.percentile(lat, 95)), 1),
+        "skill_acc": _mean_or_none(correct),
+        "skill_recall": _mean_or_none([o.skill == r["skill"] for r, o in skill_rows]),
+        "wrong_skill_rate": _mean_or_none([o.skill is not None and o.skill != r["skill"] for r, o in skill_rows]),
+        "false_fast_path_rate": _mean_or_none([o.skill is not None for _, o in nonskill]),
+        "ffp_open": _mean_or_none([o.skill is not None for _, o in opn]),
+        "ffp_ambiguous": _mean_or_none([o.skill is not None for _, o in amb]),
+        "ambiguity_detection": _mean_or_none([o.ambiguous for _, o in amb]),
+        "ambiguous_flag_on_skill": _mean_or_none([o.ambiguous for _, o in skill_rows]),
+        "param_exact": _mean_or_none([params_match(r["params"], o.params) for r, o in routed_ok]),
+        "p50_ms": round(float(np.percentile(lat, 50)), 1) if lat.size else None,
+        "p95_ms": round(float(np.percentile(lat, 95)), 1) if lat.size else None,
         "cost_usd": round(sum(o.cost_usd for o in res), 6),
     }
     return m
