@@ -372,10 +372,15 @@ class LogMemory:
         return {"semantic_search": False, "dialectic": False, "remote": False}
 
 
+# The most events the in-process session window holds: a session that never pauses must not grow without end.
+SESSION_WINDOW_MAX = 2000
+
+
 class MemoryPolicy:
     """The single front door. Use this, never a backend directly.
 
-    * session window: one session per space; a new session id after ``idle_minutes`` without a turn
+    * session window: one session per space; a new session id after ``idle_minutes`` without a turn; at most the newest
+      ``SESSION_WINDOW_MAX`` events are held
     * ``append``: no-store and guest events go to the in-process window only; other writes are queued to a
       background thread (``flush()`` waits for them)
     * reads: filtered by ``Viewer.can_see`` (pushed down, then re-checked) before anything is returned; a guest
@@ -421,6 +426,7 @@ class MemoryPolicy:
 
     def append(self, event: Event) -> None:
         self._window.append(event)
+        del self._window[:-SESSION_WINDOW_MAX]
         if not (event.no_store or event.guest):
             self._q.put(event)
 

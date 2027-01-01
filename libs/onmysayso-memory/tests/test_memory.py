@@ -100,6 +100,15 @@ def test_policy_session_rolls_after_idle():
     assert b != a and p.recent(Viewer("robin")) == []
 
 
+def test_policy_window_stays_bounded_in_a_session_that_never_pauses(monkeypatch):
+    monkeypatch.setattr(memory_mod, "SESSION_WINDOW_MAX", 5)
+    p = MemoryPolicy(NoMemory())
+    sid = p.session_id()
+    for i in range(20):
+        p.append(ev(f"turn {i}", session=sid))
+    assert [e.text for e in p.recent(Viewer("robin"), 100)] == [f"turn {i}" for i in range(15, 20)]
+
+
 def test_mode_flags():
     assert mode_flags("normal") == ("household", False)
     assert mode_flags("private") == ("person", False)
