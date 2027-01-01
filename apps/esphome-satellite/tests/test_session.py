@@ -528,6 +528,36 @@ async def test_where_the_voice_tells_who_speaks_two_utterances_are_never_joined(
     assert brain.asked == ["turn off all the"]
 
 
+async def test_where_the_voice_tells_who_speaks_same_clear_voice_joins_and_other_does_not():
+    class ClearPicker:
+        def __init__(self, clear):
+            self._clear = list(clear)
+
+        async def clearly(self, pcm):
+            return self._clear.pop(0) if self._clear else None
+
+        async def pick(self, pcm):
+            return ACCOUNT
+
+    dev, brain = FakeDevice(), Brain()
+    async with running(dev, Stt("turn off all the", "office lights"), brain=brain,
+                       picker=ClearPicker([ACCOUNT, ACCOUNT]), listening={"unfinished_wait_s": 1.0}):
+        await dev.wake()
+        await dev.say(SPEECH)
+        await dev.say(SPEECH)
+        await until(lambda: brain.asked, 3)
+    assert brain.asked == ["turn off all the office lights"]
+
+    dev2, brain2 = FakeDevice(), Brain()
+    async with running(dev2, Stt("turn off all the", "office lights"), brain=brain2,
+                       picker=ClearPicker([ACCOUNT, "other-acct"]), listening={"unfinished_wait_s": 1.0}):
+        await dev2.wake()
+        await dev2.say(SPEECH)
+        await dev2.say(SPEECH)
+        await until(lambda: len(brain2.asked) == 2, 3)
+    assert brain2.asked == ["turn off all the", "office lights"]
+
+
 def test_flac_is_sent_as_it_is_made_and_is_the_same_sound():
     pcm, sent = noise(1.0, rate=24000), []
     flac = Flac(24000)

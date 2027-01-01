@@ -86,7 +86,7 @@ _SATELLITE: dict[str, str] = {
     "people.ask_kind": "Ask the kind when meeting someone new", "people.max_new_per_day": "New people allowed by voice per day",
     "people.sensitivity": "How sure it must be of a voice", "listening.wake": "Waits for its name", "listening.phrases": "Names it answers to",
     "listening.idle_s": "Seconds it keeps listening after an answer", "listening.listen_s": "Seconds it waits for somebody to speak",
-    "listening.conversation_max_s": "Longest conversation, in seconds", "listening.barge_in": "Can be interrupted", "echo.mode": "Can be interrupted",
+    "listening.conversation_max_s": "Longest conversation, in seconds", "listening.turn_silence_s": "How long it waits when you pause, in seconds", "listening.barge_in": "Can be interrupted", "echo.mode": "Can be interrupted",
     "listening.tone": "Tone when it wakes", "while_playing.behavior": "While something plays", "while_playing.sources": "What it can hear playing",
     "recording.enabled": "Records the sound", "device.wake_word": "Name it answers to",
 }

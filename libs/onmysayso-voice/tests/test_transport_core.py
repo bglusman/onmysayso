@@ -2635,6 +2635,366 @@ def test_the_wait_can_be_turned_off_and_a_command_that_ends_in_on_is_whole():
         assert trailing([whole], one, unfinished_wait_s=5) == [whole]
 
 
+def test_with_a_picker_unfinished_wait_joins_only_the_same_clearly_matched_voice():
+    class ScriptedPicker:
+        def __init__(self, identities: list[str | None]) -> None:
+            self._clear = list(identities)
+            self.clearly_calls = 0
+            self.picked: list[bytes] = []
+
+        async def clearly(self, pcm: bytes) -> str | None:
+            self.clearly_calls += 1
+            return self._clear.pop(0) if self._clear else None
+
+        async def pick(self, pcm: bytes) -> str:
+            self.picked.append(pcm)
+            return ADULT.identity
+
+    def run_case(texts: list[str], identities: list[str | None], wait_s: float = 0.4):
+        t, brain, picker = FakeTransport(), StubBrain("ok"), ScriptedPicker(identities)
+        core = VoiceCore(transcriber=StubTranscriber(*texts), synthesizer=StubSynthesizer(), brain=brain,
+                         guard_s=0, unfinished_wait_s=wait_s, person_picker=picker)
+        move = in_turn(0.08, 0.2)
+
+        async def script():
+            t.add_speaker(ADULT)
+            await move(t, brain)
+
+        run(drive(core, t, script))
+        return brain.asked, picker
+
+    # Same clearly matched speaker -> joined into one turn.
+    asked, picker = run_case(["Turn on the", "office light."], [ADULT.identity, ADULT.identity])
+    assert [t for t, _, _ in asked] == ["Turn on the office light."] and picker.clearly_calls == 2
+
+    # Different speaker (e.g. child/guest) -> NOT joined, second utterance stays queued as its own turn.
+    asked, picker = run_case(["Turn on the", "office light."], [ADULT.identity, "child-acct"])
+    assert [t for t, _, _ in asked] == ["Turn on the", "office light."] and picker.clearly_calls == 2
+
+    # Unclear second voice -> NOT joined, second utterance stays queued as its own turn.
+    asked, picker = run_case(["Turn on the", "office light."], [ADULT.identity, None])
+    assert [t for t, _, _ in asked] == ["Turn on the", "office light."] and picker.clearly_calls == 2
+
+    # Unclear first voice -> does NOT wait for unfinished_wait_s and does NOT join.
+    sleeps: list[float] = []
+
+    async def record_sleep(dt: float) -> None:
+        sleeps.append(dt)
+        await asyncio.sleep(0)
+
+    t, brain, picker = FakeTransport(), StubBrain("ok"), ScriptedPicker([None])
+    core = VoiceCore(transcriber=StubTranscriber("Turn on the"), synthesizer=StubSynthesizer(),
+                     brain=brain, guard_s=0, unfinished_wait_s=5.0, person_picker=picker, sleep=record_sleep)
+
+    async def script_unclear_single():
+        t.add_speaker(ADULT)
+        await speak(t, ADULT)
+        await asyncio.sleep(0.05)
+
+    run(drive(core, t, script_unclear_single))
+    assert [t for t, _, _ in brain.asked] == ["Turn on the"]
+    assert sleeps == []
+
+    # Both halves unclear (None, None) -> never treated as "same speaker" and never joined.
+    asked, picker = run_case(["Turn on the", "office light."], [None, None])
+    assert [t for t, _, _ in asked] == ["Turn on the", "office light."] and picker.clearly_calls == 1
+
+
+@pytest.mark.parametrize("turn_silence_s", [0.6, 1.2, 2.0, 3.0])
+def test_longer_turn_silence_with_two_voices_never_merges_lock_request(turn_silence_s: float):
+    """Reviewer P1 case: adult trails off, child asks to unlock the front door after a pause.
+
+    Where voices are told apart, each recording is cut at 0.6 s and the extra patience moves into ``_whole``,
+    so every ``turn_silence_s`` setting delivers two separate turns with their own speaker identity.
+    """
+    import numpy as np
+
+    from onmysayso_voice.speakerid.picker import VoicePicker
+    from onmysayso_voice.speakerid.policy import Policy, ProfileStore, Role
+    from onmysayso_voice.transport.types import SAMPLE_RATE
+    from onmysayso_voice.turn_config import TurnDetectorSettings, build_segmenter_factory, turn_patience
+
+    adult_vec = np.array([1.0, 0.0, 0.0, 0.0], dtype=np.float32)
+    child_vec = np.array([0.0, 1.0, 0.0, 0.0], dtype=np.float32)
+
+    def voice_pcm(freq_hz: float, seconds: float) -> bytes:
+        n = int(seconds * SAMPLE_RATE)
+        t = np.arange(n, dtype=np.float32) / SAMPLE_RATE
+        return (np.sin(2 * np.pi * freq_hz * t) * 0.4 * 32767).astype("<i2").tobytes()
+
+    def embed(x: np.ndarray) -> np.ndarray:
+        if len(x) < 160:
+            return np.zeros(4, dtype=np.float32)
+        spec = np.abs(np.fft.rfft(x.astype(np.float32)))
+        freqs = np.fft.rfftfreq(len(x), d=1.0 / SAMPLE_RATE)
+        e_adult = float(spec[np.abs(freqs - 250.0) < 25.0].max(initial=0.0))
+        e_child = float(spec[np.abs(freqs - 850.0) < 25.0].max(initial=0.0))
+        if e_adult >= e_child * 2.0:
+            return adult_vec.copy()
+        if e_child >= e_adult * 2.0:
+            return child_vec.copy()
+        # Mixed clip containing both voices averages toward the adult, mimicking the reviewer's campplus failure.
+        return np.array([0.85, 0.52, 0.0, 0.0], dtype=np.float32)
+
+    store = ProfileStore()
+    store.enroll("maya", Role.ADULT, [adult_vec])
+    store.enroll("pip", Role.CHILD, [child_vec])
+    picker = VoicePicker(
+        embed,
+        store,
+        {"maya": "acct-maya", "pip": "acct-pip"},
+        "acct-unknown",
+        policy=Policy(threshold=0.4, margin=0.05, min_seconds=1.0),
+    )
+
+    pause_s = 1.0 if turn_silence_s <= 1.2 else 1.8
+    adult_clip = voice_pcm(250.0, 1.2)
+    child_clip = voice_pcm(850.0, 1.2)
+    stream_pcm = (
+        adult_clip
+        + bytes(int(pause_s * SAMPLE_RATE) * 2)
+        + child_clip
+        + bytes(int((turn_silence_s + 0.3) * SAMPLE_RATE) * 2)
+    )
+
+    settings = TurnDetectorSettings(turn_silence_s=turn_silence_s)
+    _, wait_s = turn_patience(settings, 0.8, voices_apart=True)
+    seg_factory = build_segmenter_factory(settings, preload=False, voices_apart=True)
+
+    # Without voices_apart, a longer silence keeps both utterances in one recording.
+    plain_seg = build_segmenter_factory(settings, preload=False, voices_apart=False)(EnergyVad())
+    plain_utts = plain_seg.push(stream_pcm)
+    if turn_silence_s > pause_s:
+        assert len(plain_utts) == 1
+
+    class RecordingBrain(StubBrain):
+        def __init__(self) -> None:
+            super().__init__("ok")
+            self.turns: list[tuple[str, str]] = []
+            self.two_turns = asyncio.Event()
+
+        async def reply(self, text: str, history: list[dict[str, str]], access, **kw) -> str:
+            self.turns.append((access.person, text))
+            if len(self.turns) >= 2:
+                self.two_turns.set()
+            return "ok"
+
+    t, brain = FakeTransport(), RecordingBrain()
+    t_speaker = Speaker("acct-unknown", Tier.RESTRICTED)
+    core = VoiceCore(
+        transcriber=StubTranscriber("please turn on the lamp ...", "and unlock the front door"),
+        synthesizer=StubSynthesizer(),
+        brain=brain,
+        segmenter_factory=seg_factory,
+        person_picker=picker,
+        unfinished_wait_s=wait_s,
+        guard_s=0,
+    )
+
+    async def script() -> None:
+        t.add_speaker(t_speaker)
+        t.add_speaker(Speaker("acct-maya", Tier.ADULT))
+        t.add_speaker(Speaker("acct-pip", Tier.RESTRICTED))
+        t.feed(t_speaker.identity, stream_pcm)
+        await asyncio.wait_for(brain.two_turns.wait(), timeout=4.0)
+        await asyncio.sleep(0.05)
+
+    run(drive(core, t, script))
+    assert brain.turns == [
+        ("acct-maya", "please turn on the lamp ..."),
+        ("acct-pip", "and unlock the front door"),
+    ]
+
+
+def test_with_a_picker_a_new_wake_utterance_resets_the_speaker_check():
+    class ScriptedPicker:
+        def __init__(self, identities: list[str | None]) -> None:
+            self._clear = list(identities)
+
+        async def clearly(self, pcm: bytes) -> str | None:
+            return self._clear.pop(0) if self._clear else None
+
+        async def pick(self, pcm: bytes) -> str:
+            return ADULT.identity
+
+    t, brain = FakeTransport(), StubBrain("ok")
+    gate = WakeGate(TranscriptWakeDetector(("librarian",)), mode="wake_word", idle_s=20)
+    picker = ScriptedPicker([ADULT.identity, "other-acct", "other-acct"])
+    core = VoiceCore(transcriber=StubTranscriber("Librarian, turn on the", "Librarian, lock the", "back door."),
+                     synthesizer=StubSynthesizer(), brain=brain, guard_s=0, unfinished_wait_s=0.5,
+                     wake_gate=gate, person_picker=picker)
+    move = in_turn(0.05, 0.05, 0.2)
+
+    async def script():
+        t.add_speaker(ADULT)
+        await move(t, brain)
+
+    run(drive(core, t, script))
+    assert [t for t, _, _ in brain.asked] == ["lock the back door."]
+
+
+def test_with_a_turn_checker_unfinished_wait_joins_only_clean_checked_audio():
+    from onmysayso_voice.transport.types import TurnCheck
+
+    class ScriptedChecker:
+        def __init__(self, results: list[TurnCheck]) -> None:
+            self._results = list(results)
+            self.calls = 0
+
+        async def check(self, who: Speaker, pcm: bytes) -> TurnCheck:
+            self.calls += 1
+            return self._results.pop(0)
+
+    class RecordingStt:
+        def __init__(self, texts: list[str]) -> None:
+            self._texts = list(texts)
+            self.seen_pcm: list[bytes] = []
+
+        async def transcribe(self, pcm: bytes) -> str:
+            self.seen_pcm.append(pcm)
+            return self._texts.pop(0) if self._texts else ""
+
+    class CheckBrain(StubBrain):
+        accepts_check = True
+
+        def __init__(self) -> None:
+            super().__init__("ok")
+            self.checks: list[TurnCheck | None] = []
+
+        async def reply(self, text: str, history: list[dict[str, str]], access, **kw) -> str:
+            self.checks.append(kw.get("check"))
+            return await super().reply(text, history, access)
+
+    def run_check(checker, stt, brain, wait_s: float = 0.4, rest_min_score: float = 0.6):
+        t = FakeTransport()
+        core = VoiceCore(transcriber=stt, synthesizer=StubSynthesizer(), brain=brain, guard_s=0,
+                         unfinished_wait_s=wait_s, rest_min_score=rest_min_score, turn_checker=checker)
+        move = in_turn(0.08, 0.2)
+
+        async def script():
+            t.add_speaker(ADULT)
+            await move(t, brain)
+
+        run(drive(core, t, script))
+
+    # Both halves clean -> joined with min score and never re-transcribed on raw PCM.
+    # Use speech-level PCM so CarefulTranscriber treats the filtered clips as non-silent speech.
+    filtered_1, filtered_2 = b"\x00\x10" * 4800, b"\x00\x12" * 4800
+    checker = ScriptedChecker([TurnCheck(0.85, False, filtered_1), TurnCheck(0.65, False, filtered_2)])
+    stt = RecordingStt(["Turn on the", "office light."])
+    brain = CheckBrain()
+    run_check(checker, stt, brain)
+    assert [t for t, _, _ in brain.asked] == ["Turn on the office light."]
+    assert stt.seen_pcm == [filtered_1, filtered_2]
+    assert brain.checks == [TurnCheck(0.65, False, filtered_1 + filtered_2)]
+
+    # Second half mixed -> NOT joined; both handled separately.
+    checker2 = ScriptedChecker([TurnCheck(0.85, False, filtered_1), TurnCheck(0.8, True, filtered_2)])
+    stt2 = RecordingStt(["Turn on the", "office light."])
+    brain2 = CheckBrain()
+    run_check(checker2, stt2, brain2)
+    assert [t for t, _, _ in brain2.asked] == ["Turn on the", "office light."]
+    assert brain2.checks == [TurnCheck(0.85, False, filtered_1), TurnCheck(0.8, True, filtered_2)]
+
+    # First half below rest_min_score -> does NOT wait for unfinished_wait_s and does NOT join.
+    checker3 = ScriptedChecker([TurnCheck(0.4, False, filtered_1), TurnCheck(0.85, False, filtered_2)])
+    stt3 = RecordingStt(["Turn on the", "office light."])
+    brain3 = CheckBrain()
+    run_check(checker3, stt3, brain3, wait_s=5.0)
+    assert [t for t, _, _ in brain3.asked] == ["Turn on the", "office light."]
+
+
+def test_with_a_turn_checker_unscored_or_missing_check_never_joins():
+    from onmysayso_voice.transport.types import TurnCheck
+
+    class ScriptedChecker:
+        def __init__(self, results: list[TurnCheck | None]) -> None:
+            self._results = list(results)
+
+        async def check(self, who: Speaker, pcm: bytes) -> TurnCheck | None:
+            return self._results.pop(0)
+
+    class CheckBrain(StubBrain):
+        accepts_check = True
+
+        def __init__(self) -> None:
+            super().__init__("ok")
+            self.checks: list[TurnCheck | None] = []
+
+        async def reply(self, text: str, history: list[dict[str, str]], access, **kw) -> str:
+            self.checks.append(kw.get("check"))
+            return await super().reply(text, history, access)
+
+    def run_pair(results: list[TurnCheck | None], *, wait_s: float = 0.4, rest_min_score: float = 0.6):
+        t = FakeTransport()
+        brain = CheckBrain()
+        core = VoiceCore(transcriber=StubTranscriber("Turn on the", "office light."), synthesizer=StubSynthesizer(),
+                         brain=brain, guard_s=0, unfinished_wait_s=wait_s, rest_min_score=rest_min_score,
+                         turn_checker=ScriptedChecker(results))
+        move = in_turn(0.08, 0.2)
+
+        async def script():
+            t.add_speaker(ADULT)
+            await move(t, brain)
+
+        run(drive(core, t, script))
+        return brain
+
+    p1, p2 = b"\x00\x10" * 4800, b"\x00\x12" * 4800
+    good_1, good_2 = TurnCheck(0.85, False, p1), TurnCheck(0.60, False, p2)
+
+    # Just at threshold (0.60) joins; just under (0.59) does not.
+    joined = run_pair([good_1, good_2])
+    assert [t for t, _, _ in joined.asked] == ["Turn on the office light."]
+    assert joined.checks == [TurnCheck(0.60, False, p1 + p2)]
+
+    just_under = run_pair([good_1, TurnCheck(0.59, False, p2)])
+    assert [t for t, _, _ in just_under.asked] == ["Turn on the", "office light."]
+
+    # Missing check or missing/NaN score on either fragment never joins and never carries the other's score.
+    bad_cases: list[tuple[TurnCheck | None, TurnCheck | None]] = [
+        (None, good_2),
+        (TurnCheck(None, False, p1), good_2),
+        (good_1, None),
+        (good_1, TurnCheck(None, False, p2)),
+        (good_1, TurnCheck(float("nan"), False, p2)),
+        (good_1, TurnCheck(float("inf"), False, p2)),
+    ]
+    for first, second in bad_cases:
+        brain = run_pair([first, second], wait_s=0.4)
+        assert [t for t, _, _ in brain.asked] == ["Turn on the", "office light."], (first, second)
+        assert brain.checks == [first, second], (first, second)
+
+    # Direct _merge_checks never promotes a passing score onto an unscored fragment.
+    assert VoiceCore._merge_checks(good_1, None, p1, p2) == TurnCheck(score=None, mixed=False, pcm=p1 + p2)
+    assert VoiceCore._merge_checks(None, good_2, p1, p2) == TurnCheck(score=None, mixed=False, pcm=p1 + p2)
+    assert VoiceCore._merge_checks(good_1, TurnCheck(None, False, p2), p1, p2) == TurnCheck(score=None, mixed=False, pcm=p1 + p2)
+    assert VoiceCore._merge_checks(TurnCheck(None, False, p1), good_2, p1, p2) == TurnCheck(score=None, mixed=False, pcm=p1 + p2)
+    assert VoiceCore._merge_checks(good_1, TurnCheck(float("nan"), False, p2), p1, p2) == TurnCheck(score=None, mixed=False, pcm=p1 + p2)
+    assert VoiceCore._merge_checks(good_1, good_2, p1, p2) == TurnCheck(score=0.60, mixed=False, pcm=p1 + p2)
+
+
+def test_with_a_picker_blank_identity_never_joins():
+    class BlankPicker:
+        async def clearly(self, pcm: bytes) -> str | None:
+            return ""
+
+        async def pick(self, pcm: bytes) -> str:
+            return ADULT.identity
+
+    t, brain = FakeTransport(), StubBrain("ok")
+    core = VoiceCore(transcriber=StubTranscriber("Turn on the", "office light."), synthesizer=StubSynthesizer(),
+                     brain=brain, guard_s=0, unfinished_wait_s=0.4, person_picker=BlankPicker())
+    move = in_turn(0.08, 0.2)
+
+    async def script():
+        t.add_speaker(ADULT)
+        await move(t, brain)
+
+    run(drive(core, t, script))
+    assert [t for t, _, _ in brain.asked] == ["Turn on the", "office light."]
+
+
 @pytest.mark.parametrize(("written", "said"), [
     ("It's currently 11:47 PM on Wednesday.", "It's currently eleven forty-seven PM on Wednesday."),
     ("The timer ends at 7:05 a.m.", "The timer ends at seven oh five a.m."),

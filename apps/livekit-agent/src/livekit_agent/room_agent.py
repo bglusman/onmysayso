@@ -15,7 +15,7 @@ from livekit.plugins import openai as lk_openai
 from livekit.plugins import silero
 from onmysayso_voice.speakerid.policy import VoiceChannel
 from onmysayso_voice.transport import BargeIn, TranscriptWakeDetector, VoiceActivity, VoiceCore, WakeGate
-from onmysayso_voice.turn_config import TurnDetectorError, build_segmenter_factory
+from onmysayso_voice.turn_config import TurnDetectorError, build_segmenter_factory, turn_patience
 from onmysayso_voice.transport.raw_audio import RecordingStatus, check_recording_dir
 
 from onmysayso_client.core_brain import CoreBrain
@@ -83,8 +83,14 @@ def build_core(cfg: Config, environ: Mapping[str, str] | None = None, *, room: s
     voice_gate = voice_gate_for(cfg)
     # One gate per call (build_core runs per call): the mode a voice switches it to dies with the call.
     gate = WakeGate(TranscriptWakeDetector(cfg.wake_phrases), mode=cfg.wake_mode_for(room), idle_s=cfg.wake_idle_s)
+    voices_apart = picker is not None or (
+        cfg.brain == "core" and (
+            cfg.people is not None or (cfg.core is not None and cfg.core.voice_check != "off")
+        )
+    )
+    _, unfinished_wait_s = turn_patience(cfg.turn_detector, 0.8, voices_apart=voices_apart)
     try:
-        segmenter_factory = build_segmenter_factory(cfg.turn_detector, preload=True)
+        segmenter_factory = build_segmenter_factory(cfg.turn_detector, preload=True, voices_apart=voices_apart)
     except TurnDetectorError as exc:
         raise ConfigError(str(exc)) from exc
     if cfg.brain == "core":
@@ -142,6 +148,7 @@ def build_core(cfg: Config, environ: Mapping[str, str] | None = None, *, room: s
                          game_timeout_s=timeout_s, policy=policy, wake_gate=gate,
                          reply_target_words=cfg.reply_target_max_words, reply_absolute_words=cfg.reply_absolute_max_words,
                          reply_detail_words=cfg.reply_detail_max_words, stream_first_sentence=cfg.stream_first_sentence,
+                         unfinished_wait_s=unfinished_wait_s,
                          rest_min_score=cfg.core.reidentify_min_score, barge_words=cfg.barge_in_min_words,
                          barge_verify_ms=cfg.barge_in_verify_ms, voice_gate=voice_gate, barge_voice_ms=cfg.barge_in_voice_ms,
                          barge_pause=cfg.barge_in_pause,

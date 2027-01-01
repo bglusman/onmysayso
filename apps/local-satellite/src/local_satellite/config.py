@@ -43,7 +43,7 @@ _KEYS = {
     "stt": {"host", "port", "language"},
     "tts": {"host", "port", "voice", "sample_rate"},
     "listening": {"wake", "trust_wake_model", "allow_pre_wake_transcription", "phrases", "idle_s", "conversation_max_s", "unfinished_wait_s", "tone", "score", "threshold", "models_dir",
-                  "turn_detector", "voxturn_model_dir", "turn_detector_eot_threshold", "turn_detector_min_silence_ms", "yield_to_calls", "ignore_apps"},
+                  "turn_silence_s", "turn_detector", "voxturn_model_dir", "turn_detector_eot_threshold", "turn_detector_min_silence_ms", "yield_to_calls", "ignore_apps"},
     "echo": {"mode", "barge_in_ms", "barge_in_min_words", "barge_in_verify_ms", "barge_in_voice_ms", "barge_in_pause", "guard_ms"},
     "reply": {"target_max_words", "detail_max_words", "stream_first_sentence"},
 }
@@ -187,7 +187,7 @@ def parse_config(raw: dict[str, Any]) -> Config:
     threshold = number(listening, "threshold", "[listening] threshold", 0.15, float, errors, positive=True)
     tone = flag(listening, "tone", "[listening] tone", True, errors)
     trust = flag(listening, "trust_wake_model", "[listening] trust_wake_model", False, errors)
-    turn_detector = parse_turn_detector_settings(listening, "[listening]", errors)
+    turn_detector = parse_turn_detector_settings(listening, "[listening]", errors, voices_apart=people is not None)
     calls = flag(listening, "yield_to_calls", "[listening] yield_to_calls", True, errors)
     raw_ignored = listening.get("ignore_apps", [])
     if not isinstance(raw_ignored, list) or not all(isinstance(name, str) and name.strip() for name in raw_ignored):

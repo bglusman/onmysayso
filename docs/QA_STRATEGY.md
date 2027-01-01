@@ -48,7 +48,7 @@ end-to-end entry-point wiring tests are planned.)*
 
 Also enforce **anti-footgun config invariants**:
 - No dead required config fields (every required field like `[room] name` reaches its consumer).
-- Reject `min_silence_ms > hang_ms - 150` (note: `turn_config.py` currently enforces `> HANG_MS - HEADROOM_MS` regardless of `turn_detector`, intentionally accepting `450` and rejecting `451`).
+- Reject `min_silence_ms > hang_ms - 150` (`turn_config.py` enforces this against the room's configured `turn_silence_s`, default `0.6 s` = `600 ms`, accepting `450` and rejecting `451` at the default; when `turn_silence_s` is changed, the headroom scales with it, except that where voices are told apart each recording is capped at `600 ms` so `min_silence_ms` stays at most `450`).
 - Changing `room.kind` never disables enrollment or silently changes recording consent.
 - Shared defaults stay aligned across `esphome-satellite`, `local-satellite`, and `livekit-agent`.
 

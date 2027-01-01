@@ -5,6 +5,8 @@ from __future__ import annotations
 import tomllib
 from typing import Any
 
+from onmysayso_voice.turn_config import DEFAULT_TURN_SILENCE_S, MAX_TURN_SILENCE_S, MIN_TURN_SILENCE_S
+
 from household_admin import pairing
 from household_admin.engine import Context
 from household_admin.operations import registry
@@ -17,7 +19,7 @@ from household_admin.words import a, satellite_name
 
 _PLACE = thing({"name": STR, "has_home_control": flag(), "has_speakers": flag(), "timezone": STR, "until": STR})
 _WHO = thing({"person": STR, "role": STR, "account": STR})
-_LISTENING = thing({"wake": STR, "names": listing(STR), "after_answer_s": maybe(number()), "conversation_max_s": number(), "interrupt": flag(),
+_LISTENING = thing({"wake": STR, "names": listing(STR), "after_answer_s": maybe(number()), "conversation_max_s": number(), "turn_silence_s": number(), "interrupt": flag(),
                     "while_playing": STR, "hears_playing": listing(STR), "tone": maybe(flag())})
 _ONE = thing({
     "id": STR, "name": STR, "kind": STR, "room": STR, "place": STR, "room_kind": STR, "owner": STR, "who": listing(_WHO), "privacy": STR,
@@ -58,6 +60,7 @@ def _describe(draft: Draft, device: dict[str, Any], now: dict[str, Any]) -> dict
         "listening": {
             "wake": "acoustic" if voice else cfg.wake, "names": [w.replace("_", " ") for w in cfg.wake_words] if voice else list(cfg.phrases),
             "after_answer_s": cfg.listen_s if voice else cfg.idle_s, "conversation_max_s": cfg.conversation_max_s,
+            "turn_silence_s": cfg.turn_detector.turn_silence_s,
             "interrupt": cfg.barge_in if voice else cfg.echo != "mute", "tone": None if voice else cfg.tone,
             "while_playing": cfg.playback.behavior if voice and cfg.playback.sources else "", "hears_playing": list(cfg.playback.sources) if voice else []}})
     return out
@@ -165,6 +168,7 @@ def set_unknown(ctx: Context, draft: Draft, args: dict[str, Any]) -> str:
                restart=Restart.SATELLITE, needs=("satellite",), takes={
                    "satellite": SATELLITE, "after_answer_s": number(1, 120, what="seconds it keeps listening after an answer"),
                    "conversation_max_s": number(10, 1800, what="after this long its name is needed again"),
+                   "turn_silence_s": number(MIN_TURN_SILENCE_S, MAX_TURN_SILENCE_S, what="seconds it waits when you pause"),
                    "interrupt": flag("talking over an answer stops it"), "tone": flag("a short tone when it wakes"),
                    "while_playing": choice("careful", "button", "off", what="careful: only known voices count; button: only the button wakes it"),
                    "wake": choice("acoustic", "off", what="off: it answers everything it hears")})
@@ -176,6 +180,11 @@ def set_listening(ctx: Context, draft: Draft, args: dict[str, Any]) -> str:
         changes[("listening", "listen_s" if voice else "idle_s")] = args["after_answer_s"]
     if "conversation_max_s" in args:
         changes[("listening", "conversation_max_s")] = args["conversation_max_s"]
+    if "turn_silence_s" in args:
+        listening_raw = draft.satellite(device_id).get("listening")
+        has_key = isinstance(listening_raw, dict) and "turn_silence_s" in listening_raw
+        if args["turn_silence_s"] != DEFAULT_TURN_SILENCE_S or has_key:
+            changes[("listening", "turn_silence_s")] = args["turn_silence_s"]
     if "interrupt" in args:
         changes[("listening", "barge_in") if voice else ("echo", "mode")] = args["interrupt"] if voice else ("software" if args["interrupt"] else "mute")
     only_voice, only_computer = {"while_playing"} & set(args), {"tone", "wake"} & set(args)
