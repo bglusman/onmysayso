@@ -29,7 +29,7 @@ from onmysayso_tools.home import LOCK_DOMAINS
 from onmysayso_tools.skill_spec import Skill
 from onmysayso_voice.speakerid.policy import Policy, ProfileStore, changing, close_map
 
-from household_admin.core import REQUEST_LOG_DIR, HouseholdConfig
+from household_admin.core import LOCAL_SCENES_DIR, MARKED_MOMENTS_DIR, REQUEST_LOG_DIR, HouseholdConfig
 from household_admin.files import read_json
 from household_admin.store import Draft, Refused, Workspace, not_found, satellite_config
 from household_admin.words import host_of, satellite_name
@@ -41,6 +41,8 @@ CORE_UNIT = "onmysayso-core.service"
 STAMP_FILE = ".onmysayso-stamp.json"
 DEFAULT_CONFIG_DIR = "/etc/onmysayso"
 _HEX64 = re.compile(r"[0-9a-f]{64}")
+_MARK_FILE = re.compile(r"[0-9a-f]{12}\.json")
+_SCENE_FILE = re.compile(r"[0-9a-f]{12}\.yaml")
 MOST_READ = 20_000_000  # bytes of the record that are read for one look
 PRIVATE = {"private": True, "satellite": "", "person": "", "heard": "", "reply": "", "did": "", "why": "", "skill": "", "outcome": "", "ms": None}
 GAPS = {
@@ -333,10 +335,38 @@ class RealLive:
             return [_shown(t) for t in self._turns(files)], says
         return [_shown(t) for t in self._turns(files)], ""
 
+    def _matching_files(self, subdir: str, pattern: re.Pattern[str]) -> list[Path] | None:
+        cfg = self._ws.current().cfg
+        if cfg is None:
+            return None
+        folder = cfg.state_dir.expanduser() / subdir
+        try:
+            info = folder.lstat()
+        except FileNotFoundError:
+            return []
+        except PermissionError:
+            return None
+        if not stat.S_ISDIR(info.st_mode):
+            return []
+        try:
+            out: list[Path] = []
+            for p in sorted(folder.iterdir()):
+                if not pattern.fullmatch(p.name):
+                    continue
+                if stat.S_ISREG(p.lstat().st_mode):
+                    out.append(p)
+            return out
+        except PermissionError:
+            return None
+
     def delete_activity(self) -> int:
         if (files := self._records()) is None:
             raise Refused(f"{NOT_VISIBLE} So nothing was deleted.", code="not_visible")
-        for path in files:
+        moments = self._matching_files(MARKED_MOMENTS_DIR, _MARK_FILE)
+        scenes = self._matching_files(LOCAL_SCENES_DIR, _SCENE_FILE)
+        if moments is None or scenes is None:
+            raise Refused(f"{NOT_VISIBLE} So nothing was deleted.", code="not_visible")
+        for path in (*files, *moments, *scenes):
             path.unlink(missing_ok=True)
         return len(files)
 

@@ -77,9 +77,11 @@ from household.config import (
 )
 from household.decisions import (
     LOWERED_TO_RESTRICTED, CarriedYesFacts, MemoryKeepFacts, MemoryKeepOutcome, MemoryReadsFacts, MemoryStartFacts,
-    MemoryVisibilityFacts, OpenQuestionFacts, UnsureWakeFacts, decide, unwrap_decision)
+    MemoryVisibilityFacts, MistakeCaptureFacts, ModelRouteFacts, OpenQuestionFacts, UnsureWakeFacts, decide, unwrap_decision)
 from household.confirm import ANSWER_S, ConfirmKey, ConfirmOffer, read_answer, read_offer_answer, unknown_voice_name
 from household.forget import Asked, ForgetRequest
+from household.marked_moments import (
+    MarkedMoments, NOTHING_TO_SAVE_REPLY, NOTED_REPLY, SATELLITE_KINDS, RecentTurn, parse_mark)
 from household.gathering import ContactList, GatheringService, HouseholdId, LocalLink, PeerId
 from household.gateway import reauth_qualifies, DemotionLedger, GatewayRegistry, SlotState, SlotView, account_tag, is_voice_newcomer_account
 from household.llm import AbortableOpenAIToolChat, BrainError, CancelHandle, ErrorCategory, TurnCancelled
@@ -156,6 +158,44 @@ OPEN_QUESTION_S = 60.0  # how long after a question ends a follow-up answer on t
 
 def _always_valid() -> bool:
     return True
+
+
+def _satellite_kind(
+    conn: Any,
+    *,
+    asking_room: str | None,
+    in_house: bool,
+    voice: m.SpeakerVoice | None,
+    listening_mode: str | None,
+    reply_max_words: int | None,
+    turn_source: str | None,
+) -> str:
+    raw = getattr(conn, "satellite_kind", None)
+    if raw in SATELLITE_KINDS:
+        return raw
+    if not in_house or (isinstance(asking_room, str) and asking_room.startswith(("!", "#"))):
+        if voice is not None or listening_mode is not None or reply_max_words is not None or turn_source is not None:
+            return "matrix_call"
+        return "matrix_chat"
+    return "room_speaker"
+
+
+def _turn_input(
+    raw_turn_source: str | None,
+    *,
+    satellite: str,
+    in_house: bool,
+    voice: m.SpeakerVoice | None,
+    listening_mode: str | None,
+    reply_max_words: int | None,
+) -> str:
+    if raw_turn_source == "followup":
+        return "followup"
+    if raw_turn_source == "wake":
+        return "wake"
+    if satellite == "matrix_call" or (not in_house and (voice is not None or listening_mode is not None or reply_max_words is not None)):
+        return "call"
+    return "typed"
 
 
 @dataclass(frozen=True)
@@ -289,8 +329,22 @@ class _AssistantAdapter:
         pending_before: ConfirmOffer | None = None, followup_rooms: tuple[str, ...] = (), last_speaker_room: str | None = None,
         announce_host: Any = None, skill_extra: Mapping[str, Mapping[str, Any]] | None = None,
         caller: CallerTarget | None = None,
+        marked_moments: MarkedMoments | None = None,
+        mark_device_id: str = "",
+        mark_place: str = DEFAULT_PLACE,
+        mark_voice_known: bool = False,
+        mark_smoke: bool = False,
+        mark_satellite: str = "room_speaker",
+        mark_may_leave_house: bool = False,
     ) -> None:
         self.caller = caller
+        self.marked_moments = marked_moments
+        self.mark_device_id = mark_device_id
+        self.mark_place = mark_place
+        self.mark_voice_known = mark_voice_known
+        self.mark_smoke = mark_smoke
+        self.mark_satellite = mark_satellite
+        self.mark_may_leave_house = mark_may_leave_house
         self.announce_host = announce_host
         self.seconds_left: Callable[[], float] | None = None  # of the turn
         self.skill_extra = skill_extra or {}
@@ -392,6 +446,9 @@ class _TurnLog:
     heard_instead: str = ""  # nothing was said, because what was done is heard; this is what it was
     addr_lock: threading.Lock = field(default_factory=threading.Lock)
     addr_logged: bool = False
+    mark_turn: bool = False
+    mark_skip_memory: bool = False
+    mark_tainted: bool = False
 
     @property
     def devices(self) -> tuple[str, ...] | None:
@@ -581,8 +638,29 @@ def _holds_private(memory: Any, viewer: Viewer, command: str) -> bool:
             or texts(memory.recent(viewer)) != texts(memory.recent(public))):
         return True
     # Last, because a remote backend is sent the words: a turn already known to hold private content never asks it.
-    return not viewer.guest and texts(memory.search(command, viewer, "person", 3)) != texts(
-        memory.search(command, public, "person", 3))
+    if not viewer.guest and texts(memory.search(command, viewer, "person", 3)) != texts(
+        memory.search(command, public, "person", 3)):
+        return True
+    return False
+
+
+def _holds_non_own_private(
+    memory: Any, viewer: Viewer, command: str, *, keeps_to_self: bool, has_history_taint: bool,
+) -> bool:
+    """True when ``_holds_private`` fired for anything beyond a teen's or own-memory child's own normal turns."""
+    if has_history_taint or not keeps_to_self or not viewer.local:
+        return True
+    public = Viewer(viewer.profile, local=False, guest=viewer.guest)
+
+    def texts(events: list[Any]) -> list[tuple[str, str]]:
+        return [(e.kind, e.text) for e in events]
+
+    return (
+        memory.profile(viewer) != memory.profile(public)
+        or memory.open_items(viewer) != memory.open_items(public)
+        or (not viewer.guest and texts(memory.search(command, viewer, "person", 3)) != texts(
+            memory.search(command, public, "person", 3)))
+    )
 
 
 
@@ -622,6 +700,8 @@ class HouseholdAgent(Agent):
         if cancel.is_set() or not still_valid():
             raise TurnCancelled("turn cancelled")
         game: RoomQuestions | None = getattr(self.assistant, "questions", None)
+        activity_on = game is not None and game.active()
+        has_appeal = bool(game.is_appeal(command)) if game is not None else False
         socratic: SocraticSession | None = getattr(self.assistant, "socratic", None)
         listening: ListeningRequest | None = getattr(self.assistant, "listening", None)
         cursors: RecipeCursors | None = getattr(self.assistant, "recipe_cursors", None)
@@ -633,7 +713,7 @@ class HouseholdAgent(Agent):
         _offer_key: OfferKey | None = getattr(self.assistant, "offer_key", None)
         # A plain "disable wake word" is not left to the model: it answered from the prompt and never called the tool.
         asked = listening_directive(command)
-        if asked is not None and getattr(self.assistant, "fixed_listening", False) and (game is None or not game.active()):
+        if asked is not None and getattr(self.assistant, "fixed_listening", False) and not activity_on:
             if _offer_store is not None and _offer_key is not None:
                 _offer_store.clear(_offer_key)
             turn_log.route["tools"] = []
@@ -680,6 +760,13 @@ class HouseholdAgent(Agent):
         viewer = Viewer(self.user, local=models.viewer_local, guest=guest)
         # Classify private context from what the model's viewer receives, never from withheld private records.
         holds_private = _holds_private(self.memory, viewer, command)
+        has_history_taint = bool(getattr(getattr(self.memory, "_history", None), "has_taint", lambda: False)())
+        if holds_private:
+            turn_log.mark_tainted = _holds_non_own_private(
+                self.memory, viewer, command, keeps_to_self=decision.keeps_to_self, has_history_taint=has_history_taint,
+            )
+        else:
+            turn_log.mark_tainted = has_history_taint
         order = [m for m in ([self.hosted, self.local] if use_hosted else [self.local]) if m is not None]
         if self._open_q is not None and not (order and all(
                 (m is self.local and self.local_is_private) or self._open_q.hosted_ok
@@ -705,7 +792,6 @@ class HouseholdAgent(Agent):
         mcp: TurnMcp | None = getattr(self.assistant, "mcp", None)
         # A plain "stop" is for the game being played or the learning mode first, and then for what runs in the background. A
         # paused game has stopped already. "Stop the ..." is for the model: it is told what runs, and can stop it.
-        activity_on = game is not None and game.active()
         busy = activity_on or (socratic is not None and socratic.active)
         prog: TurnPrograms | None = getattr(self.assistant, "programs", None)
         mode_directive = directive(command)
@@ -757,8 +843,16 @@ class HouseholdAgent(Agent):
                                  device_id=(c.device_id if (c := getattr(self.assistant, "caller", None)) is not None else None)) is not None)
         )
         pending_route: PendingRoute | None = None
-        if ((addr_cfg := getattr(self.assistant, "addressed_cfg", ("off", 0.05, 0.30, "parallel")))[0] in ("log", "on")
-                and (raw_src := getattr(self.assistant, "turn_source", None)) is not None and raw_src != "engaged"
+        addr_verdict: dict[str, Any] | None = None
+        addr_cfg = getattr(self.assistant, "addressed_cfg", ("off", 0.05, 0.30, "parallel"))
+        raw_src = getattr(self.assistant, "turn_source", None)
+        is_followup_mark = (
+            raw_src == "followup"
+            and parse_mark(command) is not None
+            and not has_appeal
+        )
+        if (addr_cfg[0] in ("log", "on")
+                and raw_src is not None and raw_src != "engaged"
                 and (addr_router := getattr(self.assistant, "skill_router", None)) is not None
                 and not busy and not _addr_exempt):
             prev_reply = (self._open_q.text if self._open_q and (self._open_q.hosted_ok or not addr_router._backend_for(decision)[1])
@@ -797,7 +891,7 @@ class HouseholdAgent(Agent):
                             log.info("core_addressed %s", json.dumps({"version": 1, "ms": round(elapsed_ms, 3), "addressed": verdict}, separators=(",", ":"), sort_keys=True))
                     return verdict
 
-                if addr_cfg[0] == "log":
+                if addr_cfg[0] == "log" and not is_followup_mark:
                     threading.Thread(target=_judge, kwargs={"sync": False}, daemon=True, name="addressed-log").start()
                 else:
                     addr_run = addr_cfg[3] if len(addr_cfg) > 3 else "parallel"
@@ -805,7 +899,7 @@ class HouseholdAgent(Agent):
                     md_blocks = mode_directive is not None and (has_mode or not mode_directive.generic or paused_activity)
                     prog_blocks = prog is not None and prog.running() and prog.would_stop(command, cautious=has_other)
                     can_spec = (addr_run == "parallel" and still_valid() and not cancel.is_set() and order and skills_reg is not None
-                                and not has_pending_offer
+                                and not has_pending_offer and parse_mark(command) is None
                                 and not md_blocks and not prog_blocks and listing is None and switch is None and book_ask is None
                                 and not (ask is not None and cursors is not None) and not explicit_game and not (review_notice and asked_review))
                     if can_spec:
@@ -818,15 +912,15 @@ class HouseholdAgent(Agent):
                             pending_route = PendingRoute(addr_router, command, spec_permitted, decision=decision,
                                                          parent_cancel=cancel, remaining_s=spec_rem, turn_started=turn_log.started)
                     try:
-                        verdict = _judge(sync=True)
+                        addr_verdict = _judge(sync=True)
                     except BaseException:
                         if pending_route is not None:
                             pending_route.abort()
                         raise
-                    if verdict is not None and verdict["ignored"]:
+                    if addr_verdict is not None and addr_verdict["ignored"]:
                         keep_turn = False
                         if src == "wake" and not has_pending_offer:
-                            prob = last_prob[-1] if last_prob else float(verdict["p"])
+                            prob = last_prob[-1] if last_prob else float(addr_verdict["p"])
                             in_band = max(UNSURE_WAKE_BAND, thresh - UNSURE_WAKE_BAND) <= prob < thresh
                             uw_facts = UnsureWakeFacts(in_band=in_band)
                             uw = unwrap_decision(
@@ -834,12 +928,12 @@ class HouseholdAgent(Agent):
                                 if decision.dispatcher is not None else decide("unsure_wake", uw_facts)
                             )
                             if uw == "answer":
-                                verdict["ignored"] = False
+                                addr_verdict["ignored"] = False
                                 keep_turn = True
                             elif uw == "ask":
                                 if pending_route is not None:
                                     pending_route.abort()
-                                verdict["ignored"] = False
+                                addr_verdict["ignored"] = False
                                 turn_log.route["via"], turn_log.route["tools"] = "unsure_wake", []
                                 yield UNSURE_WAKE_QUESTION
                                 return
@@ -849,6 +943,68 @@ class HouseholdAgent(Agent):
                             turn_log.route["via"], turn_log.route["tools"] = "ignored", []
                             return
         try:
+            if (mark := parse_mark(command)) is not None and not has_appeal:
+                turn_log.mark_turn = True
+                turn_log.route["via"], turn_log.route["tools"], turn_log.must_hear = "direct", [], True
+                mm: MarkedMoments | None = getattr(self.assistant, "marked_moments", None)
+                followup_uncertain = (
+                    raw_src == "followup"
+                    and addr_cfg[0] in ("log", "on")
+                    and (addr_verdict is None or bool(addr_verdict.get("would_ignore", True)))
+                )
+                if (
+                    mm is None
+                    or getattr(self.assistant, "mark_smoke", False)
+                    or decision.perhaps_the_tv
+                    or decision.private_turn
+                    or decision.no_store
+                    or turn_log.mark_tainted
+                    or followup_uncertain
+                ):
+                    turn_log.mark_skip_memory = True
+                    yield NOTHING_TO_SAVE_REPLY
+                    return
+                mark_person = decision.person or ""
+                mark_room = getattr(self.assistant, "room", None) or ""
+                mark_place = getattr(self.assistant, "mark_place", DEFAULT_PLACE)
+                count_today = mm.count_today(mark_person)
+                mc_facts = MistakeCaptureFacts(
+                    profile=_policy_profile(decision),
+                    guest=decision.guest,
+                    lowered=decision.lowered,
+                    voice_known=bool(getattr(self.assistant, "mark_voice_known", False)),
+                    perhaps_the_tv=decision.perhaps_the_tv,
+                    private_turn=decision.private_turn,
+                    no_store=decision.no_store,
+                    count_today=count_today,
+                    room=mark_room,
+                    place=mark_place,
+                )
+                mc = unwrap_decision(
+                    decision.dispatcher.decide("mistake_capture", mc_facts)
+                    if decision.dispatcher is not None else decide("mistake_capture", mc_facts)
+                )
+                if mc.mode == "none" or mc.daily_limit <= 0 or count_today >= mc.daily_limit:
+                    turn_log.mark_skip_memory = True
+                    yield NOTHING_TO_SAVE_REPLY
+                    return
+                if cancel.is_set() or not still_valid():
+                    raise TurnCancelled("turn cancelled")
+                turn_log.mark_skip_memory = mc.mode != "with_words"
+                saved_id = mm.save(
+                    device_id=getattr(self.assistant, "mark_device_id", ""),
+                    place=mark_place,
+                    room=mark_room,
+                    person=mark_person,
+                    role=decision.profile.value,
+                    note=mark.note,
+                    include_words=mc.mode == "with_words",
+                    daily_limit=mc.daily_limit,
+                    satellite=str(getattr(self.assistant, "mark_satellite", "room_speaker")),
+                    may_leave_house=bool(getattr(self.assistant, "mark_may_leave_house", False)),
+                )
+                yield NOTED_REPLY if saved_id is not None else NOTHING_TO_SAVE_REPLY
+                return
             if game is not None:
                 game.heard(command)
             if prog is not None and prog.running():
@@ -1847,6 +2003,7 @@ class HouseholdBrain:
         request_dir = cfg.state_dir / DIR_NAME
         self._expiry = Expiry(request_dir, cfg.debug.keep_days)
         self._request_log = RequestLog(request_dir, keep_days=cfg.debug.keep_days) if cfg.debug.save_requests else None
+        self._marked_moments = MarkedMoments(cfg.state_dir)
         self.saves_requests = self._request_log is not None  # told to voice devices, which then say when they do not save the sound
         self.announce_ha_only = ann_mode == AnnounceMode.HA_ONLY
         self._announce_limiter = AnnounceRateLimiter()
@@ -2183,6 +2340,7 @@ class HouseholdBrain:
     async def startup(self) -> None:
         self.timers.start(asyncio.get_running_loop())
         self._expiry.start()
+        self._marked_moments.start()
         if self._mcp is not None:
             self._mcp.start()
         for place_name, place in self._places.items():
@@ -2234,6 +2392,7 @@ class HouseholdBrain:
         if self._mcp is not None:
             await asyncio.to_thread(self._mcp.stop)
         self._expiry.stop()
+        self._marked_moments.stop()
         for place_name, stop in list(self._home_stops.items()):
             stop.set()
             thread = self._home_threads.pop(place_name, None)
@@ -2990,7 +3149,21 @@ class HouseholdBrain:
             self.questions.aside((device.device_id, conn_room))  # this turn may start something a later "stop" is about
         # Whatever is said now, and by whom, that question is over. It is answered from where it was asked: the same person, zone and rights.
         asked_before, state.asked_to_forget = state.asked_to_forget, None
-        forgetting = ForgetRequest(asked_before[1] if asked_before is not None and asked_before[0] == history_key else None)
+        raw_turn_source = turn_source
+        _mark_owners = frozenset(p for p in (agent_user, decision.person) if p)
+        forgetting = ForgetRequest(
+            asked_before[1] if asked_before is not None and asked_before[0] == history_key else None,
+            find_extra=(
+                None
+                if state.smoke
+                else (lambda who, what: self._marked_moments.find_matching(_mark_owners | {who}, what))
+            ),
+            delete_extra=(
+                None
+                if state.smoke
+                else (lambda who, texts: self._marked_moments.delete_matching(_mark_owners | {who}, texts))
+            ),
+        )
         change_before, state.asked_to_change = state.asked_to_change, None
         confirm_key = ConfirmKey(device.device_id, zone_name, acct if (rec is not None and rec.gateway) else None)
         pending_raw, state.pending_offer = state.pending_offer, None
@@ -3045,6 +3218,31 @@ class HouseholdBrain:
         named = voice_known or (not in_house and voice is None and gw_slot is not None and gw_slot.state is SlotState.IDENTIFIED
                                 and bool(decision.person) and not decision.guest and not guest_hint)
         bad_check = speaker is not None and speaker.check is not None and self._is_bad(speaker.check.score)
+        turn_satellite = _satellite_kind(
+            conn, asking_room=asking_room, in_house=in_house, voice=voice,
+            listening_mode=listening_mode if rec is not None and rec.gateway else None,
+            reply_max_words=reply_max_words if rec is not None and rec.gateway else None,
+            turn_source=raw_turn_source if rec is not None and rec.gateway else None,
+        )
+        turn_input = _turn_input(
+            raw_turn_source if rec is not None and rec.gateway else None,
+            satellite=turn_satellite, in_house=in_house, voice=voice,
+            listening_mode=listening_mode if rec is not None and rec.gateway else None,
+            reply_max_words=reply_max_words if rec is not None and rec.gateway else None,
+        )
+        turn_may_leave_house = bool(unwrap_decision(self._policy.decide("model_route", ModelRouteFacts(
+            caps=decision.access.caps.value,
+            guest=decision.guest,
+            private_turn=False,
+            holds_private=False,
+            no_store=False,
+            own_private_reader=decision.own_private_reader,
+            prefer_hosted=True,
+            has_local=True,
+            local_is_private=True,
+            unsure_whose=not named,
+            zone_can_store=True,
+        ))).use_hosted)
         if voice_known and decision.person and asking_room is not None and not state.smoke and not decision.perhaps_the_tv and not bad_check:
             self._note_heard(decision.person, device.device_id, conn, unsaid=decision.private_turn or no_store)
         same_place = lambda dev_id, pn=place.name: self._place_for(dev_id).name == pn
@@ -3149,6 +3347,13 @@ class HouseholdBrain:
                 send_play=(lambda frame, c=conn: self._push_soon(lambda f=frame, cn=c: cn.send_msg(f))) if hasattr(conn, "send_msg") else None,
                 send_control=(lambda frame, c=conn: self._push_soon(lambda f=frame, cn=c: cn.send_msg(f))) if hasattr(conn, "send_msg") else None,
             ),
+            marked_moments=self._marked_moments,
+            mark_device_id=device.device_id,
+            mark_place=place.name,
+            mark_voice_known=named,
+            mark_smoke=state.smoke,
+            mark_satellite=turn_satellite,
+            mark_may_leave_house=turn_may_leave_house,
         )
         assistant.seconds_left = lambda: turn_ends - time.monotonic()
         if turn_programs is not None and self._background is not None:
@@ -3412,10 +3617,44 @@ class HouseholdBrain:
                 for key, past in state.histories.items():
                     if history_key is not None and key.slot == history_key.slot:
                         past.drop(forgetting.gone)
+                self._marked_moments.delete_matching(
+                    {p for p in (agent_user, decision.person) if p},
+                    forgetting.gone,
+                )
             if outcome != "complete" and mic_key is not None:
                 self._open_question.pop(mic_key, None)
             zone_can_store = bool(memory_view.can_store(spoken_event())) if mem_start.storable else None
             mem_keep = decide_keep(zone_can_store=zone_can_store)
+            if not state.smoke and not turn_log.mark_turn and parse_mark(text) is None:
+                turn_tainted = bool(
+                    no_store
+                    or decision.private_turn
+                    or turn_log.mark_tainted
+                    or turn_log.core_private_reply
+                    or history.has_taint()
+                    or (zone_can_store is False)
+                )
+                self._marked_moments.record(RecentTurn(
+                    ts=self._marked_moments.now_iso(),
+                    at=self._marked_moments.monotonic(),
+                    place=place.name,
+                    device_id=device.device_id,
+                    room=asking_room or "",
+                    person=decision.person or "",
+                    mode=decision.mode,
+                    heard="" if turn_tainted else text,
+                    reply="" if turn_tainted else "".join(chunks),
+                    tools=() if turn_tainted else tuple(route["tools"]),
+                    via=route["via"],
+                    outcome=outcome,
+                    addressed=addr_rec,
+                    tainted=turn_tainted,
+                    voice_known=named,
+                    may_leave_house=False if turn_tainted else turn_may_leave_house,
+                    satellite=turn_satellite,
+                    turn_input=turn_input,
+                    guest=guest,
+                ))
             # The window again: another turn on this connection may have gone off the record before the worker built its prompt.
             if mem_keep.write_request_log and self._request_log is not None and cancel.trace is not None and still_valid():
                 self._request_log.write(cancel.trace, session_id=state.session_id, turn_id=turn_id, device_id=device.device_id,
@@ -3548,8 +3787,10 @@ class HouseholdBrain:
             seen_by=turn_log.seen_by,
             at=time.monotonic(),
             private_since=(turn_log.private_since or time.monotonic()) if turn_log.private_context else None,
+            mark_tainted=turn_log.mark_tainted or turn_log.core_private_reply,
         )
-        history.add(completed)
+        if not (turn_log.mark_turn and turn_log.mark_skip_memory):
+            history.add(completed)
         if mic_key is not None:
             if ((oq_text := last_question(reply_text)) and vis == "household" and not decision.holds_private
                     and not turn_log.private_context and not turn_log.core_private_reply and not no_store and not guest
@@ -3560,7 +3801,7 @@ class HouseholdBrain:
                     state.session_id, history_key, acct, decision.access.profile)
             else:
                 self._open_question.pop(mic_key, None)
-        if mem_keep.append_memory and still_valid() and not forgetting.quiet and not (turn_mcp is not None and turn_mcp.quiet):
+        if mem_keep.append_memory and still_valid() and not forgetting.quiet and not turn_log.mark_turn and not (turn_mcp is not None and turn_mcp.quiet):
             # Only a turn that nobody asked to keep private: what was said in private mode is private for its own words.
             asked_private = decision.private_turn or decision.keeps_to_self
             near = {BESIDE_PRIVATE: True} if turn_log.private_since is not None and not asked_private else {}

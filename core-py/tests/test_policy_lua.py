@@ -43,6 +43,7 @@ from household.decisions import (  # noqa: E402
     MemoryReadsOutcome,
     MemoryStartFacts,
     MemoryVisibilityFacts,
+    MistakeCaptureFacts,
     ModelRouteFacts,
     OpenQuestionFacts,
     SkillChoiceFacts,
@@ -505,6 +506,10 @@ _ROUND_TRIP_CASES: list[tuple[str, Any]] = [
     ("unsure_wake", UnsureWakeFacts(in_band=True)),
     ("skill_choice", SkillChoiceFacts(reasons={"alpha": "own", "beta": "catalogue"}, order=("beta", "alpha"))),
     ("carried_yes", CarriedYesFacts(how="session", alike=False, kind="confirm")),
+    ("mistake_capture", MistakeCaptureFacts(
+        profile="adult", guest=False, lowered=False, voice_known=True, perhaps_the_tv=False,
+        private_turn=False, no_store=False, count_today=0, room="kitchen", place="home",
+    )),
     ("listening_media", _listening_media_facts()),
     ("media_room", _media_room_facts()),
     ("announce", _announce_facts()),

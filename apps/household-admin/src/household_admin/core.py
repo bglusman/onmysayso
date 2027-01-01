@@ -28,6 +28,7 @@ from household.policy_trial import check_script, decision_shapes, try_policy  # 
 from household.skill_offers import build_clash_groups  # noqa: E402
 from onmysayso_client.settings import on_house_network  # noqa: E402
 from household.request_log import DIR_NAME as REQUEST_LOG_DIR  # noqa: E402
+from household.marked_moments import DIR_NAME as MARKED_MOMENTS_DIR, SCENES_DIR_NAME as LOCAL_SCENES_DIR  # noqa: E402
 
 
 
@@ -42,7 +43,7 @@ def at_home(url: str) -> bool:
 
 
 __all__ = [
-    "CORE_PY", "REQUEST_LOG_DIR", "HouseholdBrain", "HouseholdConfig", "ListeningRequest", "PolicyDispatcher", "PolicySpec",
+    "CORE_PY", "LOCAL_SCENES_DIR", "MARKED_MOMENTS_DIR", "REQUEST_LOG_DIR", "HouseholdBrain", "HouseholdConfig", "ListeningRequest", "PolicyDispatcher", "PolicySpec",
     "SlotState", "SlotView", "TurnDecision", "Who", "at_home", "build_clash_groups", "caps_for", "check_script", "decide_turn", "decision_shapes",
     "default_policy_engines", "endpoint_is_private_capable", "load_config", "offered_tools", "parse_config", "try_policy",
 ]

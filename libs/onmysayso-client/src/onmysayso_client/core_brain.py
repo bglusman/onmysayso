@@ -142,9 +142,11 @@ class _CoreClient:
         stream_url_play: StreamUrlPlayHandler | None = None,
         stream_url_control: StreamUrlControlHandler | None = None,
         version: BuildVersion | None = None,
+        satellite_kind: str | None = None,
     ) -> None:
         self._watch, self._on_playback, self._is_playing = watch, on_playback, is_playing
         self._version = version if version is not None else read_version()
+        self._satellite_kind = satellite_kind
         self.core_version: BuildVersion | None = None
         self._stream_player = stream_player
         self._stream_url_play = stream_url_play
@@ -262,7 +264,7 @@ class _CoreClient:
             hello = m.Hello(protocol=1, device_id=self._cfg.device_id, token=self._token,
                             client_kind="satellite", capabilities=caps, room=self._room or None, watch=list(self._watch) or None,
                             smoke=True if self._smoke else None, in_house=True if self._in_house else None,
-                            version=self._version)
+                            version=self._version, satellite_kind=self._satellite_kind)
             await asyncio.wait_for(ws.send_str(m.encode(hello)), timeout=timeout_s)
 
             raw_msg = await asyncio.wait_for(ws.receive(), timeout=timeout_s)
@@ -952,6 +954,7 @@ class CoreBrain:
         stream_url_play: StreamUrlPlayHandler | None = None,
         stream_url_control: StreamUrlControlHandler | None = None,
         version: BuildVersion | None = None,
+        satellite_kind: str | None = None,
     ) -> None:
         """``watch``: media players this device can hear; ``on_playback`` is told whether any of them plays.
         ``records_all``: this device saves the sound of everyone who speaks here. If not, it says so while the core debugs.
@@ -959,6 +962,7 @@ class CoreBrain:
         ``smoke``: connect as a smoke check (``hello.smoke = true``) so the core never delivers household timers or notices here."""
         self._cfg = core_cfg
         self._version = version if version is not None else read_version()
+        self._satellite_kind = satellite_kind
         self.core_version: BuildVersion | None = None
         self._records_all = records_all
         self._smoke, self._in_house = smoke, in_house
@@ -1077,6 +1081,7 @@ class CoreBrain:
                 stream_url_play=self._stream_url_play,
                 stream_url_control=self._stream_url_control,
                 version=self._version,
+                satellite_kind=self._satellite_kind,
             )
             self._clients[account_key] = client
 

@@ -190,6 +190,7 @@ class Connection:
         self.in_house = False  # a loudspeaker in ``room``, which is a room of the house
         self.watch: list[str] = []
         self.version: BuildVersion | None = None
+        self.satellite_kind: str | None = None
         self.audio: AudioTurn | None = None
         self.capped: str | None = None  # turn_id whose audio hit the cap: later frames are dropped quietly
         self.reply_task: asyncio.Task[None] | None = None
@@ -260,6 +261,7 @@ class Connection:
         self.in_house = self.room is not None and hello.in_house is True
         self.watch = list(hello.watch or []) if dev.gateway else []
         self.version = hello.version
+        self.satellite_kind = hello.satellite_kind
         log.info("hello ok device=%s kind=%s", dev.device_id, hello.client_kind)  # client_kind is informational
         smoke_router = (
             [tag] if self.smoke and (tag := getattr(self.cfg.brain, "smoke_router_feature", lambda: None)()) else []

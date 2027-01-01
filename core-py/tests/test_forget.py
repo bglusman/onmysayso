@@ -65,7 +65,7 @@ def talk(tmp_path: Path, *said: Any, reply: str | None = "I'll look.", what: str
             policy = seed.brain._memory_policy  # type: ignore[attr-defined]
             policy.flush()
             left.clear()
-            left.update(e.text for e in policy.search("pasta recipe stew car Elm", Viewer(who, local=True), limit=50))
+            left.update(e.text for e in policy.search("pasta recipe stew car Elm gate locker code", Viewer(who, local=True), limit=50))
 
     asyncio.run(go())
     return answers, left
@@ -89,6 +89,14 @@ def test_without_a_plain_yes_nothing_is_forgotten(tmp_path: Path, then: tuple[st
 def test_the_core_asks_whatever_the_model_says(tmp_path: Path, reply: str) -> None:
     answers, left = talk(tmp_path, ASK, reply=reply)
     assert answers == [f"I have this: {SOUP} Shall I forget it?"] and SOUP in left
+
+
+def test_what_only_shares_a_word_with_it_stays_and_is_not_counted(tmp_path: Path) -> None:
+    """A copy of recent words is kept for "that was wrong". Forgetting one note must not take another with it, unread."""
+    gate, locker = "My gate code is nine.", "My locker code is seven."
+    answers, left = talk(tmp_path, gate, "Forget what I said about locker code.", "Yes.", what="locker code", more=[locker])
+    assert answers[-2] == f"I have this: {locker} Shall I forget it?" and answers[-1] == "Okay, I've forgotten that."
+    assert gate in left and locker not in left
 
 
 def test_two_requests_in_one_sentence_are_one_question(tmp_path: Path) -> None:
