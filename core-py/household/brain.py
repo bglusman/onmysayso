@@ -2547,11 +2547,17 @@ class HouseholdBrain:
         """Plain-word summary of clashing skill groups; empty string when nothing clashes."""
         return overlap_report(self._skills, order=self._cfg.decisions.skill_order)
 
+    def web_voice_report(self) -> tuple[str, str, list[str]]:
+        """``WyomingSpeech.report`` for ``--check``, which has no event loop of its own."""
+        speech = WyomingSpeech(self._cfg.stt, self._cfg.tts)
+        return asyncio.run(speech.report())
+
     def check(self) -> list[str]:
         """``endpoint.py --check``: what the configuration names but the services do not have or reject (read-only calls)."""
         problems = [] if self._mcp is None else self._mcp.check()
         if self.time_zone is None:
             problems.append("timezone: this computer's zone has no name here, only today's offset; set timezone, such as America/New_York")
+        problems.extend(self.web_voice_report()[2])
         if p := self._local_llm.probe():
             problems.append(f"llm: {p}")
         if self._hosted_llm is not None and (p := self._hosted_llm.probe()):

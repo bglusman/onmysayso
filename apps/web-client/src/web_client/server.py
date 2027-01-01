@@ -76,6 +76,7 @@ class Speech(Protocol):
     def sample_rate(self) -> int | None: ...
     async def transcribe(self, pcm: bytes, names: Sequence[str] = (), terms: Sequence[str] = ()) -> str: ...
     def speak(self, pieces: AsyncIterator[str]) -> AsyncGenerator[bytes]: ...
+    async def report(self) -> tuple[str, str, list[str]]: ...
 
 
 @dataclass
@@ -322,6 +323,8 @@ class Connection:
         smoke_router = (
             [tag] if self.smoke and (tag := getattr(self.cfg.brain, "smoke_router_feature", lambda: None)()) else []
         )
+        if self.smoke and dev.gateway and self.cfg.speech is not None:   # the check asks whether the web microphone works
+            smoke_router.append(f"web_voice_{(await self.cfg.speech.report())[0]}")
         hints_fn = getattr(self.cfg.brain, "stt_hints_for", None)
         stt_names: list[str] = []
         stt_terms: list[str] = []

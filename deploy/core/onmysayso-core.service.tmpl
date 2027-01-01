@@ -5,7 +5,7 @@ Wants=network-online.target
 
 [Service]
 # Source commit installed: ${commit}
-# Inputs baked into the household file; a change here restarts the unit so the core re-reads it: llm=${llm_url} model=${llm_model} deadline=${turn_deadline_s}s ha=${ha_url} keys=${llm_api_key_env}/${ha_token_env} decisions=${decisions_router}/${decisions_local_url}/${decisions_local_model}/${decisions_local_api_key_env} tz=${timezone} device=${device_id}/${device_user}
+# Inputs baked into the household file; a change here restarts the unit so the core re-reads it: llm=${llm_url} model=${llm_model} deadline=${turn_deadline_s}s ha=${ha_url} keys=${llm_api_key_env}/${ha_token_env} decisions=${decisions_router}/${decisions_local_url}/${decisions_local_model}/${decisions_local_api_key_env} tz=${timezone} speech=${stt_server}/${tts_server}/${tts_sample_rate} device=${device_id}/${device_user}
 WorkingDirectory=${app_dir}
 # The throwaway user has no home that every system can look up (Debian 12 cannot), and the program asks for one.
 Environment=HOME=${state_dir}

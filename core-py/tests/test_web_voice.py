@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import json
 import re
 import sys
 from pathlib import Path
@@ -14,6 +15,7 @@ from web_client.server import create_app
 from wyoming.asr import Transcript
 from wyoming.audio import AudioChunk, AudioStart, AudioStop
 from wyoming.event import async_read_event, async_write_event
+from wyoming.info import AsrModel, AsrProgram, Attribution, Info, TtsProgram, TtsVoice
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -25,6 +27,14 @@ from test_skill_router import FakeLLM
 
 SOUND = (b"\x00\x20" * 1600) * 8  # 0.8 s, loud enough that a phrase heard in it is believed
 SAID = b"\x11\x22" * 480
+
+
+def _info(kind: str) -> Any:
+    by = Attribution(name="fake", url="")
+    about: dict[str, Any] = {"name": "fake", "description": "fake", "attribution": by, "installed": True, "version": None}
+    if kind == "asr":
+        return Info(asr=[AsrProgram(models=[AsrModel(languages=["en"], **about)], **about)]).event()
+    return Info(tts=[TtsProgram(voices=[TtsVoice(languages=["en"], **about)], **about)]).event()
 
 
 class Speech:
@@ -39,6 +49,9 @@ class Speech:
 
     async def _hear(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
         while (event := await async_read_event(reader)) is not None:
+            if event.type == "describe":
+                await async_write_event(_info("asr"), writer)
+                break
             if event.type == "transcribe":
                 self.asked = event.data
             if AudioChunk.is_type(event.type):
@@ -53,6 +66,10 @@ class Speech:
     async def _speak(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
         event = await async_read_event(reader)
         assert event is not None
+        if event.type == "describe":
+            await async_write_event(_info("tts"), writer)
+            writer.close()
+            return
         self.said.append(event.data["text"])
         for out in (AudioStart(rate=16000, width=2, channels=1), AudioChunk(rate=16000, width=2, channels=1, audio=SAID),
                     AudioStop()):
@@ -74,6 +91,9 @@ def _core(tmp_path: Path, **sections: Any) -> tuple[Any, Any, FakeLLM]:
     devices = [{"device_id": name, "token_sha256": hashlib.sha256(f"{name}-token".encode()).hexdigest(), "user": user,
                 "ceiling": ceiling}
                for name, user, ceiling in (("web-rina", "Rina", "adult"), ("web-hall", None, "unknown"))]
+    devices.append({"device_id": "room-box", "token_sha256": hashlib.sha256(b"room-box-token").hexdigest(), "user": None,
+                    "ceiling": "unknown", "gateway": True,
+                    "attested_accounts": {"rina": {"person": "Rina", "ceiling": "adult"}}})
     cfg = build_household_config(parse_config({
         "version": 1, "state_dir": str(tmp_path / "state"), "turn_deadline_s": 5, "devices": devices,
         "llm": {"url": "http://127.0.0.1:9", "model": "stub-local"}, "ha": {"url": "http://127.0.0.1:9", "dry_run": True},
@@ -91,10 +111,12 @@ def _sections(speech: Speech, *, voice: bool = True) -> dict[str, Any]:
     return out
 
 
-async def _hello(s: _WSSession, device: str, audio_out: bool = True) -> None:
+async def _hello(s: _WSSession, device: str, audio_out: bool = True, **extra: Any) -> dict[str, Any]:
     await s.send({"type": "hello", "protocol": 1, "device_id": device, "token": f"{device}-token", "client_kind": "web",
-                  "capabilities": {"audio_in": ["pcm16le_16k"], "audio_out": ["pcm16le"] if audio_out else []}})
-    assert (await s.recv())["type"] == "hello.ok"
+                  "capabilities": {"audio_in": ["pcm16le_16k"], "audio_out": ["pcm16le"] if audio_out else []}, **extra})
+    answer = await s.recv()
+    assert answer["type"] == "hello.ok"
+    return answer
 
 
 async def _talk(s: _WSSession, turn_id: str = "a-1") -> list[Any]:
@@ -293,3 +315,61 @@ def test_cancel_while_it_is_being_heard(tmp_path: Path) -> None:
 def test_a_wrong_speech_setting_stops_the_start(tmp_path: Path, section: dict[str, Any]) -> None:
     with pytest.raises(ValueError, match="stt|tts"):
         _core(tmp_path, **section)
+
+
+@pytest.mark.parametrize(("stt", "tts", "state", "line", "dead"), [
+    ("up", "up", "on", "speech-to-text and text-to-speech answer", []),
+    ("up", None, "text_only", "replies are text only", []),
+    (None, "up", "off", "off (no speech-to-text server", []),
+    (None, None, "off", "off (no speech-to-text server", []),
+    ("down", "up", "down", "not working", ["speech-to-text"]),
+    ("up", "down", "down", "not working", ["text-to-speech"]),
+    ("swapped", "up", "down", "not working", ["speech-to-text"]),
+])
+def test_check_says_whether_web_voice_is_on_and_which_server_does_not_answer(
+        tmp_path: Path, stt: str | None, tts: str | None, state: str, line: str, dead: list[str]) -> None:
+    async def go() -> tuple[str, str, list[str]]:
+        async with Speech() as speech:
+            ports = {"stt": {"up": speech.stt_port, "down": 1, "swapped": speech.tts_port}, "tts": {"up": speech.tts_port, "down": 1}}
+            sections = {name: {"host": "127.0.0.1", "port": ports[name][how]} for name, how in (("stt", stt), ("tts", tts)) if how}
+            _, cfg, _ = _core(tmp_path, **sections)
+            try:
+                return await asyncio.to_thread(cfg.brain.web_voice_report)
+            finally:
+                await cfg.brain.shutdown()
+
+    got_state, got_line, problems = asyncio.run(go())
+    assert got_state == state and line in got_line
+    assert [p.split("the ")[1].split(" server")[0] for p in problems] == dead
+    assert all("does not answer" in p for p in problems)
+
+
+def test_the_check_command_prints_web_voice_and_fails_for_a_server_that_is_not_there(
+        tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    import endpoint
+
+    config = tmp_path / "household.json"
+    config.write_text(json.dumps({
+        "version": 1, "state_dir": str(tmp_path / "state"), "devices": [], "llm": {"url": "http://127.0.0.1:9", "model": "m"},
+        "ha": {"url": "http://127.0.0.1:9", "dry_run": True}, "decisions": {"router": "off"},
+        "stt": {"host": "127.0.0.1", "port": 1}}))
+    assert endpoint.main(["--config", str(config), "--check"]) == 1
+    out = capsys.readouterr()
+    assert "web voice: on, but not working" in out.out
+    assert "PROBLEM web voice: the speech-to-text server at 127.0.0.1:1 does not answer" in out.err
+
+
+@pytest.mark.parametrize(("smoke", "features"), [(True, ["web_voice_on"]), (False, [])])
+def test_only_a_check_is_told_whether_web_voice_works(tmp_path: Path, smoke: bool, features: list[str]) -> None:
+    async def go() -> None:
+        async with Speech() as speech:
+            app, cfg, _ = _core(tmp_path, **_sections(speech))
+            await cfg.brain.startup()
+            try:
+                async with _WSSession(app) as s:
+                    ok = await _hello(s, "room-box", **({"smoke": True} if smoke else {}))
+                    assert [f for f in ok.get("features") or [] if f.startswith("web_voice")] == features
+            finally:
+                await cfg.brain.shutdown()
+
+    asyncio.run(go())
