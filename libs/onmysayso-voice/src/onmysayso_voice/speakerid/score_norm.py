@@ -1,0 +1,228 @@
+"""Adaptive symmetric score normalisation (AS-Norm) for speaker embeddings (pure numpy).
+
+Given a cohort of unit embeddings C, an enrolled embedding e and a test embedding t:
+    s   = e @ t
+    z_e = (s - mean(top_k(C @ e))) / std(top_k(C @ e))
+    z_t = (s - mean(top_k(C @ t))) / std(top_k(C @ t))
+    score = 0.5 * (z_e + z_t)
+
+Population standard deviation (ddof=0) is computed over the ``top`` highest cohort cosine scores on each side.
+Cohort files store unit embeddings and the embedder model name only, and refuse to write inside a git checkout.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import os
+import tempfile
+import zipfile
+from dataclasses import dataclass, field
+from pathlib import Path
+
+import numpy as np
+from numpy.lib.npyio import NpzFile
+
+from onmysayso_voice.speakerid.policy import assert_outside_git
+
+MIN_TOP = 2
+_MIN_STD = 1e-12
+_COHORT_KEYS = frozenset({"embeddings", "model"})
+
+
+def _validate_model(model: str) -> str:
+    if not isinstance(model, str) or not model or model != model.strip():
+        raise ValueError(f"model must be a non-empty string without surrounding whitespace, got {model!r}")
+    return model
+
+
+def _validate_dim(dim: int) -> int:
+    if isinstance(dim, bool) or not isinstance(dim, int) or dim <= 0:
+        raise ValueError(f"dim must be a positive integer, got {dim!r}")
+    return dim
+
+
+def _unit_rows(cohort: np.ndarray, *, dim: int | None = None) -> np.ndarray:
+    try:
+        arr = np.asarray(cohort, dtype=np.float64)
+    except (TypeError, ValueError) as e:
+        raise ValueError("cohort must be a numeric 2D array") from e
+    if arr.ndim != 2:
+        raise ValueError(f"cohort must be a 2D array, got shape {arr.shape}")
+    if arr.shape[0] == 0 or arr.shape[1] == 0:
+        raise ValueError(f"cohort must not be empty, got shape {arr.shape}")
+    if arr.shape[0] < MIN_TOP:
+        raise ValueError(f"cohort too small: need at least {MIN_TOP} embeddings, got {arr.shape[0]}")
+    if dim is not None:
+        expected = _validate_dim(dim)
+        if arr.shape[1] != expected:
+            raise ValueError(f"cohort embedding size {arr.shape[1]} does not match expected {expected}")
+    if not np.all(np.isfinite(arr)):
+        raise ValueError("cohort embeddings must be finite")
+    scale = np.max(np.abs(arr), axis=1, keepdims=True)
+    if np.any(scale == 0.0):
+        raise ValueError("cohort contains a zero-norm embedding")
+    scaled = arr / scale
+    unit = np.ascontiguousarray(scaled / np.linalg.norm(scaled, axis=1, keepdims=True), dtype=np.float64)
+    if not np.all(np.isfinite(unit)):
+        raise ValueError("cohort embeddings failed unit normalisation")
+    return unit
+
+
+def _unit_vec(embedding: np.ndarray, dim: int) -> np.ndarray:
+    try:
+        arr = np.asarray(embedding, dtype=np.float64)
+    except (TypeError, ValueError) as e:
+        raise ValueError("embedding must be a numeric 1D array") from e
+    if arr.ndim != 1:
+        raise ValueError(f"embedding must be a 1D vector, got shape {arr.shape}")
+    if arr.shape[0] != dim:
+        raise ValueError(f"embedding size {arr.shape[0]} does not match cohort size {dim}")
+    if not np.all(np.isfinite(arr)):
+        raise ValueError("embedding must be finite")
+    scale = float(np.max(np.abs(arr)))
+    if scale == 0.0:
+        raise ValueError("embedding must have non-zero norm")
+    scaled = arr / scale
+    unit = np.ascontiguousarray(scaled / float(np.linalg.norm(scaled)), dtype=np.float64)
+    if not np.all(np.isfinite(unit)):
+        raise ValueError("embedding failed unit normalisation")
+    return unit
+
+
+@dataclass(frozen=True)
+class CohortStats:
+    """Unit embedding and its top-k cohort score mean and std, computed once and reused."""
+
+    vector: np.ndarray
+    mean: float
+    std: float
+    _cohort_digest: bytes = field(repr=False)
+
+    def __eq__(self, other: object) -> bool:
+        if not isinstance(other, CohortStats):
+            return NotImplemented
+        return (
+            self._cohort_digest == other._cohort_digest
+            and self.mean == other.mean
+            and self.std == other.std
+            and np.array_equal(self.vector, other.vector)
+        )
+
+
+class AsNorm:
+    """Adaptive symmetric score normalisation over the top ``top`` cohort similarities."""
+
+    def __init__(self, cohort: np.ndarray, top: int, *, dim: int | None = None) -> None:
+        if isinstance(top, bool) or not isinstance(top, int) or top < MIN_TOP:
+            raise ValueError(f"top must be an integer >= {MIN_TOP}, got {top!r}")
+        unit = _unit_rows(cohort, dim=dim)
+        if unit.shape[0] < top:
+            raise ValueError(f"cohort size {unit.shape[0]} is smaller than top={top}")
+        unit.setflags(write=False)
+        self._cohort = unit
+        self._top = top
+        h = hashlib.sha256()
+        h.update(unit.shape[0].to_bytes(8, "little"))
+        h.update(unit.shape[1].to_bytes(8, "little"))
+        h.update(top.to_bytes(8, "little"))
+        h.update(unit.tobytes())
+        self._digest = h.digest()
+
+    @property
+    def cohort(self) -> np.ndarray:
+        return self._cohort
+
+    @property
+    def top(self) -> int:
+        return self._top
+
+    @property
+    def size(self) -> int:
+        return int(self._cohort.shape[0])
+
+    @property
+    def dim(self) -> int:
+        return int(self._cohort.shape[1])
+
+    def prepare(self, embedding: np.ndarray) -> CohortStats:
+        """Normalise ``embedding`` and compute its top-``top`` cohort mean and std once for reuse."""
+        unit = _unit_vec(embedding, self.dim)
+        unit.setflags(write=False)
+        top_scores = np.sort(self._cohort @ unit)[-self._top:]
+        mean = float(np.mean(top_scores))
+        std = float(np.std(top_scores))
+        if not np.isfinite(mean) or not np.isfinite(std) or std <= _MIN_STD:
+            raise ValueError("top cohort scores have zero spread; cannot normalise")
+        return CohortStats(unit, mean, std, self._digest)
+
+    def _resolve(self, side: np.ndarray | CohortStats) -> CohortStats:
+        if isinstance(side, CohortStats):
+            if side._cohort_digest != self._digest:
+                raise ValueError("precomputed cohort statistics belong to a different cohort or top")
+            return side
+        return self.prepare(side)
+
+    def score(self, enrolled: np.ndarray | CohortStats, test: np.ndarray | CohortStats) -> float:
+        """AS-Norm score ``0.5 * (z_e + z_t)`` between ``enrolled`` and ``test``."""
+        e = self._resolve(enrolled)
+        t = self._resolve(test)
+        raw = float(e.vector @ t.vector)
+        z_e = (raw - e.mean) / e.std
+        z_t = (raw - t.mean) / t.std
+        out = 0.5 * (z_e + z_t)
+        if not np.isfinite(out):
+            raise ValueError("non-finite AS-Norm score")
+        return float(out)
+
+    def save(self, path: Path, model: str) -> Path:
+        """Save this cohort's unit embeddings and embedder model name to ``path``."""
+        return save_cohort(path, self._cohort, model)
+
+    @classmethod
+    def from_file(cls, path: Path, top: int, model: str, *, dim: int | None = None) -> "AsNorm":
+        """Load a cohort file for ``model`` and build an ``AsNorm`` scorer."""
+        return cls(load_cohort(path, model, dim=dim), top, dim=dim)
+
+
+def save_cohort(path: Path, cohort: np.ndarray, model: str) -> Path:
+    """Atomically save unit cohort embeddings and embedder ``model`` name only.
+
+    Refuses a path inside a git checkout (embeddings are voice-derived data). Mode 0600.
+    """
+    model_name = _validate_model(model)
+    unit = _unit_rows(cohort)
+    p = assert_outside_git(path)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=p.parent, prefix=f".{p.stem}-", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "wb") as f:
+            np.savez(f, embeddings=unit, model=np.array(model_name))
+        os.replace(tmp, p)
+    finally:
+        Path(tmp).unlink(missing_ok=True)
+    return p
+
+
+def load_cohort(path: Path, model: str, *, dim: int | None = None) -> np.ndarray:
+    """Load cohort unit embeddings from ``path``, refusing any other embedder ``model`` or malformed file."""
+    expected_model = _validate_model(model)
+    p = Path(path).expanduser()
+    try:
+        loaded = np.load(p, allow_pickle=False)
+    except (zipfile.BadZipFile, EOFError, ValueError) as e:
+        raise ValueError(f"damaged or unsupported cohort file: {p}") from e
+    if not isinstance(loaded, NpzFile):
+        raise ValueError(f"cohort file must be an .npz archive: {p}")
+    try:
+        with loaded as z:
+            if set(z.files) != _COHORT_KEYS:
+                raise ValueError(f"cohort file must contain only embeddings and model, got {sorted(z.files)}")
+            model_arr = z["model"]
+            if model_arr.ndim != 0 or model_arr.dtype.kind != "U":
+                raise ValueError("cohort file has invalid model metadata")
+            stored_model = _validate_model(str(model_arr.item()))
+            if stored_model != expected_model:
+                raise ValueError(f"cohort model {stored_model!r} does not match expected model {expected_model!r}")
+            return _unit_rows(z["embeddings"], dim=dim)
+    except (zipfile.BadZipFile, EOFError) as e:
+        raise ValueError(f"damaged cohort file: {p}") from e
