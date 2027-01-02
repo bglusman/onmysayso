@@ -37,7 +37,8 @@ Verified by automated tests and live household use (as of 2026-12-28):
 
 - **Hardware**:
   - A Debian/Ubuntu host or container for `core-py` (and optional local CPU `llama-server` or Wyoming services).
-  - A Mac (Apple silicon) or Linux machine to run `apps/local-satellite`, `apps/esphome-satellite`, and optionally `apps/mlx-stt-server` / `apps/ha-chatterbox-tts`.
+  - A Mac (Apple silicon; the default install needs macOS 14 or later) or Linux (x86_64 or 64-bit ARM) machine to run `apps/local-satellite`, `apps/esphome-satellite`, and optionally `apps/mlx-stt-server` / `apps/ha-chatterbox-tts`.
+  - **Intel Macs are not supported**: the current `cryptography` releases, which carry security fixes, do not publish for them. There `uv sync` stops with "The current Python platform is not compatible with the lockfile's supported environments". The hardware can still be a satellite if it runs Linux instead of macOS (not tried by us on Mac hardware).
   - Optionally, an ESPHome-class voice device (such as Home Assistant Voice Preview Edition) on your LAN.
 - **Accounts & services**:
   - Home Assistant URL and long-lived access token (optional: set `"dry_run": true` in `ha` to test without controlling devices).

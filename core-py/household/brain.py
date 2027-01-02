@@ -2411,6 +2411,11 @@ class HouseholdBrain:
         return self._cfg.gateway.voice_newcomers_can_manage
 
     @property
+    def voice_newcomer_default_kind(self) -> str:
+        """The most a voice-introduced person counts as."""
+        return self._cfg.gateway.voice_newcomer_default_kind
+
+    @property
     def english_replies(self) -> bool:
         """False only when a language other than English is named: voice clients then leave replies as written."""
         return self._language is None or "english" in self._language.lower().split()

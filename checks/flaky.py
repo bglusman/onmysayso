@@ -123,6 +123,7 @@ _STALL_MAX_TOTAL_S = float(os.environ.get("FLAKY_STALL_MAX_TOTAL_S") or 10.0)
 _STALL_LOCK = threading.Lock()
 _STALL_RNG = random.Random(int(os.environ.get("FLAKY_SEED", "0")))
 _STALL_STATE = {"total": 0.0, "test_stalled": False}
+_real_monotonic = time.monotonic  # a test may make up the time; a stall that waited for that clock would never end
 
 
 def _do_gil_stall(dur_s: float) -> None:
@@ -140,9 +141,9 @@ def _do_gil_stall(dur_s: float) -> None:
         _STALL_STATE["total"] += actual
         old = sys.getswitchinterval()
         sys.setswitchinterval(actual + 1.0)
-        end = time.monotonic() + actual
+        end = _real_monotonic() + actual
         try:
-            while time.monotonic() < end:
+            while _real_monotonic() < end:
                 pass
         finally:
             sys.setswitchinterval(old)

@@ -17,7 +17,7 @@ from onmysayso_client.settings import ConfigError, flag, number
 from onmysayso_voice.speakerid.embedders import MODELS, ModelMissing, load_embedder, vendor_dir
 from onmysayso_voice.speakerid.introduce import Introductions
 from onmysayso_voice.speakerid.picker import SENSITIVITY, Embed, KnownBy, SavedVoices, VoicePicker, learn
-from onmysayso_voice.speakerid.policy import ROLE_TIER, Policy, ProfileStore, Role, Tier, VoiceChannel, VoiceCollision, changing, collisions_for, find_collisions
+from onmysayso_voice.speakerid.policy import ROLE_TIER, Policy, ProfileStore, Role, Tier, VoiceChannel, VoiceCollision, changing, collisions_for, find_collisions, newcomer_cap
 from onmysayso_voice.speakerid.windows import MODEL_RATE
 from onmysayso_voice.transport import Brain, Speaker
 
@@ -261,7 +261,7 @@ def _maker(people: People, embed: Embed, brain: Brain | None, clock: Callable[[]
                            keep_s=people.keep_s, stay_threshold=people.stay_threshold, judge_s=people.judge_s, close_call_ends=people.close_call_ends,
                            short_threshold=people.short_threshold,
                            joined=Policy(threshold=people.joined_threshold, margin=people.joined_margin), sessions=sessions,
-                           channel=channel, sounds_alike=people.sounds_alike, clock=clock)
+                           channel=channel, newcomer_most=lambda: newcomer_cap(brain), sounds_alike=people.sounds_alike, clock=clock)
     return picker
 
 
@@ -346,12 +346,14 @@ def build_people_wiring(
     if recorder is not None:
         picker = RecordingPicker(picker, recorder)
     if default_account_fallback:
-        picker = CallAccountPicker(picker, people, unknown_ceiling=unknown_ceiling)
+        picker = CallAccountPicker(picker, people, unknown_ceiling=unknown_ceiling, newcomer_most=lambda: newcomer_cap(core_brain),
+                                   learn_limit=getattr(core_brain, "learn_newcomer_limit", None))
     else:
         picker = CeilingPicker(
             picker, people, private=private, unknown_ceiling=unknown_ceiling,
             playback_mode=playback_mode,
             turn_source=turn_source or (lambda: TurnSource.FOLLOWUP),
+            newcomer_most=lambda: newcomer_cap(core_brain),
         )
     picker.voice_problem = problem
     if callable(set_source := getattr(core_brain, "set_introduced_role_source", None)):
