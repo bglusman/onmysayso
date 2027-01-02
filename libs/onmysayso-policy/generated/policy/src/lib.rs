@@ -4217,50 +4217,54 @@ pub mod Policy {
         pub fn GuestTurn(d: &Arc<Decision>) -> bool {
             d.access().profile().clone() == Arc::new(Profile::Guest {}) || matches!(d.person().as_ref(), None{ .. })
         }
-        /// Policy.dfy(145,3)
+        /// Policy.dfy(147,3)
         pub fn HostedAllowed(d: &Arc<Decision>) -> bool {
-            !_default::HoldsPrivate(d) && !_default::GuestTurn(d) && _default::Allows(d.access(), &Arc::new(Cap::HostedModels {}))
+            !d.contextPrivate().clone() && !_default::GuestTurn(d) && _default::Allows(d.access(), &Arc::new(Cap::HostedModels {}))
         }
-        /// Policy.dfy(146,3)
+        /// Policy.dfy(148,3)
         pub fn LogsText(d: &Arc<Decision>) -> bool {
             _default::AccessLogsText(d.access()) && !_default::HoldsPrivate(d) && !_default::GuestTurn(d)
         }
-        /// Policy.dfy(147,3)
+        /// Policy.dfy(149,3)
         pub fn MayUseHosted(d: &Arc<Decision>, preferHosted: bool) -> bool {
             preferHosted && _default::HostedAllowed(d)
         }
-        /// Policy.dfy(149,3)
+        /// Policy.dfy(151,3)
+        pub fn MayUseHostedIfSet(d: &Arc<Decision>, preferHosted: bool) -> bool {
+            !_default::PrivateTurn(d) && _default::MayUseHosted(d, preferHosted)
+        }
+        /// Policy.dfy(153,3)
         pub fn OwnPrivateReader(d: &Arc<Decision>) -> bool {
             d.access().profile().clone() == Arc::new(Profile::Teen {}) && !d.access().loweredAdult().clone()
         }
-        /// Policy.dfy(151,3)
+        /// Policy.dfy(155,3)
         pub fn MaySetListening(d: &Arc<Decision>) -> bool {
             d.access().profile().clone() == Arc::new(Profile::Adult {}) && matches!(d.person().as_ref(), Some{ .. }) && !_default::GuestTurn(d) && !_default::ChildTurn(d) && _default::Allows(d.access(), &Arc::new(Cap::DeviceControl {}))
         }
-        /// Policy.dfy(156,3)
+        /// Policy.dfy(160,3)
         pub fn HomeLocks(d: &Arc<Decision>) -> bool {
             _default::Allows(d.access(), &Arc::new(Cap::Locks {}))
         }
         /// people, cameras, the alarm
-        /// Policy.dfy(157,3)
+        /// Policy.dfy(161,3)
         pub fn HomePeople(d: &Arc<Decision>) -> bool {
             !_default::GuestTurn(d) && !_default::ChildTurn(d)
         }
-        /// Policy.dfy(158,3)
+        /// Policy.dfy(162,3)
         pub fn Audiobooks(d: &Arc<Decision>) -> bool {
             d.access().profile().clone() == Arc::new(Profile::Adult {}) && !_default::GuestTurn(d)
         }
         /// a music search may reach a streaming provider
-        /// Policy.dfy(159,3)
+        /// Policy.dfy(163,3)
         pub fn MediaSendOut(d: &Arc<Decision>) -> bool {
             !_default::HoldsPrivate(d) && _default::Allows(d.access(), &Arc::new(Cap::WebEgress {}))
         }
         /// a timer is announced to the whole room
-        /// Policy.dfy(160,3)
+        /// Policy.dfy(164,3)
         pub fn KeepsTimerLabel(d: &Arc<Decision>) -> bool {
             !_default::HoldsPrivate(d)
         }
-        /// Policy.dfy(193,3)
+        /// Policy.dfy(197,3)
         pub fn Lookup(name: &Sequence<DafnyChar>, tools: &Sequence<Arc<Tool>>) -> Arc<Option<Arc<Tool>>> {
             let mut _r0 = name.clone();
             let mut _r1 = tools.clone();
@@ -4284,7 +4288,7 @@ pub mod Policy {
                 }
             }
         }
-        /// Policy.dfy(198,3)
+        /// Policy.dfy(202,3)
         pub fn CapForTool(name: &Sequence<DafnyChar>) -> Arc<Cap> {
             let mut t: Arc<Option<Arc<Tool>>> = _default::Lookup(name, &_default::AllTools());
             if matches!((&t).as_ref(), Some{ .. }) {
@@ -4293,16 +4297,16 @@ pub mod Policy {
                 Arc::new(Cap::Locks {})
             }
         }
-        /// Policy.dfy(203,3)
+        /// Policy.dfy(207,3)
         pub fn IsNetwork(name: &Sequence<DafnyChar>) -> bool {
             let mut t: Arc<Option<Arc<Tool>>> = _default::Lookup(name, &_default::AllTools());
             matches!((&t).as_ref(), Some{ .. }) && t.v().network().clone()
         }
-        /// Policy.dfy(209,3)
+        /// Policy.dfy(213,3)
         pub fn Permits(d: &Arc<Decision>, t: &Arc<Tool>) -> bool {
             _default::Allows(d.access(), t.cap()) && (!t.network().clone() || !_default::HoldsPrivate(d) && !_default::ChildTurn(d)) && (!(t.rule().clone() == Arc::new(Rule::NotPrivateTurn {}) || t.rule().clone() == Arc::new(Rule::NotPrivateSkill {})) || !_default::PrivateTurn(d)) && (!(t.rule().clone() == Arc::new(Rule::NoGuestSkill {})) || !_default::GuestTurn(d)) && (!(t.rule().clone() == Arc::new(Rule::Game {})) || !_default::PrivateTurn(d) && !_default::GuestTurn(d)) && (!(t.rule().clone() == Arc::new(Rule::Listening {})) || _default::MaySetListening(d))
         }
-        /// Policy.dfy(218,3)
+        /// Policy.dfy(222,3)
         pub fn OfferedFrom(d: &Arc<Decision>, tools: &Sequence<Arc<Tool>>) -> Sequence<Sequence<DafnyChar>> {
             let mut _accumulator: Sequence<Sequence<DafnyChar>> = seq![] as Sequence<Sequence<DafnyChar>>;
             let mut _r0 = d.clone();
@@ -4326,11 +4330,11 @@ pub mod Policy {
                 }
             }
         }
-        /// Policy.dfy(225,3)
+        /// Policy.dfy(229,3)
         pub fn Offered(d: &Arc<Decision>) -> Sequence<Sequence<DafnyChar>> {
             _default::OfferedFrom(d, &_default::AllTools())
         }
-        /// Policy.dfy(230,3)
+        /// Policy.dfy(234,3)
         pub fn DispatchName(r: &Arc<Dispatch>) -> Sequence<DafnyChar> {
             let mut _source0: Arc<Dispatch> = r.clone();
             if matches!((&_source0).as_ref(), UnknownTool{ .. }) {
@@ -4363,7 +4367,7 @@ pub mod Policy {
                 }
             }
         }
-        /// Policy.dfy(244,3)
+        /// Policy.dfy(248,3)
         pub fn DispatchTool(d: &Arc<Decision>, name: &Sequence<DafnyChar>, valid: bool) -> Arc<Dispatch> {
             let mut t: Arc<Option<Arc<Tool>>> = _default::Lookup(name, &_default::AllTools());
             if matches!((&t).as_ref(), None{ .. }) {
@@ -4404,11 +4408,11 @@ pub mod Policy {
                 }
             }
         }
-        /// Policy.dfy(263,3)
+        /// Policy.dfy(267,3)
         pub fn HomeAnswers(d: &Arc<Decision>, r: &Arc<HomeRequest>) -> bool {
             _default::DispatchTool(d, &string_of("home_assistant"), true) == Arc::new(Dispatch::Allowed {}) && (!(r.clone() == Arc::new(HomeRequest::AboutLock {})) || _default::HomeLocks(d)) && (!(r.clone() == Arc::new(HomeRequest::AboutPerson {}) || r.clone() == Arc::new(HomeRequest::AboutPersonSensor {})) || _default::HomePeople(d))
         }
-        /// Policy.dfy(391,3)
+        /// Policy.dfy(400,3)
         pub fn UniqueNames(tools: &Sequence<Arc<Tool>>) -> bool {
             integer_range(int!(0), tools.cardinality()).all(({
                     let mut tools = tools.clone();
@@ -4425,7 +4429,7 @@ pub mod Policy {
         }) as Arc<dyn ::std::ops::Fn(_) -> _ + Sync + Send>
                 }).as_ref())
         }
-        /// Policy.dfy(175,3)
+        /// Policy.dfy(179,3)
         pub fn Tools() -> Sequence<Arc<Tool>> {
             seq![Arc::new(Tool::Tool {
                         name: string_of("set_timer"),
@@ -4494,7 +4498,7 @@ pub mod Policy {
                         rule: Arc::new(Rule::Ordinary {})
                     })]
         }
-        /// Policy.dfy(184,3)
+        /// Policy.dfy(188,3)
         pub fn OptionalTools() -> Sequence<Arc<Tool>> {
             seq![Arc::new(Tool::Tool {
                         name: string_of("home_assistant"),
@@ -4548,7 +4552,7 @@ pub mod Policy {
                         rule: Arc::new(Rule::NoGuestSkill {})
                     })]
         }
-        /// Policy.dfy(191,3)
+        /// Policy.dfy(195,3)
         pub fn AllTools() -> Sequence<Arc<Tool>> {
             _default::Tools().concat(&_default::OptionalTools())
         }
@@ -5178,7 +5182,7 @@ pub mod Policy {
         }
     }
 
-    /// Policy.dfy(164,3)
+    /// Policy.dfy(168,3)
     #[derive(Clone)]
     pub enum Rule {
         Ordinary {},
@@ -5310,7 +5314,7 @@ pub mod Policy {
         }
     }
 
-    /// Policy.dfy(172,3)
+    /// Policy.dfy(176,3)
     #[derive(Clone)]
     pub enum Tool {
         Tool {
@@ -5416,7 +5420,7 @@ pub mod Policy {
         }
     }
 
-    /// Policy.dfy(227,3)
+    /// Policy.dfy(231,3)
     #[derive(Clone)]
     pub enum Dispatch {
         UnknownTool {},
@@ -5565,7 +5569,7 @@ pub mod Policy {
         }
     }
 
-    /// Policy.dfy(261,3)
+    /// Policy.dfy(265,3)
     #[derive(Clone)]
     pub enum HomeRequest {
         AboutDevice {},

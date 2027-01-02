@@ -1183,34 +1183,78 @@ async def test_scene_c_an_announcement_does_not_swallow_the_answer_to_a_question
         await rig.stop()
 
 
+async def _ring_now(rig: SceneRig) -> None:
+    """Make the alarm due and wait for the microphone that follows its ring. The next ring is a minute away, so it cannot arrive
+    while the test is still speaking, however slow the machine is."""
+    rings, runs = rig.tts.said.count("An alarm is ringing."), rig.dev.runs
+    timers = rig.hh_brain.timers
+    ((tid,),) = timers._db.execute("SELECT id FROM timers WHERE kind = 'alarm'").fetchall()
+    # A ring is known by its due second: two in the same one would be taken for the same ring, sent again.
+    timers._db.execute("UPDATE timers SET due_epoch = ? WHERE id = ?", (time.time() - 2 + rings, tid))
+    timers._schedule_task(tid, time.time())
+    await until(lambda: rig.tts.said.count("An alarm is ringing.") > rings, 10.0)
+    await wait_listening(rig, after_runs=runs, within_s=10.0)
+
+
+async def _set_an_alarm(rig: SceneRig) -> None:
+    await rig.speak(Step("maya", "set an alarm for 6:30 a.m.", wake=True, seconds=1.0))
+    await until(lambda: len(rig.tts.said) >= 1 and "Alarm for six thirty" in rig.tts.said[0], 10.0)
+    await rig.dev.button()
+    await wait_idle(rig, 10.0)
+    rig.gate.close_window(MAYA)
+
+
 @pytest.mark.scorecard(kind="solo", followup=False, person="adult")
 @pytest.mark.parametrize("seconds", [0.9, 0.3], ids=["voice known", "too short for the voice check"])
-async def test_scene_c_an_alarm_rings_until_somebody_says_stop(tmp_path: Path, seconds: float, monkeypatch: pytest.MonkeyPatch) -> None:
+async def test_scene_c_an_alarm_rings_until_somebody_says_stop(tmp_path: Path, seconds: float) -> None:
     """"Stop" without a wake word reaches the core while an alarm rings; kept at the microphone, it would ring again a minute later."""
-    monkeypatch.setattr("household.timers.ALARM_RING_INTERVAL_S", 1.5)
     rig = make_rig(tmp_path, stt_texts=["set an alarm for 6:30 a.m.", "stop"], listen_s=0.9)
     await rig.start()
     try:
-        await rig.speak(Step("maya", "set an alarm for 6:30 a.m.", wake=True, seconds=1.0))
-        await until(lambda: len(rig.tts.said) >= 1 and "Alarm for six thirty" in rig.tts.said[0], 4.0)
-        await rig.dev.button()
-        await wait_idle(rig, 4.0)
-        rig.gate.close_window(MAYA)
-
+        await _set_an_alarm(rig)
         timers = rig.hh_brain.timers
         ((tid,),) = timers._db.execute("SELECT id FROM timers WHERE kind = 'alarm'").fetchall()
-        timers._db.execute("UPDATE timers SET due_epoch = ? WHERE id = ?", (time.time(), tid))
-        timers._schedule_task(tid, time.time())
         # A child of the house is on this device's roster, so the time it was set for is not read out.
-        await until(lambda: rig.tts.said.count("An alarm is ringing.") >= 2, 5.0)  # it rings again, and is heard again
-        await wait_listening(rig, after_runs=0, within_s=2.0)
+        await _ring_now(rig)
+        await wait_idle(rig, 10.0)  # nobody answered the first ring
+        await _ring_now(rig)  # it rings again, and is heard again
         await rig.speak(Step("maya", "stop", wake=False, seconds=seconds))
-        await until(lambda: "Alarm stopped." in rig.tts.said, 3.0)
+        await until(lambda: "Alarm stopped." in rig.tts.said, 10.0)
         assert not timers.is_ringing(SAT_ID)
-        rings = rig.tts.said.count("An alarm is ringing.")
-        await asyncio.sleep(2.0)
-        assert rig.tts.said.count("An alarm is ringing.") == rings
+        timers._db.execute("UPDATE timers SET due_epoch = ? WHERE id = ?", (time.time(), tid))
+        sent = sum(len(conn.sent) for conn in rig.bridge._conns.values())
+        await timers._try_fire(tid, ignore_backoff=True)  # as when its next ring comes due
+        assert sum(len(conn.sent) for conn in rig.bridge._conns.values()) == sent
         assert rig.llm.user_texts == []
+    finally:
+        await rig.stop()
+
+
+class _RingCutStop(ExpectedSceneFailure):
+    pass
+
+
+@pytest.mark.scorecard(kind="solo", followup=False, person="adult")
+@pytest.mark.xfail(
+    strict=True,
+    raises=_RingCutStop,
+    reason="A ring that starts before the quiet after 'stop' is over closes the microphone and throws the word away, so it has to be said twice.",
+)
+async def test_scene_c_stop_said_as_the_alarm_rings_again_still_stops_it(tmp_path: Path) -> None:
+    rig = make_rig(tmp_path, stt_texts=["set an alarm for 6:30 a.m.", "stop"], listen_s=0.9)
+    await rig.start()
+    try:
+        await _set_an_alarm(rig)
+        await _ring_now(rig)
+        await rig.dev.hear(utterance_pcm("maya", 0.9))  # said, but no quiet after it yet
+        await _ring_now(rig)
+        await rig.dev.hear(bytes(48000))  # the quiet that would have ended the sentence
+        try:
+            await until(lambda: "Alarm stopped." in rig.tts.said, 2.0)
+        except AssertionError as e:
+            assert rig.hh_brain.timers.is_ringing(SAT_ID)
+            assert len(rig.stt.heard) == 1  # only the request that set the alarm: "stop" never reached recognition
+            raise _RingCutStop(str(e)) from e
     finally:
         await rig.stop()
 

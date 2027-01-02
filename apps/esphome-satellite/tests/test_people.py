@@ -5,6 +5,7 @@ import json
 import logging
 import wave
 from dataclasses import replace
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
@@ -18,11 +19,12 @@ from esphome_satellite.__main__ import check, main
 from onmysayso_client.people import People
 from onmysayso_client.hearing import CeilingPicker, Recorder, RecordingPicker, TurnSource
 from esphome_satellite.session import Session
-from esphome_satellite.transport import Phase
+from esphome_satellite.transport import EspTransport, Phase
 from onmysayso_client.settings import ConfigError
 from onmysayso_voice.speakerid.picker import KnownBy, VoicePicker
 from onmysayso_voice.speakerid.policy import ProfileStore, Role, Tier, changing
 from onmysayso_voice.transport import EnergyVad
+from onmysayso_voice.transport.raw_audio import EVERYONE
 
 ALEX, KID, SOMEONE = "kitchen-alex", "kitchen-kid", "kitchen-someone"
 PEOPLE = {"people": {"profiles": "/nowhere/voices.npz", "unknown": SOMEONE, "accounts": {"alex": ALEX, "kid": KID}}}
@@ -819,11 +821,14 @@ async def test_a_button_press_from_an_unknown_voice_is_answered_in_button_mode_w
             s._playback_heard(True)
             await dev.wake(None)  # button press
             await dev.say(noise(2.5))
-            await until(lambda: brain.asked == ["what time is it"] and dev.state == "IDLE")
+            def noted() -> bool:  # written when the turn ends, which can be after the device is quiet again
+                return any("button press answered while wake words are off because of media_player.den" in r.message
+                           for r in caplog.records)
+
+            await until(lambda: brain.asked == ["what time is it"] and dev.state == "IDLE" and noted())
             assert brain.access[0].person == SOMEONE
             assert brain.access[0].profile == "unknown"
             assert tts.said == ["It is noon."]
-            assert any("button press answered while wake words are off because of media_player.den" in r.message for r in caplog.records)
         finally:
             s.quit()
             await asyncio.wait_for(task, 5)
@@ -1226,3 +1231,21 @@ def test_one_persons_recording_says_it_writes_nothing_without_the_voice_model(tm
                 environ=env, vad_factory=EnergyVad)
     s.transport.problem = None
     assert "NOT RECORDING" in s.state_line() and "[RECORDING]" not in s.state_line() and "NOT RECORDING" in caplog.text
+
+
+def test_a_request_off_the_record_is_taken_out_of_the_devices_own_recording(tmp_path):
+    recorder = Recorder(str(tmp_path), EVERYONE)
+    before, heard = b"\x01\x00" * 800, b"\x02\x00" * 800
+    recorder.write(ALEX, before)
+    recorder.write(ALEX, heard)
+    satellite = SimpleNamespace(recorder=recorder)
+    mark = EspTransport.recording_mark(satellite)  # type: ignore[arg-type]  # the two calls the voice core makes
+    recorder.reply((ALEX,), b"\x03\x00" * 800)
+    EspTransport.forget_recording(satellite, heard, mark)  # type: ignore[arg-type]
+    recorder.close()
+    sounds = {}
+    for path in tmp_path.glob("*/*.wav"):
+        with wave.open(str(path)) as saved:
+            data = saved.readframes(saved.getnframes())
+            sounds[len(data)] = data
+    assert sounds[3200] == before + bytes(len(heard)) and sounds[1600] == bytes(1600)

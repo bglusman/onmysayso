@@ -758,6 +758,8 @@ def _checked_dispatch(
             if result.private and result.status is not SkillStatus.REFUSED:  # a refusal holds nothing of the list
                 ctx.assistant.core_private_reply = True
             spoken = safe_speak(skill, result)
+            if result.private and result.status is SkillStatus.OK and (heard := getattr(ctx.assistant, "private_said", None)) is not None:
+                heard.append(spoken)  # the words for a person, whoever asked for them
             return skill_result_outcome(skill, result, spoken)
         return f"error: unknown tool {name!r}"
     verdict = _verdict(name, decision, still_valid)
@@ -832,7 +834,7 @@ def select_turn_models(
         caps=decision.access.caps.value,
         guest=decision.guest,
         private_turn=decision.private_turn,
-        holds_private=decision.holds_private,
+        holds_private=decision.context_private or decision.set_home,  # only what stays home keeps the hosted model away
         no_store=decision.no_store,
         own_private_reader=decision.own_private_reader,
         prefer_hosted=prefer_hosted,

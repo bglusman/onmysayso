@@ -506,7 +506,7 @@ async def test_6_old_core_without_speaker_attestation_speaks_core_old_logs_error
         async for msg in ws:
             if msg.type == WSMsgType.TEXT:
                 received.append(json.loads(msg.data))
-                if len(received) == 1:
+                if received[-1]["type"] == "hello":  # each connection: the look at how the device is set, and the turn's
                     payload: dict[str, Any] = {
                         "type": "hello.ok",
                         "protocol": 1,
@@ -537,7 +537,7 @@ async def test_6_old_core_without_speaker_attestation_speaks_core_old_logs_error
             await brain.close()
 
     assert tts.said == [SPOKEN_ERRORS["core_old"]]
-    assert [m["type"] for m in received] == ["hello"]  # nothing else sent after hello
+    assert {m["type"] for m in received} == {"hello"}  # nothing else sent after hello
     errors = [r.getMessage() for r in caplog.records if r.levelno >= logging.ERROR]
     assert any(srv.ws_url in msg and "speaker attestation" in msg.lower() for msg in errors)
     assert all(GW_TOKEN not in msg for msg in errors)

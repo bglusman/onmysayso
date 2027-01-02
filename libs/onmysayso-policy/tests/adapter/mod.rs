@@ -133,7 +133,7 @@ fn decision_json(d: &Decision, prefer: bool) -> Value {
         "profile": d.profile().name(), "device_profile": d.device_profile(), "basis": d.basis(), "person": d.person(),
         "caps": cap_names(&d.caps()), "private_turn": d.private_turn(), "holds_private": d.holds_private(),
         "no_store": d.no_store(), "child": d.child(), "guest": d.guest(), "hosted_allowed": d.hosted_allowed(),
-        "may_use_hosted": d.may_use_hosted(prefer), "logs_text": d.logs_text(),
+        "may_use_hosted": d.may_use_hosted(prefer), "may_use_hosted_if_set": d.may_use_hosted_if_set(prefer), "logs_text": d.logs_text(),
         "own_private_reader": d.own_private_reader(), "offered_tools": d.offered_tools(),
         "dispatch": {
             "allowed": group(Dispatch::Allowed), "refused_caps": group(Dispatch::RefusedCaps),

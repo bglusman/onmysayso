@@ -506,7 +506,8 @@ def _decide_turn_access(facts: TurnAccessFacts) -> DecisionResult[TurnAccessOutc
 
 
 def _decide_hosted_allowed(facts: HostedAllowedFacts) -> DecisionResult[HostedAllowedOutcome]:
-    # HostedAllowed (Policy.dfy): only whether the turn is a guest's, what it holds and its caps count.
+    # HostedAllowed (Policy.dfy): only whether the turn is a guest's, its caps and what stays home in its prompt count. The
+    # caller counts a device or client SET to private or off the record in ``holds_private`` (MayUseHostedIfSet).
     held = [c.name for c in Cap(facts.caps) if c.name is not None]
     allowed = Turn("adult", held, False, "normal", not facts.guest, facts.holds_private).hosted_allowed()
     return DecisionResult(status=DecisionStatus.DECIDED, value=HostedAllowedOutcome(allowed=allowed))

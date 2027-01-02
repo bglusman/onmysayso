@@ -407,6 +407,10 @@ impl Decision {
     pub fn may_use_hosted(&self, prefer_hosted: bool) -> bool {
         Policy::_default::MayUseHosted(&self.0, prefer_hosted)
     }
+    /// As ``may_use_hosted``, when a device or client is set to the mode and nobody said it.
+    pub fn may_use_hosted_if_set(&self, prefer_hosted: bool) -> bool {
+        Policy::_default::MayUseHostedIfSet(&self.0, prefer_hosted)
+    }
     pub fn logs_text(&self) -> bool {
         Policy::_default::LogsText(&self.0)
     }

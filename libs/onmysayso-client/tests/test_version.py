@@ -7,6 +7,7 @@ import json
 from typing import Any
 
 import aiohttp
+import pytest
 from onmysayso_protocol import messages as m
 from onmysayso_protocol.version import BuildVersion
 
@@ -113,3 +114,38 @@ def test_core_brain_works_with_old_core_without_version_or_bad_version() -> None
 
         asyncio.run(run())
         assert brain.core_version is None
+
+
+@pytest.mark.parametrize("mode", ["off_the_record", "private", "normal"])
+def test_core_brain_hears_that_this_device_is_set_off_the_record(mode: str) -> None:
+    sess = _FakeSession({"type": "hello.ok", "protocol": 1, "session": "s-1", "mode": mode, "guest": True, "child": False,
+                         "features": ["speaker_attestation", "voice_session", "smoke_check"]})
+    brain = CoreBrain(_cfg(), TOKEN, room="kitchen", session=sess)  # type: ignore[arg-type]
+
+    async def run() -> None:
+        await brain.ensure_connected("acct-one")
+        await brain.close()
+
+    asyncio.run(run())
+    assert brain.keeps_no_sound is (mode == "off_the_record")
+
+
+def _hello_ok(mode: str) -> dict[str, Any]:
+    return {"type": "hello.ok", "protocol": 1, "session": "s-1", "mode": mode, "guest": True, "child": False,
+            "features": ["speaker_attestation", "voice_session", "smoke_check"]}
+
+
+@pytest.mark.parametrize("mode", ["off_the_record", "normal"])
+def test_no_sound_is_kept_until_the_core_has_said_how_this_device_is_set(mode: str) -> None:
+    sess = _FakeSession(_hello_ok(mode))
+    brain = CoreBrain(_cfg(), TOKEN, room="kitchen", session=sess)  # type: ignore[arg-type]
+    assert brain.keeps_no_sound, "before hello nothing is known, so nothing is recorded"
+
+    async def run() -> None:
+        await brain.learn_device_mode()  # no account and no turn: only hello
+        await brain.close()
+
+    asyncio.run(run())
+    assert brain.keeps_no_sound is (mode == "off_the_record")
+    [hello] = sess.ws.sent
+    assert hello["type"] == "hello" and hello["smoke"] is True, "nothing meant for the room is delivered to this look"

@@ -204,28 +204,28 @@ def test_normal_adult_turn_goes_hosted_with_full_tools_and_is_remembered(env: En
     assert ("utterance", "what is up") in env.events()
 
 
-def test_private_turn_stays_local_offers_no_network_tools_and_is_person_visible(env: Env) -> None:
+def test_a_just_for_me_turn_may_use_the_hosted_model_offers_no_network_tools_and_is_person_visible(env: Env) -> None:
     async def go() -> None:
         await env.brain.startup()
         await env.turn("alice", "private thing xyzzy", mode="private")
 
     run(go())
-    assert env.hosted.requests == [] and len(env.local.requests) == 1
-    assert not env.local.tools() & {"web_search", "fetch_url"}
+    assert len(env.hosted.requests) == 1 and env.local.requests == []
+    assert not env.hosted.tools() & {"web_search", "fetch_url"}
     with sqlite3.connect(env.tmp / "state" / "memory.sqlite") as raw:
         env.brain._memory_policy.flush()
         rows = raw.execute("SELECT visibility FROM events WHERE text = 'private thing xyzzy'").fetchall()
     assert rows == [("person",)]
 
 
-def test_off_the_record_turn_writes_nothing_and_stays_local(env: Env) -> None:
+def test_off_the_record_turn_writes_nothing(env: Env) -> None:
     async def go() -> None:
         await env.brain.startup()
         await env.turn("alice", "off record plugh", mode="off_the_record")
         await env.turn("alice", "TIMER @lawyer", mode="off_the_record")
 
     run(go())
-    assert env.hosted.requests == []
+    assert env.hosted.requests  # off the record is about saving: the hosted model is still asked
     assert b"plugh" not in env.db_bytes() and SECRET.encode() not in env.db_bytes()
     assert env.events() == []
 
@@ -309,8 +309,8 @@ def test_off_the_record_timer_is_refused_and_never_stored(env: Env) -> None:
         await env.turn("alice", "what now")
     run(go())
     assert not env.brain.timers.remaining("alice", owner="alice")
-    assert SECRET not in json.dumps(env.hosted.requests)
-    assert not _web(env.local.tools_per_request()[0])
+    assert SECRET not in json.dumps(env.hosted.requests[-1])  # "what now", asked after the refused timer
+    assert not _web(env.hosted.tools_per_request()[0])
 
 
 
@@ -323,8 +323,8 @@ def test_private_timer_is_refused_and_private_history_stays_local(env: Env) -> N
         await env.turn("alice", "what now")
     run(go())
     assert not env.brain.timers.remaining("alice", owner="alice")
-    assert "ZEBRA123" not in json.dumps(env.hosted.requests)
-    assert SECRET not in json.dumps(env.hosted.requests)
+    later = json.dumps(env.hosted.requests[-1])  # "what now"
+    assert "ZEBRA123" not in later and SECRET not in later
 
 
 
@@ -770,11 +770,10 @@ def test_private_off_the_record_and_guest_turn_text_never_reaches_a_later_hosted
         await env.turn("alice", "again", mode="private")  # control: the private tier does read its own history
 
     run(go())
-    hosted = env.hosted.text()
-    assert env.hosted.requests and not any(k in hosted for k in ("ZEBRA111", "ZEBRA222", "ZEBRA333"))
-    last_private = json.dumps(env.local.requests[-1])
-    assert "ZEBRA111" in last_private and "ZEBRA222" in last_private  # positive control: the data is in the history
-    assert "ZEBRA333" not in last_private  # a guest turn is never the person's history
+    later = json.dumps(env.hosted.requests[-2:])  # "what now" and "again", each asked of the hosted model
+    assert "what now" in later and "again" in later and env.local.requests  # the guest's own turn stayed home
+    assert not any(k in later for k in ("ZEBRA111", "ZEBRA222", "ZEBRA333"))
+    assert ("utterance", "private ZEBRA111") in env.events()  # positive control: it is saved, and still not sent again
 
 
 # --------------------------------------------------------------------------------------------------- timer visibility

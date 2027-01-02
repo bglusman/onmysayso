@@ -142,9 +142,13 @@ module Policy {
   // The device's own profile survives a guest hint; an unknown ceiling is child-profiled, so it is a child here too.
   predicate ChildTurn(d: Decision) { d.access.dev == ChildDevice }
   predicate GuestTurn(d: Decision) { d.access.profile == Guest || d.person.None? }
-  predicate HostedAllowed(d: Decision) { !HoldsPrivate(d) && !GuestTurn(d) && Allows(d.access, HostedModels) }
+  // The speaker's own mode is about the household ("just for me") and about saving ("off the record"), not about who hears the
+  // words: only private content already in the prompt keeps them from a hosted model.
+  predicate HostedAllowed(d: Decision) { !d.contextPrivate && !GuestTurn(d) && Allows(d.access, HostedModels) }
   predicate LogsText(d: Decision) { AccessLogsText(d.access) && !HoldsPrivate(d) && !GuestTurn(d) }
   predicate MayUseHosted(d: Decision, preferHosted: bool) { preferHosted && HostedAllowed(d) }
+  // The same mode, when a device or client is SET to it and nobody said it: that setting was promised to keep words at home.
+  predicate MayUseHostedIfSet(d: Decision, preferHosted: bool) { !PrivateTurn(d) && MayUseHosted(d, preferHosted) }
   // A teen reads their own private memory; an adult account lowered to teen for one turn does not.
   predicate OwnPrivateReader(d: Decision) { d.access.profile == Teen && !d.access.loweredAdult }
   // Only an identified adult changes how a call listens.
@@ -314,11 +318,13 @@ module Policy {
 
   // ------------------------------------------------------------------------------------------- consequences
   lemma DecisionSafety(d: Decision)
-    // A hosted model never sees a guest, a turn that holds private content, or a turn without the HOSTED_MODELS cap.
-    ensures HostedAllowed(d) ==> !GuestTurn(d) && !HoldsPrivate(d) && HostedModels in d.access.caps
+    // A hosted model never sees a guest, a turn with private content in its prompt, or a turn without the HOSTED_MODELS cap.
+    ensures HostedAllowed(d) ==> !GuestTurn(d) && !d.contextPrivate && HostedModels in d.access.caps
     // Utterance text is logged only for a full adult turn that holds nothing private and is not a guest's.
     ensures LogsText(d) ==> d.access.profile == Adult && !HoldsPrivate(d) && !GuestTurn(d)
     ensures GuestTurn(d) ==> !LogsText(d) && !HostedAllowed(d)
+    // A device or client set to private or off the record reaches no hosted model.
+    ensures forall prefer :: PrivateTurn(d) ==> !MayUseHostedIfSet(d, prefer)
     ensures PrivateTurn(d) ==> HoldsPrivate(d)
   {
   }
@@ -354,7 +360,10 @@ module Policy {
   lemma Witness_Decision()
     ensures HostedAllowed(DecideTurn("adult", Some("Alice"), Normal, false))
     ensures LogsText(DecideTurn("adult", Some("Alice"), Normal, false))
-    ensures !HostedAllowed(DecideTurn("adult", Some("Alice"), Private, false))
+    ensures HostedAllowed(DecideTurn("adult", Some("Alice"), Private, false))
+    ensures HostedAllowed(DecideTurn("adult", Some("Alice"), OffTheRecord, false))
+    ensures MayUseHostedIfSet(DecideTurn("adult", Some("Alice"), Normal, false), true)
+    ensures !MayUseHostedIfSet(DecideTurn("adult", Some("Alice"), Private, false), true)
     ensures !HostedAllowed(DecideTurn("adult", Some("Alice"), Normal, true))
     ensures !HostedAllowed(DecideTurn("household", None, Normal, false))
     ensures !LogsText(DecideTurn("adult", Some("Alice"), OffTheRecord, false))

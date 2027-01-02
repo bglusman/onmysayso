@@ -69,6 +69,13 @@ class LocalTransport(Transport):
     def capabilities(self) -> TransportCapabilities:
         return TransportCapabilities(stream=StreamSinkAdapter(_LocalStreamSink(self)))
 
+    def recording_mark(self) -> int:
+        return self.recorder.mark if self.recorder is not None else 0
+
+    def forget_recording(self, heard: bytes, reply_mark: int) -> None:
+        if self.recorder is not None:
+            self.recorder.forget(heard, reply_mark)
+
     async def join(self) -> None:
         await self.audio.start()
 
