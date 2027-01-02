@@ -9,7 +9,7 @@ from copy import deepcopy
 from random import Random, SystemRandom
 from dataclasses import dataclass, field, replace
 from time import monotonic
-from threading import Event, Lock
+from threading import Lock
 from typing import Any, Callable, Literal, Mapping
 
 from onmysayso_tools.outcome import Failed, Malformed, Untried
@@ -460,10 +460,6 @@ class TennisScore:
                 f"Sets {self.sets[0]} to {self.sets[1]}.{last}")
 
 
-class Quoting(str):
-    """A line that says back what was said in the room: never for a hosted voice."""
-
-
 @dataclass(frozen=True)
 class _Ruling:
     """The last fault against a person, with the game as it was before it: what a challenge can bring back."""
@@ -583,9 +579,8 @@ class _Game:
             return "Back to the game. Waiting for the other player."
         if not self.previous:
             return f"Back to the game. {self.opening()}"
-        if quote:
-            return Quoting(f"Back to the game. {self.label(self.turn)}, the question was: {self.previous}")
-        return f"Back to the game. {self.label(self.turn)}, answer the last question."
+        return f"Back to the game. {self.label(self.turn)}, " + (
+            f"the question was: {self.previous}" if quote else "answer the last question.")
 
 
 class Questions:
@@ -727,7 +722,7 @@ class Questions:
             game.touched = self._clock()
             game.stop_asked = game.fragments > 1
             heard = text.strip().rstrip(".,!;:")
-            return Quoting(f'I only caught "{heard}". ' + ("Do you want to stop?" if game.stop_asked else "Go again."))
+            return f'I only caught "{heard}". ' + ("Do you want to stop?" if game.stop_asked else "Go again.")
 
     def aside(self, key: tuple[str, str]) -> None:
         """Something else was asked for in the room while the game is paused."""
@@ -1370,15 +1365,6 @@ class RoomQuestions:
     local_only: bool = False  # this turn holds private content: a game it starts never leaves the house
     review_refusal: str = "Cloud review is unavailable for this account."
     hosted: bool = False  # this household has a cloud model, which may read what is said here
-    quoted: Event = field(default_factory=Event)  # set: this turn said somebody's words back
-
-    def _noting(self, line: str | None) -> str | None:
-        if isinstance(line, Quoting):
-            self.quoted.set()
-        return line
-
-    def _steer(self, what: Control, *, named: bool = False) -> str | None:
-        return self._noting(self.games.steer((self.device, self.room), self.player, what, named=named, hosted=self.hosted))
 
     def active(self) -> bool:
         return self.games.active((self.device, self.room))
@@ -1395,7 +1381,7 @@ class RoomQuestions:
             what, named = "stop", False
         if what is None or (what == "resume" and text.strip().endswith("?") and self.games.in_play((self.device, self.room))):
             return None  # "Keep going?" in a rally is a question; "That's all?" is no fair move, and is taken as "that's all"
-        return self._steer(what, named=named)
+        return self.games.steer((self.device, self.room), self.player, what, named=named, hosted=self.hosted)
 
     def _takes_part(self) -> bool:
         return self.games.takes_part((self.device, self.room), self.player)
@@ -1458,7 +1444,7 @@ class RoomQuestions:
     def run(self, args: dict) -> str:
         action = args.get("action")
         if action == "resume":
-            return (self._steer("resume", named=True)
+            return (self.games.steer((self.device, self.room), self.player, "resume", named=True, hosted=self.hosted)
                     or Failed("There is no game of yours to go on with.", "there is no game of yours to go on with"))
         if action not in ("start", "solo", "shared", "start_now", "solo_now", "shared_now", "status", "stop"):
             return Malformed("Invalid game action.")
@@ -1477,7 +1463,7 @@ class RoomQuestions:
         if self.games.stop_asked((self.device, self.room), self.player, answered=True):
             what, text = stop_answer(text)
             if what is not None:
-                return self._steer(what)
+                return self.games.steer((self.device, self.room), self.player, what, hosted=self.hosted)
         steered = self.steer(text)
         if steered is not None:
             return steered
@@ -1493,7 +1479,7 @@ class RoomQuestions:
             else:
                 intent = "start_unknown"  # the game they mean is the one that is waiting
         if intent == "stop" and phase is not None:
-            return self._steer("stop") or self.run({"action": "stop"})
+            return self.games.steer((self.device, self.room), self.player, "stop") or self.run({"action": "stop"})
         if intent == "score" and phase is not None:
             return self.run({"action": "status"})
         if intent == "start_shared":
@@ -1507,7 +1493,7 @@ class RoomQuestions:
                 return self.command("Two on separate devices", judge, opponent, guard)
             return result
         if intent == "start_unknown" and self.paused():
-            return self._steer("resume", named=True)
+            return self.games.steer((self.device, self.room), self.player, "resume", named=True, hosted=self.hosted)
         if intent == "start_unknown" and self.phase() is None:
             return self.run({"action": "start"})
         if intent == "presence_confirm" and phase in ("presence", "presence_direct"):
@@ -1589,7 +1575,7 @@ class RoomQuestions:
             lobby = self.games.lobby(key, self.player, text)
             if lobby is not None:
                 return lobby
-            return (self._noting(self.games.fragment(key, self.player, text))
+            return (self.games.fragment(key, self.player, text)
                     or self.games.move(key, self.player, text, judge, opponent, guard=guard))
         if self.games.exists(key) and _plain(text) in _SCORE:
             return self.run({"action": "status"})

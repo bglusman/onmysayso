@@ -321,7 +321,8 @@ class RealLive:
             except ValueError:
                 continue
             found[("hearing", cfg.stt.host, cfg.stt.port)] = None
-            found[("speaking", cfg.tts.host, cfg.tts.port)] = None
+            if cfg.tts is not None:
+                found[("speaking", cfg.tts.host, cfg.tts.port)] = None
         unseen = unseen_satellites(draft.household, draft.satellites, draft.labels)
         out = []
         for name, title in (("hearing", "Speech to text"), ("speaking", "Voice")):

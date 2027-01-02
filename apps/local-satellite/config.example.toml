@@ -106,8 +106,8 @@ talk = "space"                        # does what a room speaker's button does (
 # dir = "~/onmysayso-recordings"       # kept 7 days
 # account = "*"                        # "*": everyone who speaks
 
-# [hosted_voice]                       # off unless set: replies that may leave the house are spoken by an outside service,
-# provider = "elevenlabs"              # which is sent their text ("openai", "gemini"). The key comes from the environment
-# key_env = "ELEVENLABS_API_KEY"       # (this names the variable). Nothing private goes there: [tts] says it.
+# [hosted_voice]                       # off unless set: replies are spoken by an outside service, which is sent their
+# provider = "elevenlabs"              # text ("openai", "gemini"). The key comes from the environment (this names the
+# key_env = "ELEVENLABS_API_KEY"       # variable). With [tts] too, what stays home is said there; [tts] may be left out.
 # style = "warm"                       # default narration; "none" or your own words (OpenAI, Gemini only)
 # timeout_s = 5.0                      # then the local voice says it. See apps/local-satellite/README.md

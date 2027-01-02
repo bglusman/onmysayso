@@ -82,10 +82,18 @@ def _reminder_text(label: str, *, quiet: bool, late: bool) -> str:
     return f"You have a reminder{sfx}." if (quiet or not label) else f"Reminder: {label}{sfx}."
 
 
-def _entry_notify(kind: str, tid: int, due: float, text: str, *, hosted_voice: bool) -> m.Notify:
+def speaks_hosted(conn: object) -> bool:
+    """Whether the client on ``conn`` has a hosted voice: only such a client is told what must stay home."""
+    return m.HOSTED_SPEECH in ((getattr(conn, "caps", None) or {}).get(m.SPEECH) or ())
+
+
+def _mark(conn: object, *, keep: bool) -> bool | None:
+    return True if keep and speaks_hosted(conn) else None
+
+
+def _entry_notify(kind: str, tid: int, due: float, text: str) -> m.Notify:
     """One id for each time it rings: a client says an id once, so with one id for the alarm, only its first ring would be heard."""
-    return m.Notify(kind="alarm" if kind == "alarm" else "reminder", notify_id=f"{kind}-{tid}-{int(due)}", text=text,
-                    hosted_voice=True if hosted_voice else None)
+    return m.Notify(kind="alarm" if kind == "alarm" else "reminder", notify_id=f"{kind}-{tid}-{int(due)}", text=text)
 
 
 def default_backoff_s(attempts: int) -> float:
@@ -149,6 +157,7 @@ class _Notice:
     at: float
     kept_s: float = NOTICE_KEPT_S
     household: bool = False  # nothing private in it: it is said as it is, whoever is in the room
+    stays_home: bool = False  # not to be said by a hosted voice
 
 
 @dataclass(eq=False)
@@ -163,12 +172,12 @@ class _QueuedAnnouncement:
     expires_after_s: float
     asker_device_id: str
     asker_owner: str
-    hosted_voice: bool  # its words may be spoken by a hosted voice: judged on the turn that asked for it
     sent: bool = False  # the satellite has it, and says when it begins to play it
     known: threading.Event = field(default_factory=threading.Event)  # it began to play, or it is lost
     playing: bool = False
     lock: threading.Lock = field(default_factory=threading.Lock)
     asking: bool = False  # the asker's answer still waits for this: they hear there that it is lost, and not once more
+    stays_home: bool = False
 
     def state(self, timeout: float) -> bool | None:
         """Whether it has begun to play, after waiting up to so many seconds; None: nobody will hear it."""
@@ -178,11 +187,6 @@ class _QueuedAnnouncement:
             return self.playing if self.playing or not self.known.is_set() else None
 
 
-def speaks_hosted(conn: object) -> bool:
-    """The client said in hello that it speaks with a hosted voice. Others are sent no ``hosted_voice`` mark."""
-    return m.HOSTED_SPEECH in getattr(conn, "caps", {}).get(m.SPEECH, ())
-
-
 class PersistentTimerScheduler:
     """Asyncio due-epoch timer scheduler backed by SQLite under ``state_dir``."""
 
@@ -190,7 +194,6 @@ class PersistentTimerScheduler:
         self,
         db_path: Path | str,
         *,
-        may_say_hosted: Callable[[], bool],
         time_scale: float = 1.0,
         clock: Callable[[], float] = time.time,
         mode: AnnounceMode | str = AnnounceMode.WS_ONLY,
@@ -203,8 +206,9 @@ class PersistentTimerScheduler:
         on_alert: Callable[[str], None] | None = None,
         on_ringing: Callable[[str], None] | None = None,
         tz_name: str | None = None,
+        may_say_hosted: Callable[[], bool],
     ) -> None:
-        self._may_say_hosted = may_say_hosted  # the household's answer for a line in fixed words (policy ``hosted_voice``)
+        self._may_say_hosted = may_say_hosted  # the household's choice for a line said outside any turn
         self._on_alert = on_alert
         self.name_of: Callable[[str], str] = str.capitalize  # how a person is called
         self._on_ringing = on_ringing  # an alarm on that device began to ring, rang again, or ended
@@ -294,6 +298,7 @@ class PersistentTimerScheduler:
             ("skips", "TEXT NOT NULL DEFAULT ''"),
             ("quieted", "INTEGER NOT NULL DEFAULT 0"),
             ("unsaid", "INTEGER NOT NULL DEFAULT 0"),
+            ("stays_home", "INTEGER NOT NULL DEFAULT 0"),  # set in a conversation kept at home: its words stay there
         ):
             if col not in cols:
                 self._db.execute(f"ALTER TABLE {_TABLE} ADD COLUMN {col} {ddl}")
@@ -483,18 +488,21 @@ class PersistentTimerScheduler:
         return out
 
     def set_entry(self, device_id: str, *, kind: str, due_epoch: float, label: str = "", owner: str = "", quiet: bool = False,
-                  wall_time: str = "", recur: str = "", tz: str = "", target_owner: str = "", duration_s: int = 0, room: str = "") -> int:
+                  wall_time: str = "", recur: str = "", tz: str = "", target_owner: str = "", duration_s: int = 0, room: str = "",
+                  stays_home: bool = False) -> int:
         """Schedule a persisted alarm or reminder on the shared scheduler. The same one twice is one."""
         stored = "" if quiet else (label or "").strip()
         if (same := self.same_entry(device_id, kind=kind, due_epoch=due_epoch, label=stored, owner=owner, wall_time=wall_time, recur=recur, target_owner=target_owner, room=room)) is not None:
+            if stays_home:
+                self.keep_at_home([same])
             return same
         with self._db_lock:
             with self._db:
                 cur = self._db.execute(
                     f"INSERT INTO {_TABLE}(device_id, owner, label, duration_s, due_epoch, fired, quiet, attempts, "
-                    "kind, wall_time, recur, tz, ring_count, ring_until, target_owner, room) VALUES (?,?,?,?,?,?,?,0,?,?,?,?,0,0.0,?,?)",
+                    "kind, wall_time, recur, tz, ring_count, ring_until, target_owner, room, stays_home) VALUES (?,?,?,?,?,?,?,0,?,?,?,?,0,0.0,?,?,?)",
                     (device_id, owner, stored, int(duration_s), float(due_epoch), _PEND, 1 if quiet else 0,
-                     kind, wall_time, recur, tz or self.tz_name or "", target_owner, room))
+                     kind, wall_time, recur, tz or self.tz_name or "", target_owner, room, int(stays_home)))
                 eid = int(cur.lastrowid or 0)
         self._schedule_from_any_thread(eid, float(due_epoch))
         return eid
@@ -527,7 +535,7 @@ class PersistentTimerScheduler:
     def list_entries(self, device_id: str, *, kind: str, owner: str = "", room: str | None = None) -> list[dict[str, object]]:
         """Alarms or reminders still to come that ``owner`` may see: theirs on this device, those they set for somebody else or somebody set
         for them, and those a voice nobody knew set in ``room`` (they carry no words)."""
-        keys = ("id", "device_id", "owner", "label", "due_epoch", "fired", "quiet", "wall_time", "recur", "tz", "target_owner", "skips", "kind", "room")
+        keys = ("id", "device_id", "owner", "label", "due_epoch", "fired", "quiet", "wall_time", "recur", "tz", "target_owner", "skips", "kind", "room", "stays_home")
         with self._db_lock:
             rows = self._db.execute(
                 f"SELECT {', '.join(keys)} FROM {_TABLE} WHERE kind = ? AND fired IN (?, ?) AND ("
@@ -614,16 +622,16 @@ class PersistentTimerScheduler:
         if self._on_ringing is not None:
             self._on_ringing(device_id)
 
-    def tell_unsaid(self, owner: str) -> list[tuple[str, str, float, str, str]]:
-        """Reminders that came without their words because others were there: ``(label, wall time, due, tz, who set it)``. Told once."""
+    def tell_unsaid(self, owner: str) -> list[tuple[str, str, float, str, bool]]:
+        """Reminders that came without their words because others were there: ``(label, wall time, due, tz, stays home)``. Told once."""
         with self._db_lock:
             if self._closed or _is_nobody(owner):
                 return []
             with self._db:
-                rows = self._db.execute(f"SELECT id, label, wall_time, due_epoch, tz, owner FROM {_TABLE} WHERE unsaid != 0 AND label != '' AND (target_owner = ? OR (owner = ? AND target_owner = '')) "
+                rows = self._db.execute(f"SELECT id, label, wall_time, due_epoch, tz, stays_home FROM {_TABLE} WHERE unsaid != 0 AND label != '' AND (target_owner = ? OR (owner = ? AND target_owner = '')) "
                                         "ORDER BY due_epoch ASC", (owner, owner)).fetchall()
                 self._db.executemany(f"UPDATE {_TABLE} SET unsaid = 0 WHERE id = ?", [(r[0],) for r in rows])
-        return [(str(r[1]), str(r[2]), float(r[3]), str(r[4]), str(r[5])) for r in rows]
+        return [(str(r[1]), str(r[2]), float(r[3]), str(r[4]), bool(r[5])) for r in rows]
 
     def set_waiting_on_tool(self, device_id: str, conn: NotifyTarget, *, waiting: bool) -> None:
         """A turn on ``conn`` started (or finished) running a tool. While it waits, a due timer is delivered to it as if it
@@ -639,13 +647,33 @@ class PersistentTimerScheduler:
         mine = self._connection_owner.get(id(conn), lambda: None)()
         return mine if isinstance(mine, tuple) else (mine,)
 
-    def tell(self, device_id: str, owner: str, text: str, *, kept_s: float = NOTICE_KEPT_S, household: bool = False) -> None:
+    def keep_at_home(self, ids: list[int]) -> None:
+        with self._db_lock:
+            if not self._closed:
+                with self._db:
+                    self._db.executemany(f"UPDATE {_TABLE} SET stays_home = 1 WHERE id = ?", [(i,) for i in ids])
+
+    def kept_home(self, tid: int) -> bool:
+        with self._db_lock:
+            row = None if self._closed else self._db.execute(f"SELECT stays_home FROM {_TABLE} WHERE id = ?", (tid,)).fetchone()
+        return row is not None and bool(row[0])
+
+    def holds_kept_home(self, device_id: str, owner: str) -> bool:
+        """Whether a countdown of theirs here has words that stay home."""
+        return any(self.kept_home(row[0]) for row in self._countdowns(device_id, owner))
+
+    def _stays_home(self, tid: int) -> bool:
+        """For a line said outside any turn: its words stay home, or the household wants such lines said at home."""
+        return self.kept_home(tid) or not self._may_say_hosted()
+
+    def tell(self, device_id: str, owner: str, text: str, *, kept_s: float = NOTICE_KEPT_S, household: bool = False,
+             stays_home: bool = False) -> None:
         """Say ``text`` to ``owner`` on a connection of theirs: now, or once they are connected and idle. Never on the house speaker,
         whatever the mode: it is about what this person asked for. Thread-safe."""
         loop = self._loop
         if loop is None or self._closed or loop.is_closed():
             return
-        notice = _Notice(device_id, owner, text, self._clock(), kept_s, household)
+        notice = _Notice(device_id, owner, text, self._clock(), kept_s, household, stays_home)
 
         def queue() -> None:
             self._notices.append(notice)
@@ -667,7 +695,7 @@ class PersistentTimerScheduler:
             msg = m.Notify(kind="announcement", notify_id=f"notice-{uuid.uuid4().hex[:12]}", text=notice.text, household=True if notice.household else None)
             for target in self._idle_targets(device_id, notice.owner):
                 try:
-                    await target.send_msg(msg)
+                    await target.send_msg(replace(msg, stays_home=_mark(target, keep=notice.stays_home or not self._may_say_hosted())))
                     heard = True
                 except (ConnectionError, OSError, RuntimeError):
                     log.warning("notice delivery failed device=%s", device_id)
@@ -685,6 +713,7 @@ class PersistentTimerScheduler:
         *,
         owner: str = "",
         quiet: bool = False,
+        stays_home: bool = False,
     ) -> int:
         """Schedule a persistent timer for ``(device_id, owner)`` (real seconds = ``seconds * time_scale``)."""
         now = self._clock()
@@ -693,9 +722,9 @@ class PersistentTimerScheduler:
         with self._db_lock:
             with self._db:
                 cur = self._db.execute(
-                    "INSERT INTO timers(device_id, owner, label, duration_s, due_epoch, fired, quiet, attempts) "
-                    "VALUES (?,?,?,?,?,?,?,0)",
-                    (device_id, owner, stored_label, int(seconds), float(due_epoch), TIMER_PENDING, 1 if quiet else 0),
+                    "INSERT INTO timers(device_id, owner, label, duration_s, due_epoch, fired, quiet, attempts, stays_home) "
+                    "VALUES (?,?,?,?,?,?,?,0,?)",
+                    (device_id, owner, stored_label, int(seconds), float(due_epoch), TIMER_PENDING, 1 if quiet else 0, int(stays_home)),
                 )
                 tid = int(cur.lastrowid or 0)
         self._schedule_from_any_thread(tid, due_epoch)
@@ -854,13 +883,14 @@ class PersistentTimerScheduler:
             return frozenset(r for d, r in self._known_rooms.items() if device_filter is None or device_filter(d))
 
     def queue_room_announcement(self, device_id: str, conn: NotifyTarget, room: str, text: str, *, asker_device_id: str, asker_owner: str,
-                                hosted_voice: bool, expires_after_s: float = 120.0) -> Callable[[float], bool | None]:
+                                stays_home: bool, expires_after_s: float = 120.0) -> Callable[[float], bool | None]:
         """Announce something in ``room`` through ``conn``'s device, after what waits there already. What is returned waits up to so many
         seconds (never on the event loop) and says whether it has begun to play (None: it was dropped); it is to be called once. Where somebody is talking it does not wait: not yet."""
         loop = self._loop
         if loop is None or self._closed or loop.is_closed():
             return lambda _timeout: False
-        entry = _QueuedAnnouncement(device_id, room, f"ann-{uuid.uuid4().hex[:12]}", text, self._clock(), expires_after_s, asker_device_id, asker_owner, hosted_voice)
+        entry = _QueuedAnnouncement(device_id, room, f"ann-{uuid.uuid4().hex[:12]}", text, self._clock(), expires_after_s, asker_device_id, asker_owner,
+                                    stays_home=stays_home)
         idle_now = not conn.busy
         entry.asking = idle_now
 
@@ -919,7 +949,7 @@ class PersistentTimerScheduler:
                 left = max(0, int(entry.expires_after_s - (self._clock() - entry.at)))
                 try:
                     await target.send_msg(m.Notify(kind="announcement", notify_id=entry.notify_id, text=entry.text, household=True, expires_in_s=left,
-                                                   hosted_voice=True if entry.hosted_voice and speaks_hosted(target) else None))
+                                                  stays_home=_mark(target, keep=entry.stays_home)))
                     break
                 except (ConnectionError, OSError, RuntimeError):
                     log.warning("announcement delivery failed device=%s", device_id)
@@ -1039,7 +1069,6 @@ class PersistentTimerScheduler:
         quiet: bool,
         late: bool,
     ) -> bool:
-        asked_quietly = quiet  # a child's, a guest's or an unknown voice's: it rings in the house's own voice
         targets = self._idle_targets(device_id, owner)
         if not targets:
             targets, quiet = self._account_targets(device_id, owner), True
@@ -1052,9 +1081,6 @@ class PersistentTimerScheduler:
             clean_label = (label or "").strip()[:100] or None
             spoken = clean_label or describe_duration(duration_s)
             text = announcement(spoken, late=late)
-        # Only words the core made up itself (no name somebody gave it) may be marked for a hosted voice.
-        fixed = text == announcement("", late=late) or text == announcement(describe_duration(duration_s), late=late)
-        marked = fixed and not asked_quietly and self._may_say_hosted()
         msg = m.Notify(
             kind="timer",
             notify_id=f"timer-{tid}",
@@ -1063,9 +1089,10 @@ class PersistentTimerScheduler:
             duration_s=duration_s,
         )
         ok = False
+        keep = self._stays_home(tid)
         for target in targets:
             try:
-                await target.send_msg(replace(msg, hosted_voice=True) if marked and speaks_hosted(target) else msg)
+                await target.send_msg(replace(msg, stays_home=_mark(target, keep=keep)))
                 ok = True
             except (ConnectionError, OSError, RuntimeError):
                 log.warning("timer notify delivery failed timer=%d device=%s", tid, device_id)
@@ -1111,8 +1138,7 @@ class PersistentTimerScheduler:
             missed = (now - due) > MISSED_AFTER_S
             ha_text = _alarm_text(wt, label, quiet=True, missed=missed, late=late)
             targets = self._idle_targets(dev_id, owner) or ([] if smoke else self._account_targets(dev_id, owner) or self._room_targets(dev_id, room))
-            ok = await self._send_entry(tid, kind, due, [(dev_id, t, _alarm_text(wt, label, quiet=quiet, missed=missed, late=late)) for t in targets], ha_text=None if smoke else ha_text, device_id=dev_id,
-                                        fixed=None if quiet else _alarm_text(wt, "", quiet=quiet, missed=missed, late=late))
+            ok = await self._send_entry(tid, kind, due, [(dev_id, t, _alarm_text(wt, label, quiet=quiet, missed=missed, late=late)) for t in targets], ha_text=None if smoke else ha_text, device_id=dev_id)
             if not ok:
                 if not missed:
                     self._try_again(tid, now)
@@ -1141,9 +1167,7 @@ class PersistentTimerScheduler:
             whole = [(dev_id, c, text if self._is_sure(c) and not self._others_there(dev_id, person) else least) for c in found]
         elif not smoke:
             whole = [(dev_id, c, least) for c in (self._room_targets(dev_id, room) if _is_nobody(person) else self._account_targets(dev_id, person))]
-        if await self._send_entry(tid, kind, due, whole, ha_text=None if smoke or target_owner else least, device_id=dev_id,
-                                  # For somebody else: who may do that is the household's rule, and no row says a child set it.
-                                  fixed=None if quiet or target_owner else least):
+        if await self._send_entry(tid, kind, due, whole, ha_text=None if smoke or target_owner else least, device_id=dev_id):
             self._next_try.pop(tid, None)
             if self._on_alert is not None:
                 self._on_alert(dev_id)
@@ -1194,13 +1218,13 @@ class PersistentTimerScheduler:
         """Somebody else the core knows by name is connected to this device, and would hear it too."""
         return any(o and not _is_nobody(o) and o != owner for c in list(self._conns.get(device_id, ())) for o in self._owners_of(c))
 
-    async def _send_entry(self, tid: int, kind: str, due: float, to: list[tuple[str, NotifyTarget, str]], *, ha_text: str | None, fixed: str | None, device_id: str | None = None) -> bool:
-        """To these connections; on the house speaker (``ha_text``) when none has it and the household allows that.
-        ``fixed``: what would be said with no words of anybody's; only that may be marked for a hosted voice. None: nothing may."""
+    async def _send_entry(self, tid: int, kind: str, due: float, to: list[tuple[str, NotifyTarget, str]], *, ha_text: str | None, device_id: str | None = None) -> bool:
+        """To these connections; on the house speaker (``ha_text``) when none has it and the household allows that."""
         ok = False
+        keep = self._stays_home(tid)
         for dev_id, conn, text in to if self.mode != AnnounceMode.HA_ONLY else ():
             try:
-                await conn.send_msg(_entry_notify(kind, tid, due, text, hosted_voice=text == fixed and speaks_hosted(conn) and self._may_say_hosted()))
+                await conn.send_msg(replace(_entry_notify(kind, tid, due, text), stays_home=_mark(conn, keep=keep)))
                 ok = True
             except (ConnectionError, OSError, RuntimeError):
                 log.warning("entry notify delivery failed id=%d device=%s", tid, dev_id)
@@ -1278,7 +1302,6 @@ class DeviceTimers:
         cancel: CancelHandle | None = None,
         known_people: Mapping[str, str] | None = None,
         remind_others_fn: Callable[[], bool] | None = None,
-        said_back: threading.Event | None = None,
         room: str | None = None,
         ids: Mapping[str, str] | None = None,
         stop_rule: Callable[[bool, bool, int], str] | None = None,
@@ -1298,11 +1321,12 @@ class DeviceTimers:
         self._cancel = cancel
         self._known_people: dict[str, str] = dict(known_people or {})
         self._remind_others_fn = remind_others_fn
-        self._said_back = said_back or threading.Event()  # set: words somebody else gave were read out
         self._lock = threading.Lock()
         self._made: list[int] = []
         self._pending: list[tuple[int, str]] = []
         self._cancelled: set[int] = set()
+        self.stays_home = False  # this turn is kept at home: so is what it leaves behind
+        self.read_kept = False  # this turn heard of something that stays home
 
     def alarm_env(self) -> dict[str, object]:
         return {"now_epoch": self._scheduler._clock(), "tz_name": self.tz_name or "",
@@ -1332,7 +1356,8 @@ class DeviceTimers:
             if (same := self._scheduler.same_entry(self._device_id, kind=kind, due_epoch=due_epoch, label=label, owner=self._entries_owner, wall_time=str(entry.get("wall_time") or ""), recur=recur,
                                                    target_owner=str(entry.get("target_owner") or ""), room=self._room)) is not None:
                 return "You already have that one, and now it leaves out no day." if self._scheduler.bring_back(same) else "You already have that one."
-            made = self._scheduler.set_entry(self._device_id, kind=kind, due_epoch=due_epoch, owner=self._entries_owner, recur=recur, room=self._room, tz=self.tz_name or "", **entry)
+            made = self._scheduler.set_entry(self._device_id, kind=kind, due_epoch=due_epoch, owner=self._entries_owner, recur=recur, room=self._room, tz=self.tz_name or "",
+                                             stays_home=self.stays_home, **entry)
             self._made.append(made)
         if kind == "reminder" and entry.get("quiet") and entry.get("label"):
             note = f"{note} Then I'll only say that you have a reminder.".strip()
@@ -1352,18 +1377,20 @@ class DeviceTimers:
         return self._set_entry(kind="reminder", due_epoch=due_epoch, label=label, quiet=self._quiet if not target_owner else False, wall_time=wall_time, recur=recur,
                                target_owner=self._ids.get(target_owner, target_owner))
 
+    def _heard(self, stays_home: object) -> None:
+        self.read_kept = self.read_kept or bool(stays_home)
+
     def entries(self, kind: str, *, to_change: bool = False) -> list[dict[str, object]]:
         """What this turn may hear of, or (``to_change``) cancel and move. A quiet view (a child, a guest, a voice that is not sure) hears no
         words of a fuller one and changes nothing of it, as with countdowns."""
         rows = self._scheduler.list_entries(self._device_id, kind=kind, owner=self._entries_owner, room=self._room)
         out = []
         for r in rows:
+            self._heard(r["stays_home"])
             if self._quiet and not r["quiet"]:
                 if to_change:
                     continue
                 r["label"] = ""
-            if r["label"] and r["owner"] != self._entries_owner:
-                self._said_back.set()
             if r["target_owner"] and r["target_owner"] != self._entries_owner:
                 r["target_name"] = self._scheduler.name_of(str(r["target_owner"]))
             out.append(r)
@@ -1405,7 +1432,8 @@ class DeviceTimers:
         """The one day of a repeating entry that was moved."""
         tz = str(row.get("tz") or "") or self.tz_name or ""
         return self._scheduler.set_entry(self._device_id, kind=str(row["kind"]), due_epoch=due_epoch, label=str(row["label"]), owner=str(row["owner"]), quiet=bool(row["quiet"]),
-                                         wall_time=wall_time, target_owner=str(row["target_owner"]), room=str(row["room"]), tz=tz)
+                                         wall_time=wall_time, target_owner=str(row["target_owner"]), room=str(row["room"]), tz=tz,
+                                         stays_home=bool(row["stays_home"]) or self.stays_home)
 
     def has_ringing(self) -> bool:
         return self._scheduler.is_ringing(self._device_id, owner=self._entries_owner, room=self._room)
@@ -1426,10 +1454,9 @@ class DeviceTimers:
         """ "It was: check the oven, at 5:00 PM.": only to the person themselves, when their voice is known."""
         if self._quiet or self._visitor:
             return ""
-        unsaid = self._scheduler.tell_unsaid(self._entries_owner)
-        if any(setter != self._entries_owner for *_, setter in unsaid):
-            self._said_back.set()
-        told = [f"{label}, at {format_clock(*hm)}" if (hm := hour_minute(wt)) else label for label, wt, _due, _tz, _setter in unsaid]
+        rows = self._scheduler.tell_unsaid(self._entries_owner)
+        self._heard(any(keep for *_, keep in rows))
+        told = [f"{label}, at {format_clock(*hm)}" if (hm := hour_minute(wt)) else label for label, wt, _due, _tz, _keep in rows]
         return f"Your last reminder{'s were' if len(told) > 1 else ' was'}: {'; '.join(told)}." if told else ""
 
     def set(self, seconds: int, label: str = "") -> int:
@@ -1440,7 +1467,7 @@ class DeviceTimers:
             if self._cancel is not None:
                 self._pending.append((seconds, label))
                 return -len(self._pending)
-            tid = self._scheduler.set_timer(self._device_id, seconds, label, owner=self._owner, quiet=self._quiet)
+            tid = self._scheduler.set_timer(self._device_id, seconds, label, owner=self._owner, quiet=self._quiet, stays_home=self.stays_home)
             self._made.append(tid)
             return tid
 
@@ -1484,12 +1511,13 @@ class DeviceTimers:
         with self._lock:
             self._scheduler.cancel_ids(list(self._cancelled))
             for seconds, label in self._pending:
-                self._scheduler.set_timer(self._device_id, seconds, label, owner=self._owner, quiet=self._quiet)
+                self._scheduler.set_timer(self._device_id, seconds, label, owner=self._owner, quiet=self._quiet, stays_home=self.stays_home)
             self._pending.clear()
             self._cancelled.clear()
             self._made.clear()
 
     def remaining(self) -> list[tuple[str, int]]:
+        self._heard(self._scheduler.holds_kept_home(self._device_id, self._owner))
         staged = [(describe_duration(s) if self._quiet or not lab else lab, s) for s, lab in self._pending]
         if not self._cancelled and not self._quiet:
             return sorted(self._scheduler.remaining(self._device_id, owner=self._owner) + staged, key=lambda x: x[1])

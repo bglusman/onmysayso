@@ -227,7 +227,7 @@ class HostedVoiceConfig:
 
 def hosted_voice_section(raw: dict[str, Any], errors: list[str]) -> HostedVoiceConfig | None:
     """The optional ``[hosted_voice]`` section. Without it no reply is ever sent to a hosted voice. It needs ``[core]``:
-    only the household core says which replies may leave the house."""
+    only the household core says which replies stay home."""
     if raw.get("hosted_voice") is None:
         return None
     sec = raw["hosted_voice"]
@@ -241,7 +241,7 @@ def hosted_voice_section(raw: dict[str, Any], errors: list[str]) -> HostedVoiceC
     if unknown := sorted(set(sec) - _HOSTED_VOICE_KEYS - {"key", "api_key"}):
         errors.append(f"[hosted_voice] unknown key(s): {', '.join(unknown)}")
     if not raw.get("core"):
-        errors.append("[hosted_voice] needs [core]: only the household core says which replies may leave the house")
+        errors.append("[hosted_voice] needs [core]: only the household core says which replies stay home")
     provider = str(sec.get("provider") or "").strip().lower()
     if provider not in HOSTED_DEFAULTS:
         errors.append(f"[hosted_voice] provider must be one of {', '.join(HOSTED_DEFAULTS)}, got {provider!r}")
@@ -252,8 +252,10 @@ def hosted_voice_section(raw: dict[str, Any], errors: list[str]) -> HostedVoiceC
         model=text["model"], timeout_s=number(sec, "timeout_s", "[hosted_voice] timeout_s", 5.0, float, errors, positive=True))
 
 
-def spoken_voice(local: Any, cfg: HostedVoiceConfig | None, environ: Mapping[str, str] | None = None) -> Any:
-    """The synthesizer a voice client speaks with: ``local``, with the chosen hosted voice beside it when there is one.
+def spoken_voice(local: Any, cfg: HostedVoiceConfig | None, environ: Mapping[str, str] | None = None, *,
+                 sample_rate: int = 24000) -> Any:
+    """The synthesizer a voice client speaks with: ``local``, or the chosen hosted voice with ``local`` (which may then be
+    None) beside it. ``sample_rate``: what the hosted voice is given at when there is no local one.
     Raises ``ConfigError`` when one is chosen and its key is not in the environment."""
     if cfg is None:
         return local
@@ -267,7 +269,8 @@ def spoken_voice(local: Any, cfg: HostedVoiceConfig | None, environ: Mapping[str
         usual = HOSTED_DEFAULTS[cfg.provider][0]
         which = usual if cfg.key_env == usual else "the variable that key_env names (a variable's name, never the key)"
         raise ConfigError(f"set {which} in the environment (the key of the [hosted_voice] provider)")
-    return SpokenVoice(local, cfg.provider, key, voice=cfg.voice, style=cfg.style, model=cfg.model, timeout_s=cfg.timeout_s)
+    return SpokenVoice(local, cfg.provider, key, voice=cfg.voice, style=cfg.style, model=cfg.model, timeout_s=cfg.timeout_s,
+                       sample_rate=sample_rate)
 
 
 def _is_loopback_ip(host: str) -> bool:
@@ -292,6 +295,14 @@ def endpoint(raw: dict[str, Any], section: str, errors: list[str]) -> Endpoint:
         errors.append(f"[{section}] port must be 1-65535, got {port!r}")
         port_n = 0
     return Endpoint(host, port_n)
+
+
+def local_voice(raw: dict[str, Any], hosted: HostedVoiceConfig | None, errors: list[str]) -> Endpoint | None:
+    """``[tts]``: the speech server at home. It may be left out only where a hosted voice is chosen."""
+    table = raw.get("tts") or {}
+    if hosted is not None and not str(table.get("host") or "").strip() and table.get("port") is None:
+        return None
+    return endpoint(raw, "tts", errors)
 
 
 def url_setting(value: Any, name: str, schemes: tuple[str, ...], errors: list[str], *, hide_value: bool = False) -> str:

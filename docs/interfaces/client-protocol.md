@@ -358,15 +358,13 @@ and again if the final transcript tightens it ("off the record" spoken). The pag
   privacy rules ran on). Text turns get a `transcript.final` equal to the text (no partials).
 - `reply.text`: `delta`s in order (`seq` from 0); concatenate to show a streaming reply. The guest marker is part
   of the text the server sends.
-- `reply.text.hosted_voice` (optional, additive): `true` when this piece may be spoken by a hosted voice, one that sends
-  the text to an outside service. Only a client that said `capabilities.speech: ["hosted"]` in `hello` is sent it. It is an
-  allowlist: the piece is marked only when everything it was made from is known to be public, which is this turn's own words,
-  public facts and a few listed tools (time, calculator, weather, setting a timer, an announcement, the game of questions).
-  Everything else stays unmarked: anything remembered about the household, lists, reminders, home state and device control,
-  MCP servers, the web, programs, a game line that says somebody's words back, and any reply that the model makes, or that the
-  core repeats, while the connection's recent turns hold an unmarked one. Also never on a private, off-the-record or guest
-  turn, or for a speaker whose words the household does not let go to a hosted model. A client uses a hosted voice only for
-  pieces that carry it; `notify.hosted_voice` is the same mark for a line outside a turn (below).
+- `reply.text.stays_home` (optional, additive): `true` when this piece is not for a hosted voice, one that sends the text
+  to an outside service. Only a client that said `capabilities.speech: ["hosted"]` in `hello` is sent it. The core marks
+  what it keeps from hosted models: everything from a "keep this at home" turn to the end of that conversation, a reply
+  made from private context, and a reply that read a timer, alarm or reminder set while keeping things at home. The policy
+  `hosted_voice` can mark more. Everything else may be spoken by a hosted voice. A client says marked pieces with its
+  local voice; with none, it says them with the hosted voice and says once per reply that it could not keep it at home.
+  `notify.stays_home` is the same mark for a line outside a turn (below).
 - `reply.text.interim` (optional, additive): `true` on one short line the core says itself while a tool runs and nothing
   has been said yet ("Just a moment."). Sent only in a voice call (a gateway turn with `listening_mode` or
   `reply_max_words`), at most once per turn, before any other `reply.text`. It is no part of the reply: a voice client
@@ -412,11 +410,9 @@ where it should be heard (a registry decision, not the client's); text only in v
 An `announcement` is also how the server says that something it was doing after a turn has stopped before its end, or what it found out.
 An alarm rings every minute until it is stopped, each time with a new `notify_id`. When somebody who is not an adult would hear
 it too, a voice client says only that a timer is done, an alarm is ringing or there is a reminder, and nothing of `text`.
-`hosted_voice` (optional, additive): `true` when `text` may be spoken by a hosted voice. The core sets it on a ring
-that says no words anybody gave it (an unnamed timer, "Your 6:30 AM alarm is ringing", "You have a reminder") and on a
-household announcement asked for on a turn whose reply would have been marked. A named timer or reminder, other notices
-and an announcement confirmed on a later turn carry no mark. A client that puts other words in place of `text` speaks
-those with its local voice.
+`stays_home` (optional, additive): `true` when `text` is not for a hosted voice. The core sets it on a ring of something
+set while keeping things at home, on a notice or a household announcement from such a turn, and wherever the policy
+`hosted_voice` says no.
 
 `household: true` (optional) marks a room-wide household announcement already cleared for that room by the core's
 `announce` policy: a voice client speaks its `text` as written (even if a child is in the room), treats any question

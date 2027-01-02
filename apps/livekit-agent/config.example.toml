@@ -135,9 +135,9 @@ model_server_url = "http://192.0.2.20:18090"
 model_name = "onmysayso-model"
 shim_router_mode = "local"
 
-# [hosted_voice]                       # off unless set: replies that may leave the house are spoken by an outside service,
-# provider = "elevenlabs"              # which is sent their text ("openai", "gemini"). The key comes from the environment
-# key_env = "ELEVENLABS_API_KEY"       # (this names the variable). Nothing private goes there: [tts] says it.
+# [hosted_voice]                       # off unless set: replies are spoken by an outside service, which is sent their
+# provider = "elevenlabs"              # text ("openai", "gemini"). The key comes from the environment (this names the
+# key_env = "ELEVENLABS_API_KEY"       # variable). With [tts] too, what stays home is said there; [tts] may be left out.
 # style = "warm"                       # default narration; "none" or your own words (OpenAI, Gemini only)
 # timeout_s = 5.0                      # then the local voice says it. See apps/local-satellite/README.md
 #                                      # (here only with [agent] brain = "core")

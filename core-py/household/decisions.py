@@ -117,14 +117,13 @@ class HostedAllowedOutcome:
 
 @dataclass(frozen=True)
 class HostedVoiceFacts:
-    """Plain input facts for ``hosted_voice``: may a line the core says be spoken by a hosted voice. Not asked for
-    anything private or off the record: that is never sent. ``notice``: a line in fixed words outside any turn (an
-    alarm rings), asked about as for somebody with the right to hosted models. ``hosted_allowed``: what that decision said."""
+    """Plain input facts for ``hosted_voice``: may a line the core says be spoken by a hosted voice. Not asked for what
+    is kept at home: that is never sent. ``notice``: a line said outside any turn (an alarm rings), asked about as for
+    somebody with the right to hosted models."""
 
     caps: int
     guest: bool
     notice: bool
-    hosted_allowed: bool
 
 
 @dataclass(frozen=True)
@@ -582,8 +581,8 @@ def _decide_hosted_allowed(facts: HostedAllowedFacts) -> DecisionResult[HostedAl
     return DecisionResult(status=DecisionStatus.DECIDED, value=HostedAllowedOutcome(allowed=allowed))
 
 
-def _decide_hosted_voice(facts: HostedVoiceFacts) -> DecisionResult[HostedVoiceOutcome]:
-    return DecisionResult(status=DecisionStatus.DECIDED, value=HostedVoiceOutcome(allowed=facts.hosted_allowed))
+def _decide_hosted_voice(facts: HostedVoiceFacts) -> DecisionResult[HostedVoiceOutcome]:  # noqa: ARG001
+    return DecisionResult(status=DecisionStatus.DECIDED, value=HostedVoiceOutcome(allowed=True))
 
 
 def takes_hosted(*, prefer_hosted: bool, allowed: bool) -> bool:

@@ -650,11 +650,6 @@ def _forget(c: ToolContext, a: dict[str, Any]) -> str:
                    name=what, named=f"I found nothing about {what} to forget")
 
 
-# Tools whose answers hold nothing kept about the household or read from elsewhere: only what this turn said, and public facts.
-# Only a reply built from these may go to a hosted voice; a new tool stays in the house until it is listed here.
-PUBLIC_TOOLS = frozenset({"announce", "calculator", "get_time", "questions_game", "set_timer", "weather"})
-
-
 def _get_time(c: ToolContext, a: dict[str, Any]) -> str:
     tz = getattr(c.assistant, "timezone", None) or getattr(getattr(c.assistant, "timers", None), "tz_name", None)
     return now_in_zone(tz).strftime("It is %A %B %-d %Y, %-I:%M %p (%Z).")

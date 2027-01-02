@@ -34,7 +34,7 @@ from onmysayso_voice.transport.raw_audio import EVERYONE, CallAudioLog, RawAudio
 from onmysayso_voice.transport.reply_budget import (DEFAULT_DETAIL_WORDS, OFFER, absolute_for, budget, early_prefix,
                                                      early_sentence, is_continue, last_question, wants_detail)
 from onmysayso_voice.transport.segment import FRAME_MS, EnergyVad, Segmenter, VoiceActivity
-from onmysayso_voice.transport.types import SAMPLE_RATE, HostedVoiceLine, Speaker, SpeakerStream, Transport, TurnCheck, VoicePermit, closing_stream
+from onmysayso_voice.transport.types import SAMPLE_RATE, KeptHomeLine, Speaker, SpeakerStream, Transport, TurnCheck, VoicePermit, closing_stream
 from onmysayso_voice.transport.wake_gate import (LISTENING_MODES, WakeGate, asks_stop_or_pause, is_closer,
                                                  plain_words, says_stop)
 
@@ -284,11 +284,11 @@ class _EarlyReply(_Talk):
     of the reply: it is not in what the budget measures, and it is dropped once it is out of date."""
 
     def __init__(self, core: VoiceCore, transport: Transport, limit: int | None, mark: Callable[[str], None],
-                 identity: str, *, shareable: Callable[[], bool], is_superseded: Callable[[], bool] = lambda: False,
+                 identity: str, *, stays_home: Callable[[], VoicePermit | None], is_superseded: Callable[[], bool] = lambda: False,
                  on_talk: Callable[[_Talk], None] = lambda _t: None) -> None:
         self._core, self._transport, self._limit, self._mark = core, transport, limit, mark
         self._identity = identity
-        self._shareable = shareable  # may what is written so far be spoken by a hosted voice
+        self._stays_home = stays_home  # whether what is written so far has to be spoken at home
         self._is_superseded = is_superseded
         self._on_talk = on_talk
         self._buffer = ""
@@ -383,7 +383,7 @@ class _EarlyReply(_Talk):
 
                     heard = await self._core._speak(
                         self._transport, "", pieces=tracked_source(part), talk=self,
-                        shareable=lambda unmarked=unmarked: not unmarked[0] and self._shareable(),
+                        stays_home=lambda unmarked=unmarked: None if unmarked[0] else self._stays_home(),
                         first_audio=(lambda: self._mark("tts_first_audio")) if first else None,
                         first_queued=(lambda: self._mark("tts_first_queued")) if first else None)
                     first = False
@@ -606,7 +606,7 @@ class VoiceCore:
         self._sleep = sleep
         self._rest_min_score = rest_min_score
         self._stt, self._tts, self._brain, self._voice_id = CarefulTranscriber(transcriber), synthesizer, brain, voice_id
-        if hasattr(synthesizer, "synthesize_shareable") and (declare := getattr(brain, "declare_hosted_voice", None)):
+        if hasattr(synthesizer, "synthesize_at_home") and (declare := getattr(brain, "declare_hosted_voice", None)):
             declare()
         self._person_picker = person_picker
         self._turn_checker, self._keep_history = turn_checker, keep_history
@@ -659,7 +659,7 @@ class VoiceCore:
         # This microphone hears a whole room (a television, people talking to each other), not one person's telephone: words
         # without the wake phrase end an answer being worked on only when the voice is clearly the asker's.
         self._open_room = open_room
-        self._untold: dict[str, list[tuple[str, Cap, float]]] = {}  # person -> [(reply, caps, expiry), ...] talked over while acting
+        self._untold: dict[str, list[tuple[str, Cap, float, bool]]] = {}  # person -> [(reply, caps, expiry, stays home), ...] talked over while acting
         # Spoken-reply limits in words (None: no limit). The reply is only ever cut, never lengthened; see reply_budget.
         self._reply_target, self._reply_absolute, self._reply_detail = reply_target_words, reply_absolute_words, reply_detail_words
         self._abandoned = self._mic_closed = 0
@@ -785,7 +785,7 @@ class VoiceCore:
                 if (got := self._turn_flags(identity)) is not None and not got[0]:
                     self._clear_game_for(identity)
                 async with self._floor:
-                    if (teardowns == self._game_teardowns and await self._speak(transport, result, shareable=_own_voice)
+                    if (teardowns == self._game_teardowns and await self._speak(transport, result, stays_home=_anywhere)
                             and generation == self._game_generation):
                         self._arm_game_timer(transport, identity)
             except asyncio.CancelledError:
@@ -1633,7 +1633,7 @@ class VoiceCore:
             return
         try:
             async with self._floor:
-                await self._speak(transport, text, shareable=_own_voice)
+                await self._speak(transport, text, stays_home=_anywhere)
             self._gate.touch(who.identity)
         except Exception as e:  # noqa: BLE001 - as for a failed turn: it must not end the speaker's session; logged
             log.error("acknowledgement for %s failed: %s", who.identity, type(e).__name__)
@@ -1772,7 +1772,7 @@ class VoiceCore:
             training_reply = self._child_training.handle(who.identity, who.ceiling, text, utt)
             if training_reply is not None:
                 async with self._floor:
-                    await self._speak(transport, training_reply, shareable=_own_voice)
+                    await self._speak(transport, training_reply, stays_home=_anywhere)
                 return "training"
         engaged = self._take_engaged(who.identity)  # a game was waiting on this speaker when they spoke
         if not text:
@@ -1862,7 +1862,10 @@ class VoiceCore:
                         return "no_wake"
                 voice = await self._voice_id.identify(utt) if self._voice_id is not None else None
                 access = replace(access_for(who.ceiling, voice), person=who.identity)
-                reply = str(await cast(Awaitable[str], meeting_reply(text, access))).strip()
+                got = await cast(Awaitable[str], meeting_reply(text, access))
+                reply = str(got).strip()
+                if isinstance(got, KeptHomeLine):
+                    reply = KeptHomeLine(reply)
                 if not reply:
                     return "no_wake"
                 talk = _Talk()
@@ -1871,7 +1874,7 @@ class VoiceCore:
                     if is_superseded():
                         return "superseded"
                     mark("tts_start")
-                    heard = await self._speak(transport, reply, shareable=_own_voice, talk=talk, first_audio=lambda: mark("tts_first_audio"),
+                    heard = await self._speak(transport, reply, stays_home=_anywhere, talk=talk, first_audio=lambda: mark("tts_first_audio"),
                                               first_queued=lambda: mark("tts_first_queued"))
                 if heard:
                     self._arm_game_timer(transport, room_who.identity)
@@ -1896,7 +1899,7 @@ class VoiceCore:
                 self._ack_owed[who.identity] = spoken
             else:
                 async with self._floor:
-                    await self._speak(transport, spoken, shareable=_own_voice)
+                    await self._speak(transport, spoken, stays_home=_anywhere)
             if verdict.action == "ack":
                 self._gate.touch(who.identity)
             return "wake" if verdict.action == "ack" else "window_closed"
@@ -1932,7 +1935,7 @@ class VoiceCore:
                 # rest is dropped, and the turn goes to the core with the check, which counts a failed check.
                 log.info("held reply not spoken: the voice check did not pass")
             elif not held[3] & ~access.caps:  # a lower voice on the account is not read the rest of a higher turn's reply
-                return await self._speak_rest(transport, who, held[0], held[2], access.caps, shareable=held[4])
+                return await self._speak_rest(transport, who, held[0], held[2], access.caps, stays_home=held[4])
             else:
                 log.info("held reply not spoken: this voice holds fewer capabilities than the turn it came from")
         if is_superseded() and state is not None and state.pending:  # they went on speaking before anybody was asked
@@ -1976,11 +1979,10 @@ class VoiceCore:
         if getattr(self._brain, "accepts_voice_permit", False):
             kwargs["voice_permit"] = permit
 
-        def may_share() -> bool:
-            # What was kept from a turn that was talked over, and a note said with the reply, carry no mark of this turn.
-            return permit.shareable and not told and not notice_text
+        def reply_kept() -> VoicePermit | None:
+            return _kept(permit)
 
-        taken_untold: list[tuple[str, Cap, float]] = []
+        taken_untold: list[tuple[str, Cap, float, bool]] = []
         untold_heard = False
 
         def with_untold(start: str) -> str:
@@ -2002,6 +2004,7 @@ class VoiceCore:
                     taken_untold.extend(ready)
                     ordered = sorted(ready, key=lambda e: 0 if _is_action_failure(e[0]) else 1)
                     told = " ".join(e[0] for e in ordered) + " "
+                    permit.note(any(e[3] for e in ready))
             return told + start
 
         def restore_untold() -> None:
@@ -2019,7 +2022,7 @@ class VoiceCore:
         interim = getattr(self._brain, "accepts_interim", False)
         if stream or interim or self._wait_sign_s > 0:
             early = _EarlyReply(self, transport, self._reply_detail if detail else self._reply_target, mark, who.identity,
-                                shareable=may_share, is_superseded=is_superseded, on_talk=set_talk)
+                                stays_home=reply_kept, is_superseded=is_superseded, on_talk=set_talk)
             early_holder.append(early)
             if stream:
                 kwargs["on_delta"] = lambda delta, e=early: e.feed(with_untold(delta))
@@ -2077,7 +2080,7 @@ class VoiceCore:
                     past.append(_Turn(access.caps, text, reply or None))
                     del past[:-HISTORY_TURNS]
                 if reply:
-                    self._untold.setdefault(who.identity, []).append((reply, access.caps, self._clock() + UNTOLD_S))
+                    self._untold.setdefault(who.identity, []).append((reply, access.caps, self._clock() + UNTOLD_S, permit.stays_home))
                 log.info("detached action turn finished for %s", who.identity)
                 return "superseded"
             if not reply:
@@ -2092,7 +2095,7 @@ class VoiceCore:
             try:
                 reply = with_untold(reply) if told is None else told + reply
                 reply = self._fit(who.identity, reply, detail=detail, verbatim=verbatim, caps=access.caps,
-                                  shareable=permit.shareable and not told)
+                                  stays_home=permit.stays_home)
                 defer_notice = last_question(plain_speech(reply)) is not None and who.identity not in self._rest
                 if not defer_notice and callable(take_notice := getattr(self._brain, "take_notice", None)):
                     notice_text = str(take_notice(who.identity))
@@ -2111,7 +2114,7 @@ class VoiceCore:
                         if is_superseded():
                             return "superseded"
                         mark("tts_start")
-                        heard = await self._speak(transport, said, shareable=may_share, talk=talk,
+                        heard = await self._speak(transport, said, stays_home=reply_kept, talk=talk,
                                                   first_audio=lambda: mark("tts_first_audio"),
                                                   first_queued=lambda: mark("tts_first_queued"))
                 notice_heard = heard
@@ -2135,7 +2138,7 @@ class VoiceCore:
             del past[:-HISTORY_TURNS]
         return "heard" if heard else "cut"
 
-    def _fit(self, identity: str, reply: str, *, detail: bool, verbatim: bool, shareable: bool, caps: Cap = Cap.NONE) -> str:
+    def _fit(self, identity: str, reply: str, *, detail: bool, verbatim: bool, stays_home: bool, caps: Cap = Cap.NONE) -> str:
         """The part of ``reply`` to speak now. A game ruling is spoken whole; otherwise a reply over the limit is cut at a
         sentence boundary with an offer to go on, and the rest is kept for "go on" (never lengthened, never padded)."""
         self._rest.pop(identity, None)
@@ -2144,16 +2147,17 @@ class VoiceCore:
         target = self._reply_detail if detail else self._reply_target
         fitted = budget(reply, target, absolute_for(target, None if detail else self._reply_absolute))
         if fitted.cut:
-            self._rest[identity] = (fitted.rest, time.monotonic() + REST_TTL_S, detail, caps, shareable)
+            self._rest[identity] = (fitted.rest, time.monotonic() + REST_TTL_S, detail, caps, stays_home)
             log.info("reply cut to its word limit (target %d)", target)
         return fitted.say
 
     async def _speak_rest(self, transport: Transport, who: Speaker, rest: str, detail: bool, caps: Cap = Cap.NONE, *,
-                          shareable: bool) -> str:
+                          stays_home: bool) -> str:
         """"Go on": speak the next chunk of the held reply without asking the model again."""
-        chunk = self._fit(who.identity, rest, detail=detail, verbatim=False, caps=caps, shareable=shareable)
+        chunk = self._fit(who.identity, rest, detail=detail, verbatim=False, caps=caps, stays_home=stays_home)
         async with self._floor:
-            heard = await self._speak(transport, chunk, shareable=lambda: shareable)
+            permit = VoicePermit(stays_home=stays_home)
+            heard = await self._speak(transport, chunk, stays_home=lambda: _kept(permit))
         self._spoken_question = last_question(plain_speech(chunk)) if heard and who.identity not in self._rest else None
         self._gate.touch(who.identity)
         if heard:
@@ -2264,8 +2268,7 @@ class VoiceCore:
             owner = self._speakers.get(account.lower())
             self._tell("announce", account)
             spoken_text = await self._announcement_text(transport, account, kind, text, household=household)
-            # Marked by the core, and not replaced by other words since.
-            heard = await self._speak(transport, spoken_text, shareable=lambda: isinstance(spoken_text, HostedVoiceLine), talk=talk, first_audio=in_time,
+            heard = await self._speak(transport, spoken_text, stays_home=_anywhere, talk=talk, first_audio=in_time,
                                       first_queued=on_queued)
         if not queued:  # stopped before a sound of it was played
             became("dropped")
@@ -2286,15 +2289,17 @@ class VoiceCore:
             return
         self._gate.set_mode(mode, identity=who.identity)
 
-    async def _speak(self, transport: Transport, reply: str, *, shareable: Callable[[], bool],
+    async def _speak(self, transport: Transport, reply: str, *, stays_home: Callable[[], VoicePermit | None],
                      first_audio: Callable[[], None] | None = None,
                      first_queued: Callable[[], None] | None = None, pieces: AsyncIterator[str] | None = None,
                      talk: _Talk | None = None) -> bool:
         """True if the whole reply was heard; False if a barge-in cut it. ``pieces`` (instead of ``reply``) is a reply
-        that is still arriving: each piece is synthesized as it comes, into the same playback. ``shareable`` is asked before
-        each piece whether it may go to a hosted voice; without that it is the local one."""
+        that is still arriving: each piece is synthesized as it comes, into the same playback. ``stays_home`` is asked before
+        each piece: the reply's permit when it has to be said at home, else None. A ``KeptHomeLine`` always has to."""
         if self._replies_held and not (talk is not None and talk.announcement):
             return False
+
+        whole_kept = VoicePermit(stays_home=True) if isinstance(reply, KeptHomeLine) else None
 
         async def whole() -> AsyncIterator[str]:
             yield reply
@@ -2312,8 +2317,15 @@ class VoiceCore:
                         spoken.asked = spoken.asked or "?" in part.removesuffix(OFFER)
                     if pieces is not None and not part.strip():
                         continue
-                    hosted = getattr(self._tts, "synthesize_shareable", None)
-                    voice = hosted if hosted is not None and shareable() else self._tts.synthesize_pcm
+                    voice = self._tts.synthesize_pcm
+                    keep = whole_kept or stays_home()
+                    if keep is not None and hasattr(self._tts, "synthesize_at_home"):  # a hosted voice is set up
+                        at_home = getattr(self._tts, "synthesize_at_home")  # noqa: B009 - a plain synthesizer has none
+                        if at_home is not None:
+                            voice = at_home
+                        elif keep.claim_notice():
+                            spoken.words += echo_words(NOT_KEPT_HOME)
+                            part = NOT_KEPT_HOME + part
                     # spoken_times writes English words, so it is only for a core that answers in English.
                     said = spoken_times(part) if getattr(self._brain, "english_replies", True) else part
                     async with closing_stream(voice(said)) as chunks:  # closed at once when cut
@@ -2371,9 +2383,17 @@ class VoiceCore:
             self._tell("speech", "end")
 
 
-def _own_voice() -> bool:
-    """For what the core has marked nothing about (fixed lines, announcements): the local voice."""
-    return False
+def _anywhere() -> None:
+    """For the client's own fixed lines: nothing in them has to stay home."""
+    return None
+
+
+def _kept(permit: VoicePermit) -> VoicePermit | None:
+    return permit if permit.stays_home else None
+
+
+NOT_KEPT_HOME = "I couldn't keep this reply at home: there is no voice here. "
+
 
 
 def _report(t: asyncio.Task[None]) -> None:

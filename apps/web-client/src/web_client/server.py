@@ -60,8 +60,8 @@ class InterimText(str):
     """A piece from ``brain.reply`` that is said while a tool runs and is no part of the reply (``reply.text.interim``)."""
 
 
-class HostedVoiceText(str):
-    """A piece from ``brain.reply`` that a hosted voice may speak (``reply.text.hosted_voice``). A plain ``str`` may not."""
+class KeptHomeText(str):
+    """A piece from ``brain.reply`` that a hosted voice is not to speak (``reply.text.stays_home``)."""
 
 
 @dataclass
@@ -662,7 +662,7 @@ class Connection:
                     if delta:
                         interim = True if isinstance(delta, InterimText) else None
                         await self.send_msg(m.ReplyText(turn_id, seq, str(delta), interim=interim,
-                                                        hosted_voice=True if isinstance(delta, HostedVoiceText) else None))
+                                                        stays_home=True if isinstance(delta, KeptHomeText) else None))
                         seq += 1
             finally:
                 await stream.aclose()

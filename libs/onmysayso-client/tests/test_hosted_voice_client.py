@@ -9,16 +9,30 @@ from typing import Any
 
 import pytest
 from onmysayso_client.core_brain import CoreBrain, _CoreClient
-from onmysayso_client.settings import ConfigError, CoreConfig, hosted_voice_section, spoken_voice
+from onmysayso_client.settings import ConfigError, CoreConfig, hosted_voice_section, local_voice, spoken_voice
 from onmysayso_protocol import messages as m
 from onmysayso_voice.hosted_tts import SpokenVoice
 from onmysayso_voice.speakerid.access import TurnAccess
 from onmysayso_voice.transport.fake import StubSynthesizer
-from onmysayso_voice.transport.types import HostedVoiceLine, VoicePermit
+from onmysayso_voice.transport.types import KeptHomeLine, VoicePermit
 sys.path.append(str(Path(__file__).resolve().parent))
 from test_client_capabilities import _FakeSession, _FakeWS
 
 CORE = {"url": "ws://127.0.0.1:1/ws", "device_id": "d1", "token_env": "T"}
+
+
+@pytest.mark.parametrize("raw,hosted,wanted", [
+    ({}, True, None), ({"tts": {"voice": "x"}}, True, None), ({}, False, "[tts] host is required"),
+    ({"tts": {"port": 1}}, True, "[tts] host is required"),
+])
+def test_the_local_voice_may_be_left_out_only_beside_a_hosted_one(raw: dict[str, Any], hosted: bool, wanted: str | None) -> None:
+    errors: list[str] = []
+    cfg = hosted_voice_section({"core": CORE, "hosted_voice": {"provider": "openai"}}, errors) if hosted else None
+    got = local_voice(raw, cfg, errors)
+    if wanted is None:
+        assert got is None and not errors, errors
+    else:
+        assert wanted in errors, errors
 
 
 def test_no_section_leaves_the_local_voice_alone() -> None:
@@ -63,32 +77,32 @@ class _Answering(_FakeWS):
             await super().send_str(raw)
             return
         for i, mark in enumerate(self.marks):
-            frame = m.to_dict(m.ReplyText(msg.turn_id, i, "Word. ", hosted_voice=mark))
-            assert m.parse_server(m.encode(m.ReplyText(msg.turn_id, i, "Word. ", hosted_voice=mark))).hosted_voice is mark
+            frame = m.to_dict(m.ReplyText(msg.turn_id, i, "Word. ", stays_home=mark))
+            assert m.parse_server(m.encode(m.ReplyText(msg.turn_id, i, "Word. ", stays_home=mark))).stays_home is mark
             self._q.put_nowait(frame)
         self._q.put_nowait(m.to_dict(m.ReplyDone(msg.turn_id)))
 
 
-@pytest.mark.parametrize("marks,shareable", [
-    ([True, True], True), ([True, None], False), ([None], False), ([False, True], False), ([], False),
+@pytest.mark.parametrize("marks,kept", [
+    ([True, True], True), ([None, True], True), ([None], False), ([True, None], True), ([], False),
 ])
-def test_the_permit_is_what_the_frames_said(marks: list[bool | None], shareable: bool) -> None:
+def test_the_permit_and_the_reply_are_what_the_frames_said(marks: list[bool | None], kept: bool) -> None:
     class Session(_FakeSession):
         async def ws_connect(self, *_a: Any, **_kw: Any) -> _FakeWS:
             return _Answering(marks)
 
-    async def turn() -> tuple[VoicePermit, list[bool]]:
+    async def turn() -> tuple[VoicePermit, list[bool], str]:
         brain = CoreBrain(CoreConfig(url=CORE["url"], device_id="d1", token_env="T"), "tok", room="kitchen")
         brain._session = Session()  # type: ignore[assignment]
         permit, at_delta = VoicePermit(), []
-        await brain.reply("hi", [], _access(), voice_permit=permit,
-                          on_delta=lambda _d: at_delta.append(permit.shareable))
+        out = await brain.reply("hi", [], _access(), voice_permit=permit,
+                          on_delta=lambda _d: at_delta.append(permit.stays_home))
         await brain.close()
-        return permit, at_delta
+        return permit, at_delta, out
 
-    permit, at_delta = asyncio.run(turn())
-    assert permit.shareable is shareable
-    assert len(at_delta) == len(marks) and (not at_delta or at_delta[-1] is shareable)  # noted before on_delta hears it
+    permit, at_delta, out = asyncio.run(turn())
+    assert permit.stays_home is kept and isinstance(out, KeptHomeLine) is kept
+    assert len(at_delta) == len(marks) and (not at_delta or at_delta[-1] is kept)  # noted before on_delta hears it
 
 
 @pytest.mark.parametrize("household", [None, True])
@@ -98,10 +112,10 @@ def test_the_sink_gets_a_line_that_says_whether_the_core_marked_it(mark: bool | 
     got: list[str] = []
     client.notify_sink = lambda account, kind, text, label, duration: got.append(text)
     client.household_notify_sink = lambda account, nid, text, keep: got.append(text)
-    frame = m.to_dict(m.Notify("announcement", "n1", "Dinner.", household=household, hosted_voice=mark))
-    assert m.parse_server(m.encode(m.Notify("announcement", "n1", "Dinner.", hosted_voice=mark))).hosted_voice is mark
+    frame = m.to_dict(m.Notify("announcement", "n1", "Dinner.", household=household, stays_home=mark))
+    assert m.parse_server(m.encode(m.Notify("announcement", "n1", "Dinner.", stays_home=mark))).stays_home is mark
     assert client._dispatch_notify(frame)
-    assert got == ["Dinner."] and isinstance(got[0], HostedVoiceLine) is (mark is True)
+    assert got == ["Dinner."] and isinstance(got[0], KeptHomeLine) is (mark is True)
 
 
 def _access() -> TurnAccess:

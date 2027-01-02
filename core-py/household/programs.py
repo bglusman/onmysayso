@@ -14,6 +14,7 @@ that fails or is refused ends it. One that only looked something up tells what i
 
 from __future__ import annotations
 
+import functools
 import importlib
 import re
 import threading
@@ -236,7 +237,7 @@ class _Job:
 class BackgroundPrograms:
     """The programs that go on after their turn. Thread-safe."""
 
-    def __init__(self, *, limits: ProgramLimits, per_person: int, tell: Callable[[str, str, str], None],
+    def __init__(self, *, limits: ProgramLimits, per_person: int, tell: Callable[..., None],
                  clock: ClockFn = time.monotonic, on_change: Callable[[_Job], None] | None = None) -> None:
         """``tell(device, owner, text)`` brings one sentence to a connection of this person, now or later.
         ``on_change(job)`` runs outside the lock when a job is admitted or dropped."""
@@ -297,6 +298,7 @@ class GoesOn:
     asked: str
     assistant: Callable[[], Any]  # the tools' surroundings without what belongs to the turn
     decide: Callable[[], TurnDecision | None]  # what the person may do now; None: it is no longer sure who they are
+    stays_home: bool = False  # the turn was kept at home: so is what is told of the program later
 
 
 def lowered(asked: TurnDecision, now: TurnDecision | None) -> TurnDecision | None:
@@ -548,6 +550,8 @@ class TurnPrograms:
                     leave(must=ends > last)
             return self._wait(event, seconds) if job.later is None else event.is_set() or self._sleep(event, seconds)
 
+        tell: Callable[..., None] = functools.partial(on.programs.tell, stays_home=True) if on.stays_home else on.programs.tell
+
         def work() -> None:
             try:
                 result = run_program(code, host, limits, job.cancel, wait_fn=wait, clock=self._clock)
@@ -560,9 +564,9 @@ class TurnPrograms:
             on.programs.drop(job)
             job.wake.set()
             if why:
-                on.programs.tell(on.device, on.owner, f"I stopped something I was doing for you before it was finished: {why}.")
+                tell(on.device, on.owner, f"I stopped something I was doing for you before it was finished: {why}.")
             elif printed.strip():
-                on.programs.tell(on.device, on.owner, host.may_tell(printed))
+                tell(on.device, on.owner, host.may_tell(printed))
 
         job.thread = threading.Thread(target=work, daemon=True, name=f"hh-program-{self.key}")
         job.thread.start()

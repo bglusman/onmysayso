@@ -19,7 +19,7 @@ from typing import Any
 
 from onmysayso_client.people import PEOPLE_KEYS, People, people_section, unknown_ceiling_setting
 from onmysayso_client.settings import (
-    ConfigError, CoreConfig, Endpoint, HostedVoiceConfig, core_section, endpoint, flag, hosted_voice_section, number,
+    ConfigError, CoreConfig, Endpoint, HostedVoiceConfig, core_section, endpoint, flag, hosted_voice_section, local_voice, number,
     on_house_network, secret, url_setting,
 )
 from onmysayso_voice.speakerid.livekit import ParticipantDirectory
@@ -42,7 +42,7 @@ class Config:
     e2ee_key_env: str                # environment variable holding the shared E2EE key
     stt: Endpoint                    # Wyoming speech-to-text server
     stt_language: str
-    tts: Endpoint                    # Wyoming text-to-speech server
+    tts: Endpoint | None             # Wyoming text-to-speech server; None: only the hosted voice
     tts_voice: str | None
     tts_sample_rate: int
     llm_base_url: str                # OpenAI-compatible endpoint (the voice shim's /v1)
@@ -78,7 +78,7 @@ class Config:
     people: People | None = None
     unknown_ceiling: Tier = Tier.RESTRICTED
     extras: dict[str, Any] = field(default_factory=dict)
-    hosted_voice: HostedVoiceConfig | None = None  # core engine: a hosted voice for replies that may leave the house
+    hosted_voice: HostedVoiceConfig | None = None  # core engine: a hosted voice, for what need not stay home
 
     def wake_mode_for(self, room: str) -> str:
         """The listening mode a call in ``room`` starts in: ``always`` or ``wake_word`` (a voice can switch it later)."""
@@ -178,7 +178,8 @@ def parse_config(raw: dict[str, Any], environ: Mapping[str, str] | None = None) 
     e2ee_env = str(e2ee.get("key_env") or "LIVEKIT_E2EE_KEY")
     if any(e2ee_default and r not in plain for r in names) and not secret(e2ee_env, environ):
         errors.append(f"E2EE is on for at least one room but the environment variable {e2ee_env} (shared key) is not set")
-    stt, tts_ep = endpoint(raw, "stt", errors), endpoint(raw, "tts", errors)
+    hosted_voice = hosted_voice_section(raw, errors)
+    stt, tts_ep = endpoint(raw, "stt", errors), local_voice(raw, hosted_voice, errors)
     base = (url_setting(llm.get("base_url"), "[llm] base_url", ("http", "https"), errors)
             if llm or brain == "shim" else "")
     allow_hosted = flag(llm, "allow_hosted_llm", "[llm] allow_hosted_llm", False, errors)
@@ -246,9 +247,8 @@ def parse_config(raw: dict[str, Any], environ: Mapping[str, str] | None = None) 
     if brain not in BRAINS:
         errors.append(f"[agent] brain must be one of {', '.join(BRAINS)}, got {brain!r}")
     core_cfg = core_section(raw, errors)
-    hosted_voice = hosted_voice_section(raw, errors)
-    if raw.get("hosted_voice") is not None and brain != "core":
-        errors.append("[hosted_voice] needs [agent] brain = 'core': only the household core says which replies may leave the house")
+    if raw.get("hosted_voice") is not None and (brain != "core" or engine != "core"):
+        errors.append("[hosted_voice] needs [agent] engine = 'core' and brain = 'core': only the household core says which replies stay home")
     if brain == "core":
         if engine != "core":
             errors.append("[agent] brain = 'core' requires [agent] engine = 'core'")

@@ -29,7 +29,7 @@ from onmysayso_voice.speakerid.picker import KnownBy
 from onmysayso_voice.transport.access import access_for
 from onmysayso_voice.transport.raw_audio import ACCOUNT_ENV, DIR_ENV, EVERYONE
 from onmysayso_voice.transport.types import (
-    HostedVoiceLine,
+    KeptHomeLine,
     StreamSinkAdapter,
     StreamUrlAdapter,
     Transport,
@@ -750,8 +750,8 @@ class _CoreClient:
                 or not (keep_s is None or (isinstance(keep_s, int) and not isinstance(keep_s, bool)))
                 or not (household is None or isinstance(household, bool))):
             return False
-        if data.get("hosted_voice") is True:
-            text = HostedVoiceLine(text)
+        if data.get("stays_home") is True:
+            text = KeptHomeLine(text)
         if nid in self._seen_notify:
             return True
         self._seen_notify = [*self._seen_notify, nid][-32:]
@@ -860,6 +860,7 @@ class _CoreClient:
             self._active_turn_id = turn_id
             self._turn_q = turn_q
             parts: list[str] = []
+            stays_home = False
             try:
                 await asyncio.wait_for(
                     ws.send_str(m.encode(start_frame)),
@@ -883,7 +884,8 @@ class _CoreClient:
                                 log.warning("core turn=%s on_interim failed: %s", turn_id, type(exc).__name__)
                     elif mtype == "reply.text":
                         if voice_permit is not None:  # before on_delta, which may begin to speak it
-                            voice_permit.note(item.get("hosted_voice") is True)
+                            voice_permit.note(item.get("stays_home") is True)
+                        stays_home = stays_home or item.get("stays_home") is True
                         parts.append(item["delta"])
                         if on_delta is not None:
                             try:
@@ -909,9 +911,8 @@ class _CoreClient:
                                 self.listening_request = self._listening_frame[1]
                             # A completed game turn can deliberately contain no reply.text:
                             # the umpire stays silent after a valid question.
-                            return "".join(parts).strip()
-                        if voice_permit is not None:
-                            voice_permit.forbid()
+                            out = "".join(parts).strip()
+                            return KeptHomeLine(out) if stays_home else out
                         return SPOKEN_ERRORS["core_error"]
                     elif mtype == "error":
                         if item.get("fatal"):
@@ -1048,7 +1049,7 @@ class CoreBrain:
     accepts_spoken_question = True  # reply() takes ``spoken_question``: last question spoken to the end on a follow-up
     accepts_stream = True  # reply() takes ``on_delta``: called with each piece of the reply as the core streams it
     accepts_interim = True  # reply() takes ``on_interim``: called with a line to say while a tool runs, not in the reply
-    accepts_voice_permit = True  # reply() takes ``voice_permit``: told which pieces may be spoken by a hosted voice
+    accepts_voice_permit = True  # reply() takes ``voice_permit``: told which pieces stay home
 
     def __init__(
         self,
@@ -1154,7 +1155,7 @@ class CoreBrain:
             client.url_playing(state)
 
     def declare_hosted_voice(self) -> None:
-        """Said to the core on each connection made from now on: without it no reply is marked for a hosted voice."""
+        """Said to the core on each connection made from now on: without it nothing is marked as staying home."""
         self.speaks_hosted = True
         for client in self._clients.values():
             client.speaks_hosted = True

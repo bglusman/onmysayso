@@ -52,7 +52,6 @@ class HistoryTurn:
     seen_by: EndpointKey | None = None  # the LLM endpoint that was already sent user_text and reply_text
     private_since: float | None = None  # when the private matter it belongs to was last named; turns beside it take that time over
     mark_tainted: bool = False  # True when private content beyond a person's own normal turns touched this turn
-    public: bool = False  # everything this reply was made from was public; if not, what can repeat it stays in the house voice
 
 
 def _event(t: HistoryTurn, session_id: str, kind: str, text: str) -> Event:
@@ -94,9 +93,6 @@ class ConnectionHistory:
             turn.no_store or turn.private_turn or turn.core_private_reply or turn.refused or turn.mark_tainted
             for turn in self._turns
         )
-
-    def all_public(self) -> bool:
-        return all(turn.public for turn in self._turns)
 
     def has_off_record(self) -> bool:
         return any(turn.no_store for turn in self._turns)

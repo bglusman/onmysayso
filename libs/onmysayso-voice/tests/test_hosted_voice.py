@@ -1,5 +1,5 @@
-"""A hosted voice beside the local one: used only for text the brain marked, and the local one says it when the service
-fails, is slow or is cut. All HTTP is a fake."""
+"""A hosted voice: it says everything except what the brain marked as staying home, which the local one says where there
+is one. The local one also takes over when the service fails or is slow. All HTTP is a fake."""
 
 from __future__ import annotations
 
@@ -18,7 +18,7 @@ import pytest
 from onmysayso_voice.hosted_tts import SpokenVoice, no_redirect_opener
 from onmysayso_voice.transport import VoiceCore
 from onmysayso_voice.transport.fake import FakeTransport, StubSynthesizer, StubTranscriber
-from onmysayso_voice.transport.types import HostedVoiceLine, VoicePermit
+from onmysayso_voice.transport.types import KeptHomeLine, VoicePermit
 sys.path.append(str(Path(__file__).resolve().parent))
 from test_stream_first_sentence import ADULT, LONG, run, say, sentence
 
@@ -75,21 +75,35 @@ async def collect(chunks) -> bytes:
     return b"".join([c async for c in chunks])
 
 
-def test_the_plain_synthesizer_call_is_the_local_voice() -> None:
+def test_the_plain_synthesizer_call_is_the_hosted_voice_and_at_home_is_the_local_one() -> None:
     service, local = Service(), Local()
-    asyncio.run(collect(voice(service, local).synthesize_pcm("secret words")))
+    v = voice(service, local)
+    asyncio.run(collect(v.synthesize_at_home("secret words")))
     assert local.said == ["secret words"] and service.asked == []
+    asyncio.run(collect(v.synthesize_pcm("hello")))
+    assert service.asked == ["hello"]
 
 
-def test_shareable_text_is_the_hosted_voice_at_the_local_rate() -> None:
+def test_the_hosted_voice_is_given_at_the_local_rate() -> None:
     class Slower(Local):
         sample_rate = 12_000
 
     service, local = Service(Answer([pcm(12000), pcm(12000)])), Slower()
     v = voice(service, local)
-    out = np.frombuffer(asyncio.run(collect(v.synthesize_shareable("hello"))), "<i2")
+    out = np.frombuffer(asyncio.run(collect(v.synthesize_pcm("hello"))), "<i2")
     assert v.sample_rate == 12_000 and abs(len(out) - 12000) < 200 and abs(int(np.median(out)) - HOSTED) < 5
     assert service.asked == ["hello"] and local.said == []
+
+
+def test_without_a_local_voice_the_hosted_one_works_alone_and_a_failure_is_raised() -> None:
+    service = Service(Answer([pcm(2400)]), OSError("down"))
+    v = SpokenVoice(None, "elevenlabs", KEY, opener=service, sample_rate=16_000)
+    assert v.synthesize_at_home is None and v.sample_rate == 16_000
+    assert asyncio.run(collect(v.synthesize_pcm("hello")))
+    with pytest.raises(OSError, match="down"):
+        asyncio.run(collect(v.synthesize_pcm("again")))
+    assert asyncio.run(collect(v.synthesize_pcm("and again"))), "the service is asked again at once: nothing else can speak"
+    assert service.asked == ["hello", "again", "and again"]
 
 
 @pytest.mark.parametrize("answer", [
@@ -100,13 +114,13 @@ def test_a_failing_service_means_the_local_voice_says_all_of_it(answer, caplog) 
     service, local, now = Service(answer), Local(), [0.0]
     v = voice(service, local, clock=lambda: now[0])
     with caplog.at_level(logging.DEBUG):
-        asyncio.run(collect(v.synthesize_shareable("the secret recipe")))
+        asyncio.run(collect(v.synthesize_pcm("the secret recipe")))
     assert local.said == ["the secret recipe"]
     assert "using the local voice" in caplog.text and KEY not in caplog.text and "recipe" not in caplog.text
-    asyncio.run(collect(v.synthesize_shareable("next")))  # not asked again at once
+    asyncio.run(collect(v.synthesize_pcm("next")))  # not asked again at once
     assert service.asked == ["the secret recipe"] and local.said[-1] == "next"
     now[0] = 61.0
-    asyncio.run(collect(v.synthesize_shareable("later")))
+    asyncio.run(collect(v.synthesize_pcm("later")))
     assert service.asked[-1] == "later" and local.said[-1] == "next"
 
 
@@ -114,7 +128,7 @@ def test_a_slow_service_means_the_local_voice() -> None:
     gate, local = threading.Event(), Local()
     v = voice(Service(Answer([], gate)), local, timeout_s=0.05)
     try:
-        asyncio.run(asyncio.wait_for(collect(v.synthesize_shareable("hello")), 2))
+        asyncio.run(asyncio.wait_for(collect(v.synthesize_pcm("hello")), 2))
     finally:
         gate.set()
     assert local.said == ["hello"]
@@ -133,7 +147,7 @@ def test_closing_the_audio_stops_the_download() -> None:
     local = Local()
 
     async def cut() -> None:
-        chunks = voice(Service(answer), local).synthesize_shareable("hello")
+        chunks = voice(Service(answer), local).synthesize_pcm("hello")
         await anext(chunks)
         await chunks.aclose()  # what a barge-in does
         gate.set()
@@ -148,20 +162,19 @@ def test_a_redirect_is_not_followed() -> None:
     assert handler.redirect_request(None, None, 302, "Found", {}, "https://elsewhere.invalid/") is None
 
 
-def test_the_permit_starts_at_no_and_does_not_come_back() -> None:
+def test_the_permit_stays_home_once_it_has_to_and_tells_once() -> None:
     p = VoicePermit()
-    assert not p.shareable
+    assert not p.stays_home
     p.note(True)
-    assert p.shareable
     p.note(False)
-    p.note(True)
-    assert not p.shareable
+    assert p.stays_home
+    assert p.claim_notice() and not p.claim_notice()
 
 
 # ---------------------------------------------------------------------------------------------- in a call
 
 class Marked:
-    """A brain that streams ``pieces`` of (text, may it be shared), as the core client does."""
+    """A brain that streams ``pieces`` of (text, does it stay home), as the core client does."""
 
     accepts_voice_context = True
     accepts_stream = True
@@ -193,9 +206,10 @@ class Aloud(Local):
         yield bytes(2 * int(0.05 * self.sample_rate))
 
 
-def call(brain, texts=("tell me",), *, stream=True, **kw):
+def call(brain, texts=("tell me",), *, stream=True, at_home=True, **kw):
     t, local, service = FakeTransport(), Aloud(), Service()
-    core = VoiceCore(transcriber=StubTranscriber(*texts), synthesizer=voice(service, local), brain=brain, guard_s=0,
+    synth = voice(service, local) if at_home else SpokenVoice(None, "elevenlabs", KEY, opener=service)
+    core = VoiceCore(transcriber=StubTranscriber(*texts), synthesizer=synth, brain=brain, guard_s=0,
                      game_timeout_s=0, stream_first_sentence=stream, **kw)
     t.add_speaker(ADULT)
     return t, core, local, service
@@ -220,16 +234,16 @@ def hear(t, core, done, times: int = 1) -> None:
 
 
 @pytest.mark.parametrize("stream", [True, False])
-@pytest.mark.parametrize("ok", [True, False])
-def test_a_reply_is_hosted_only_when_marked(stream: bool, ok: bool) -> None:
-    t, core, local, service = call(Marked([("The weather is fine. ", ok), ("Take a coat.", ok)]), stream=stream)
-    hear(t, core, lambda _n: "coat" in " ".join(service.asked if ok else local.said))
-    said = " ".join(service.asked if ok else local.said)
+@pytest.mark.parametrize("kept", [True, False])
+def test_a_reply_is_hosted_unless_it_stays_home(stream: bool, kept: bool) -> None:
+    t, core, local, service = call(Marked([("The weather is fine. ", kept), ("Take a coat.", kept)]), stream=stream)
+    hear(t, core, lambda _n: "coat" in " ".join(local.said if kept else service.asked))
+    said = " ".join(local.said if kept else service.asked)
     assert "fine" in said and "coat" in said
-    assert (local.said if ok else service.asked) == []
+    assert (service.asked if kept else local.said) == []
 
 
-def test_a_brain_that_marks_nothing_keeps_the_local_voice() -> None:
+def test_a_brain_that_marks_nothing_is_said_by_the_hosted_voice() -> None:
     class Old(Marked):
         accepts_voice_permit = False
 
@@ -237,49 +251,54 @@ def test_a_brain_that_marks_nothing_keeps_the_local_voice() -> None:
             return "Hello to you."
 
     t, core, local, service = call(Old([]))
-    hear(t, core, lambda _n: local.said)
-    assert local.said == ["Hello to you."] and service.asked == []
+    hear(t, core, lambda _n: service.asked)
+    assert service.asked == ["Hello to you."] and local.said == []
 
 
-def test_what_follows_an_unmarked_piece_stays_at_home() -> None:
+def test_what_follows_a_piece_that_stays_home_stays_home() -> None:
     first = "The weather today is fine. "
-    t, core, local, service = call(Marked([(first, True), ("Your test result came back.", False)]))
+    t, core, local, service = call(Marked([(first, False), ("Your test result came back.", True)]))
     hear(t, core, lambda _n: local.said)
     assert service.asked == [first.strip()] and local.said == ["Your test result came back."]
 
 
-def test_the_line_said_while_a_tool_runs_is_local_and_the_marked_reply_is_not() -> None:
-    t, core, local, service = call(Marked([("All done now.", True)], interim="Just a moment.", waits=0.2))
+@pytest.mark.parametrize("stream", [True, False])
+def test_with_no_local_voice_a_kept_reply_is_still_said_and_says_so_once(stream: bool) -> None:
+    t, core, local, service = call(Marked([("The result came back. ", True), ("All is well.", True)]), at_home=False,
+                                   stream=stream)
+    hear(t, core, lambda _n: "well" in " ".join(service.asked))
+    said = " ".join(service.asked)
+    assert said.count("couldn't keep this reply at home") == 1 and "result" in said and local.said == []
+
+
+def test_with_no_local_voice_an_ordinary_reply_says_nothing_of_it() -> None:
+    t, core, _local, service = call(Marked([("All is well.", False)]), at_home=False)
     hear(t, core, lambda _n: service.asked)
-    assert local.said == ["Just a moment."] and service.asked == ["All done now."]
+    assert service.asked == ["All is well."]
 
 
-@pytest.mark.parametrize("ok", [True, False])
-def test_go_on_uses_the_voice_the_reply_had(ok: bool) -> None:
-    brain = Marked([(LONG, ok)])
+def test_the_line_said_while_a_tool_runs_is_hosted_and_the_kept_reply_is_not() -> None:
+    t, core, local, service = call(Marked([("All done now.", True)], interim="Just a moment.", waits=0.2))
+    hear(t, core, lambda _n: local.said)
+    assert service.asked == ["Just a moment."] and local.said == ["All done now."]
+
+
+@pytest.mark.parametrize("kept", [True, False])
+def test_go_on_uses_the_voice_the_reply_had(kept: bool) -> None:
+    brain = Marked([(LONG, kept)])
     t, core, local, service = call(brain, ("tell me", "go on"), reply_target_words=40)
-    hear(t, core, lambda n: len(service.asked if ok else local.said) >= n, times=2)
+    hear(t, core, lambda n: len(local.said if kept else service.asked) >= n, times=2)
     assert brain.calls == 1
-    used, unused = (service.asked, local.said) if ok else (local.said, service.asked)
+    used, unused = (local.said, service.asked) if kept else (service.asked, local.said)
     assert used[-1] == " ".join(sentence(18, c) for c in "cd") and unused == []
 
 
-def test_a_notice_without_the_mark_is_local() -> None:
-    t, core, local, service = call(Marked([]))
-
-    async def script():
-        await until(lambda: core._transport is not None)
-        core._on_notify(ADULT.identity, "timer", "Your pasta timer is done.", "pasta", 60)
-        await until(lambda: local.said)
-
-    run(core, t, script)
-    assert local.said == ["Your pasta timer is done."] and service.asked == []
-
-
 @pytest.mark.parametrize("household", [False, True])
-def test_a_notice_the_core_marked_is_said_by_the_hosted_voice(household: bool) -> None:
+@pytest.mark.parametrize("kept", [False, True])
+def test_a_notice_the_core_marked_is_said_at_home(household: bool, kept: bool) -> None:
     t, core, local, service = call(Marked([]))
-    line = HostedVoiceLine("Your timer is done.")
+    line = KeptHomeLine("Your timer is done.") if kept else "Your timer is done."
+    used, unused = (local.said, service.asked) if kept else (service.asked, local.said)
 
     async def script():
         await until(lambda: core._transport is not None)
@@ -287,27 +306,10 @@ def test_a_notice_the_core_marked_is_said_by_the_hosted_voice(household: bool) -
             core._on_household_notify(ADULT.identity, "ann-1", line, 60)
         else:
             core._on_notify(ADULT.identity, "timer", line, None, 60)
-        await until(lambda: service.asked)
+        await until(lambda: used)
 
     run(core, t, script)
-    assert service.asked == ["Your timer is done."] and local.said == []
-
-
-def test_other_words_put_in_place_of_a_marked_notice_are_local() -> None:
-    t, core, local, service = call(Marked([]))
-
-    async def unreadable():
-        raise RuntimeError("no roster")
-
-    t.roster = unreadable
-
-    async def script():
-        await until(lambda: core._transport is not None)
-        core._on_notify(ADULT.identity, "timer", HostedVoiceLine("Your timer is done."), None, 60)
-        await until(lambda: local.said)
-
-    run(core, t, script)
-    assert local.said == ["A timer is done."] and service.asked == []
+    assert used == ["Your timer is done."] and unused == []
 
 
 @pytest.mark.parametrize("hosted", [True, False])

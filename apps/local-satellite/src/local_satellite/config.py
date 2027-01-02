@@ -24,7 +24,7 @@ from onmysayso_client.people import (
     voice_ceiling,
 )
 from onmysayso_voice.transport.raw_audio import RECORDING_KEYS, RecordingSettings, recording_settings
-from onmysayso_client.settings import ConfigError, CoreConfig, Endpoint, HostedVoiceConfig, hosted_voice_section, core_section, endpoint, flag, number
+from onmysayso_client.settings import ConfigError, CoreConfig, Endpoint, HostedVoiceConfig, hosted_voice_section, core_section, endpoint, local_voice, flag, number
 from onmysayso_voice.speakerid.policy import Role, Tier
 from onmysayso_voice.transport import Speaker
 from onmysayso_voice.turn_config import TurnDetectorSettings, parse_turn_detector_settings
@@ -70,7 +70,7 @@ class Config:
     core: CoreConfig
     stt: Endpoint
     stt_language: str
-    tts: Endpoint
+    tts: Endpoint | None  # None: no speech server at home, only the hosted voice
     tts_voice: str | None
     tts_sample_rate: int
     wake: str
@@ -99,7 +99,7 @@ class Config:
     trust_wake: bool = False  # what follows a wake the model heard is taken, however the phrase is transcribed
     people: People | None = None
     unknown_ceiling: Tier = Tier.RESTRICTED  # with [people]: what an unclear or unknown voice may do
-    hosted_voice: HostedVoiceConfig | None = None  # a hosted voice for replies that may leave the house; None: never
+    hosted_voice: HostedVoiceConfig | None = None  # a hosted voice, for what need not stay home; None: never
     talk_key: str = " "  # the key that does what a room speaker's button does
 
     def speaker(self) -> Speaker:
@@ -177,7 +177,7 @@ def parse_config(raw: dict[str, Any]) -> Config:
     if core is None and "core" not in raw:
         errors.append("[core] is required")
     hosted_voice = hosted_voice_section(raw, errors)
-    stt_ep, tts_ep = endpoint({"stt": stt}, "stt", errors), endpoint({"tts": tts}, "tts", errors)
+    stt_ep, tts_ep = endpoint({"stt": stt}, "stt", errors), local_voice({"tts": tts}, hosted_voice, errors)
     rate = number(tts, "sample_rate", "[tts] sample_rate", 24000, int, errors, positive=True)
     wake = _choice(listening, "wake", "[listening] wake", WAKE_MODES, "acoustic", errors)
     if wake == "transcript" and not flag(listening, "allow_pre_wake_transcription", "[listening] allow_pre_wake_transcription",

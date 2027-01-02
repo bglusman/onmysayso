@@ -192,8 +192,9 @@ class Session:
             segmenter_factory = build_segmenter_factory(cfg.turn_detector, preload=True, voices_apart=voices_apart)
         except TurnDetectorError as exc:
             raise ConfigError(str(exc)) from exc
-        voice = spoken_voice(tts or WyomingSynthesizer(cfg.tts.host, cfg.tts.port, voice=cfg.tts_voice, sample_rate=cfg.tts_sample_rate),
-                             cfg.hosted_voice, env)
+        if tts is None and cfg.tts is not None:
+            tts = WyomingSynthesizer(cfg.tts.host, cfg.tts.port, voice=cfg.tts_voice, sample_rate=cfg.tts_sample_rate)
+        voice = spoken_voice(tts, cfg.hosted_voice, env, sample_rate=cfg.tts_sample_rate)
         self.core = VoiceCore(
             transcriber=transcriber,
             synthesizer=voice, brain=self._brain, policy=gated, vad_factory=vad_factory, segmenter_factory=segmenter_factory, keep_history=False, guard_s=cfg.guard_s,

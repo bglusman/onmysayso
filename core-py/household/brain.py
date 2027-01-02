@@ -61,11 +61,11 @@ from onmysayso_tools.outside import TurnOutside
 from onmysayso_tools.recipes import RecipeTool
 from onmysayso_tools.spotify import SpotifyClient
 from onmysayso_tools.logic import describe_timers, weather_say
-from onmysayso_tools.tools import PUBLIC_TOOLS, TIMER_WORDS, ToolContext
+from onmysayso_tools.tools import TIMER_WORDS, ToolContext
 from onmysayso_voice.speakerid.access import HIGH_HARM, Cap
 from web_client.devices import Device
 from web_client.mock_brain import GUEST_MARKER
-from web_client.server import Config, HostedVoiceText, InterimText
+from web_client.server import Config, InterimText, KeptHomeText
 
 from household.action_facts import CHOOSE, NO_ACTION, NO_ACTION_SCHEMA, READ_NOW, ASKS, CHOICE_TEXT_CHARS, TurnFacts, declines, says_any
 from household.authority import (
@@ -77,7 +77,7 @@ from household.config import (
     WeatherConfig, endpoint_is_at_home, endpoint_is_private_capable,
 )
 from household.decisions import (
-    LOWERED_TO_RESTRICTED, CarriedYesFacts, HostedAllowedFacts, HostedVoiceFacts, MemoryKeepFacts, MemoryKeepOutcome, MemoryReadsFacts, MemoryStartFacts,
+    LOWERED_TO_RESTRICTED, CarriedYesFacts, HostedVoiceFacts, MemoryKeepFacts, MemoryKeepOutcome, MemoryReadsFacts, MemoryStartFacts,
     MemoryVisibilityFacts, MistakeCaptureFacts, ModelRouteFacts, OpenQuestionFacts, SttHintsFacts, UnsureWakeFacts, decide, unwrap_decision)
 from household.confirm import ANSWER_S, ConfirmKey, ConfirmOffer, read_answer, read_offer_answer, unknown_voice_name
 from household.forget import Asked, ForgetRequest
@@ -253,7 +253,7 @@ class _BrainAnnounceHost:
     _accounts_on: Mapping[str, frozenset[str]]
     _same_place: Callable[[str], bool]
     _tz_name: str | None
-    _may_share: Callable[[], bool]  # whether what this turn says may go to a hosted voice, asked when it is queued
+    _stays_home: Callable[[], bool]  # whether what this turn says stays home, asked when it is queued
 
     def decide(self, facts: AnnounceFacts) -> AnnounceOutcome:
         return unwrap_decision(self._policy.decide(ANNOUNCE_DECISION, facts))
@@ -279,10 +279,9 @@ class _BrainAnnounceHost:
     def known_connected_rooms(self) -> frozenset[str]:
         return self._scheduler.known_rooms(device_filter=self._same_place)
 
-    def queue_to(self, device_id: str, conn: Any, room: str, text: str, *, carried: bool) -> Callable[[float], bool | None]:
-        """``carried``: the words were made up on an earlier turn (a read-back that got its yes), which this turn cannot judge."""
+    def queue_to(self, device_id: str, conn: Any, room: str, text: str) -> Callable[[float], bool | None]:
         return self._scheduler.queue_room_announcement(device_id, conn, room, text, asker_device_id=self.asking_device_id, asker_owner=self._asker_owner,
-                                                       hosted_voice=not carried and self._may_share())
+                                                       stays_home=self._stays_home())
 
     def now(self) -> datetime:
         return now_in_zone(self._tz_name or self._scheduler.tz_name)  # quiet hours are those of the place, not of the host
@@ -448,7 +447,6 @@ class _TurnLog:
     private_since: float | None = None  # set: private only because the prompt repeats a matter last touched then
     names_private: bool = False  # a hosted model's turn naming a private matter: stored for this person alone, routed as before
     core_private_reply: bool = False  # the core read out something from a private record into the reply
-    household_words: bool = False  # the model was shown something kept about this household
     seen_by: EndpointKey | None = None  # the LLM endpoint that was already sent this turn and answered it
     facts: TurnFacts | None = None  # what was said and what the tools did, for a turn that is cut short
     running: tuple[str, dict[str, Any]] | None = None  # the tool call that has not answered yet
@@ -706,8 +704,6 @@ class HouseholdAgent(Agent):
         self.models_at_home = models_at_home
 
     def system_prompt(self, viewer: Viewer, command: str, t: Any, *, hosted: bool = True) -> str:
-        if self._open_q:
-            t.household_words = True
         return (super().system_prompt(viewer, command, t, hosted=hosted)
                 + (f"\n\nYour last words at this microphone, perhaps to somebody else:\nYou: {self._open_q.text}" if self._open_q else "") + f"\n\n{ASK_FIRST_NOTE}")
 
@@ -1626,7 +1622,6 @@ class HouseholdAgent(Agent):
         if home is not None and about and still_valid():
             read_started = time.perf_counter()
             now = home.read(about)
-            turn_log.household_words = True
             turn_log.ms["home_read"] = (time.perf_counter() - read_started) * 1000
             turn_log.about = tuple(d.entity_id for d in about)
         turn_log.asked_first = asked_first
@@ -2581,12 +2576,10 @@ class HouseholdBrain:
         self._places[DEFAULT_PLACE] = replace(self._places[DEFAULT_PLACE], media=value)
 
     def _hosted_voice(self, *, caps: int, guest: bool, notice: bool) -> bool:
-        """Policy ``hosted_voice``, asked only about words with nothing private in them. ``hosted_allowed`` is its
-        default answer, so a household that keeps words from hosted models keeps them from a hosted voice too."""
-        allowed = unwrap_decision(self._policy.decide("hosted_allowed", HostedAllowedFacts(
-            caps=caps, guest=guest, holds_private=False))).allowed
+        """Policy ``hosted_voice``, asked only about words that may leave the house: what is kept at home is not a choice
+        made here. It says yes unless the household says otherwise."""
         return unwrap_decision(self._policy.decide("hosted_voice", HostedVoiceFacts(
-            caps=caps, guest=guest, notice=notice, hosted_allowed=allowed))).allowed
+            caps=caps, guest=guest, notice=notice))).allowed
 
     @property
     def _quieter(self) -> MediaTool | None:
@@ -3425,12 +3418,11 @@ class HouseholdBrain:
         if not state.smoke and attested_acct and isinstance(conn_room, str) and conn_room:
             state.game_accounts.add(attested_acct)
         grown_ups_only = decision.child and not self._cfg.questions_allow_children  # not offered, described or started
-        said_back = threading.Event()  # set: a line of this turn repeats what somebody else said
         room_questions = (
             RoomQuestions(self.questions, device.device_id, conn_room, attested_acct,
                           review_allowed=(decision.profile == ProfileName.ADULT and decision.allows(Cap.HOSTED_MODELS)
                                           and not history.has_kept_home()),
-                          hosted=self._hosted_llm is not None and not history.has_kept_home(), quoted=said_back)
+                          hosted=self._hosted_llm is not None and not history.has_kept_home())
             if not state.smoke and rec is not None and rec.gateway and isinstance(conn_room, str) and conn_room
             and attested_acct and not decision.private_turn and not decision.guest and not grown_ups_only else None
         )
@@ -3514,9 +3506,10 @@ class HouseholdBrain:
 
         device_timers = DeviceTimers(
             self._sched, device.device_id, timer_owner, quiet=timer_quiet, cancel=cancel,
-            known_people=self._known_people, remind_others_fn=_may_remind_others, said_back=said_back, room=mic_room, ids=self._people_ids,
+            known_people=self._known_people, remind_others_fn=_may_remind_others, room=mic_room, ids=self._people_ids,
             stop_rule=_stop_rule, tz_name=place.timezone,
         )
+        device_timers.stays_home = decision.kept_home or decision.after_kept_home
         gw_slot = state.gateway.view_for(acct) if state.gateway is not None else None
         asking_room = conn_room if rec is not None and rec.gateway and isinstance(conn_room, str) else None
         voice_known = (
@@ -3580,20 +3573,15 @@ class HouseholdBrain:
         )
         turn_log = _TurnLog(started=request_started)
 
-        def public_sources() -> bool:
-            """An allowlist: whatever this reply is made from is public. Anything not known to be stays in the house."""
-            if (decision.private_turn or decision.holds_private or decision.keeps_to_self or no_store or guest
-                    or turn_log.private_context or turn_log.core_private_reply or assistant.core_private_reply or said_back.is_set()):
-                return False
-            used = set(turn_log.route.get("tools") or ())
-            if not used <= PUBLIC_TOOLS:
-                return False
-            # A model's words, and a line of the core's with no tool (it may say an earlier one again), are made from the window too.
-            return bool(used) and not turn_log.model_asked or not turn_log.household_words and history.all_public()
+        def stays_home() -> bool:
+            """What this reply is made from is kept from hosted models: kept at home now or earlier in the conversation, read
+            from what stays home, or a timer or reminder made so."""
+            return (decision.kept_home or decision.after_kept_home or decision.context_private or turn_log.private_context
+                    or turn_log.core_private_reply or assistant.core_private_reply or device_timers.read_kept)
 
-        def may_use_hosted_voice() -> bool:
-            return (speaks_hosted(conn) and public_sources()
-                    and self._hosted_voice(caps=decision.access.caps.value, guest=guest, notice=False))
+        def not_for_hosted() -> bool:
+            """What stays home, and what a household keeps there besides (policy ``hosted_voice``)."""
+            return stays_home() or not self._hosted_voice(caps=decision.access.caps.value, guest=guest, notice=False)
 
         announce_host = None if self.announce_ha_only else _BrainAnnounceHost(
             _scheduler=self._sched, _policy=self._policy, _limiter=self._announce_limiter,
@@ -3605,7 +3593,7 @@ class HouseholdBrain:
             perhaps_the_tv=decision.perhaps_the_tv, private_turn=decision.private_turn or no_store,
             room_aliases=place_aliases, child_people=child_people, _heard_in=self._heard_in,
             _accounts_on={d: frozenset(a.person.strip().lower() for a in r.attested_accounts.values()) for d, r in self._records.items() if r.gateway},
-            _same_place=same_place, _tz_name=place.timezone, _may_share=may_use_hosted_voice,
+            _same_place=same_place, _tz_name=place.timezone, _stays_home=not_for_hosted,
         )
         prompt_place = place.name if len(self._places) > 1 or place.name != DEFAULT_PLACE else ""
         assistant = _AssistantAdapter(
@@ -3725,6 +3713,7 @@ class HouseholdBrain:
                 )
 
             turn_programs.goes_on = GoesOn(self._background, owner=timer_owner, session=state.session_id, device=device.device_id,
+                                           stays_home=decision.kept_home or decision.after_kept_home,
                                            asked=text, assistant=assistant_later, decide=decide_now)
         agent = HouseholdAgent(
             hosted=self._hosted_llm,
@@ -3899,7 +3888,7 @@ class HouseholdBrain:
                         sent_guest_prefix = True
                         piece = GUEST_MARKER + piece
                     chunks.append(piece)
-                    yield HostedVoiceText(piece) if may_use_hosted_voice() else piece
+                    yield KeptHomeText(piece) if speaks_hosted(conn) and not_for_hosted() else piece
                 elif kind == "tool":
                     self.timers.set_waiting_on_tool(device.device_id, conn, waiting=val)
                     if val:
@@ -4029,7 +4018,7 @@ class HouseholdBrain:
                         user_text=text, reply_text=kept(said, note), said_by=agent_user,
                         visibility=turn_visibility(), no_store=no_store, guest=guest, devices=turn_log.devices,
                         storable=mem_keep.may_log, refused=decide_keep(zone_can_store=zone_can_store).zone_refuses,
-                        private_turn=decision.private_turn, core_private_reply=turn_log.core_private_reply, public=public_sources()))
+                        private_turn=decision.private_turn, core_private_reply=turn_log.core_private_reply))
             elif (outcome == "cancelled" and still_valid() and not chunks and not acting and turn_source != "followup"
                   and rec is not None and rec.gateway and (listening_mode is not None or reply_max_words is not None)  # a voice call
                   and forgetting.asked is None and not forgetting.gone):
@@ -4038,7 +4027,7 @@ class HouseholdBrain:
                 history.add(HistoryTurn(
                     user_text=text, reply_text=kept("", WENT_ON), said_by=agent_user, visibility=turn_visibility(), no_store=no_store,
                     guest=guest, storable=mem_keep.may_log, refused=decide_keep(zone_can_store=zone_can_store).zone_refuses,
-                    private_turn=decision.private_turn, core_private_reply=turn_log.core_private_reply, public=public_sources()))
+                    private_turn=decision.private_turn, core_private_reply=turn_log.core_private_reply))
             if not finished and worker.is_alive() and not loop.is_closed():
                 await asyncio.to_thread(worker.join, 0.15)
 
@@ -4133,7 +4122,6 @@ class HouseholdBrain:
             at=time.monotonic(),
             private_since=(turn_log.private_since or time.monotonic()) if turn_log.private_context else None,
             mark_tainted=turn_log.mark_tainted or turn_log.core_private_reply,
-            public=public_sources(),
         )
         if not (turn_log.mark_turn and turn_log.mark_skip_memory):
             history.add(completed)

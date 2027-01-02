@@ -357,7 +357,7 @@ def _speaker(v: Any) -> TurnSpeaker:
 
 
 # ``hello.capabilities[SPEECH] = [HOSTED_SPEECH]``: this client speaks with a hosted voice. Only such a client is sent
-# ``hosted_voice`` marks.
+# ``stays_home`` marks.
 SPEECH, HOSTED_SPEECH = "speech", "hosted"
 
 
@@ -539,7 +539,7 @@ class ReplyText:
     seq: int
     delta: str
     interim: bool | None = None  # True: said while a tool runs, no part of the reply (not kept, not counted in its length)
-    hosted_voice: bool | None = None  # True: this piece may be spoken by a hosted voice; anything else means it may not
+    stays_home: bool | None = None  # True: this piece stays home, so a voice at home speaks it where there is one
     type: str = "reply.text"
 
 
@@ -575,7 +575,7 @@ class Notify:
     duration_s: int | None = None
     household: bool | None = None  # True: room-wide household announcement (keep text intact; open no follow-up window)
     expires_in_s: int | None = None  # do not begin to speak it later than this after it arrived; then it is dropped
-    hosted_voice: bool | None = None  # True: nothing private in the words, and the household lets a hosted voice say them
+    stays_home: bool | None = None  # True: the words stay home, so a voice at home speaks them where there is one
     type: str = "notify"
 
 
@@ -733,7 +733,7 @@ _SERVER: dict[str, tuple[type, dict[str, Check]]] = {
     "transcript.final": (TranscriptFinal, {"turn_id": _ident_check("turn_id"), "text": _text("text", 8000)}),
     "reply.text": (ReplyText, {"turn_id": _ident_check("turn_id"), "seq": _int("seq", 0, 10**9),
                                "delta": _text("delta", 8000), "interim": _opt(_bool("interim")),
-                               "hosted_voice": _opt(_bool("hosted_voice"))}),
+                               "stays_home": _opt(_bool("stays_home"))}),
     "reply.audio": (ReplyAudio, {"turn_id": _ident_check("turn_id"), "format": _enum("format", AUDIO_FORMATS),
                                  "sample_rate": _int("sample_rate", 8000, 96000), "channels": _int("channels", 1, 1)}),
     "reply.done": (ReplyDone, {"turn_id": _ident_check("turn_id"), "reason": _enum("reason", DONE_REASONS),
@@ -744,7 +744,7 @@ _SERVER: dict[str, tuple[type, dict[str, Check]]] = {
                         "text": _text("text", 2000), "label": _opt(_text("label", 100)),
                         "duration_s": _opt(_int("duration_s", 0, 10**7)), "household": _opt(_bool("household")),
                         "expires_in_s": _opt(_int("expires_in_s", 0, 3600)),
-                        "hosted_voice": _opt(_bool("hosted_voice"))}),
+                        "stays_home": _opt(_bool("stays_home"))}),
     "speaker.state": (SpeakerState, {"account": _account, "state": _enum("state", SPEAKER_STATES),
                                      "reason": _enum("reason", SPEAKER_REASONS)}),
     "speaker.removed": (SpeakerRemoved, {"account": _account, "removed": _bool("removed"),

@@ -58,6 +58,8 @@ def build_session(cfg: Config, vad: Any, environ: Mapping[str, str] | None = Non
     """
     log.info("livekit session path: core stt_hints off (uses AgentSession/shim without core-py handshake)")
     stt = WyomingSTT(cfg.stt.host, cfg.stt.port, language=cfg.stt_language).streaming(vad)
+    if cfg.tts is None:
+        raise ConfigError("[tts] is required for [agent] engine = 'session'")
     tts = WyomingTTS(cfg.tts.host, cfg.tts.port, voice=cfg.tts_voice, sample_rate=cfg.tts_sample_rate)
     llm = lk_openai.LLM(model=cfg.llm_model, base_url=cfg.llm_base_url,
                         api_key=secret(cfg.llm_api_key_env, environ) or "none")
@@ -84,7 +86,7 @@ def build_core(cfg: Config, environ: Mapping[str, str] | None = None, *, room: s
     ``CoreBrain`` when ``[agent] brain = "core"``). Every transport (LiveKit room, Matrix and others) runs the same
     core; mute-while-playing is the default echo policy."""
     stt = WyomingSTT(cfg.stt.host, cfg.stt.port, language=cfg.stt_language)
-    tts = WyomingTTS(cfg.tts.host, cfg.tts.port, voice=cfg.tts_voice, sample_rate=cfg.tts_sample_rate)
+    tts = None if cfg.tts is None else WyomingTTS(cfg.tts.host, cfg.tts.port, voice=cfg.tts_voice, sample_rate=cfg.tts_sample_rate)
     policy = BargeIn(min_speech_ms=cfg.barge_in_ms) if cfg.barge_in else None
     voice_gate = voice_gate_for(cfg)
     # One gate per call (build_core runs per call): the mode a voice switches it to dies with the call.
@@ -151,7 +153,7 @@ def build_core(cfg: Config, environ: Mapping[str, str] | None = None, *, room: s
             raise ConfigError("ONMYSAYSO_QUESTIONS_HESITATION_S must be positive") from exc
         if not math.isfinite(timeout_s) or timeout_s <= 0:
             raise ConfigError("ONMYSAYSO_QUESTIONS_HESITATION_S must be positive")
-        return VoiceCore(transcriber=stt, synthesizer=spoken_voice(tts, cfg.hosted_voice, environ), brain=brain, turn_checker=checker,
+        return VoiceCore(transcriber=stt, synthesizer=spoken_voice(tts, cfg.hosted_voice, environ, sample_rate=cfg.tts_sample_rate), brain=brain, turn_checker=checker,
                          person_picker=person_picker,
                          guard_s=cfg.echo_guard_s,
                          drain_timeout_s=cfg.playout_timeout_s, keep_history=False, segmenter_factory=segmenter_factory,
@@ -168,6 +170,8 @@ def build_core(cfg: Config, environ: Mapping[str, str] | None = None, *, room: s
     log.info("livekit core path with brain='shim': core stt_hints off (no core-py handshake)")
     llm = lk_openai.LLM(model=cfg.llm_model, base_url=cfg.llm_base_url,
                         api_key=secret(cfg.llm_api_key_env, environ) or "none")
+    if tts is None:  # the config asks for [tts] unless the core says what stays home
+        raise ConfigError("[tts] is required for [agent] brain = 'shim'")
     return VoiceCore(transcriber=stt, synthesizer=tts, brain=ShimBrain(llm, INSTRUCTIONS, room), guard_s=cfg.echo_guard_s,
                      drain_timeout_s=cfg.playout_timeout_s, policy=policy, wake_gate=gate, segmenter_factory=segmenter_factory, barge_words=cfg.barge_in_min_words,
                      barge_verify_ms=cfg.barge_in_verify_ms, voice_gate=voice_gate, barge_voice_ms=cfg.barge_in_voice_ms,

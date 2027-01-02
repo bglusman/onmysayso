@@ -109,9 +109,9 @@ macOS's own background listener (`historicalaudiod`) does not count. To leave ou
 
 ## A hosted voice
 
-Off unless chosen. With a `[hosted_voice]` section, replies that may leave the house are spoken by ElevenLabs, OpenAI or
-Gemini; the text of the reply is sent to that provider (never the microphone's sound), and each reply costs what the
-provider charges. The same section works in `esphome-satellite` and in `livekit-agent` (with `brain = "core"`).
+Off unless chosen. With a `[hosted_voice]` section, replies are spoken by ElevenLabs, OpenAI or Gemini; the text of the
+reply is sent to that provider (never the microphone's sound), and each reply costs what the provider charges. The same
+section works in `esphome-satellite` and in `livekit-agent` (with `engine = "core"` and `brain = "core"`).
 
 ```toml
 [hosted_voice]
@@ -123,19 +123,21 @@ provider = "elevenlabs"        # or "openai", "gemini"
 # timeout_s = 5.0              # longest wait for audio before the local voice says it instead
 ```
 
-The local `[tts]` voice is still needed, and says most things that are about your household. A reply is handed to the hosted
-voice only when everything it was made from is known to be public: what you said this turn, the time, a sum, the weather,
-setting a timer, an announcement, and the game of questions. The local voice says the rest: lists, reminders, what is
-remembered about you, home devices and their state, web and MCP results, programs, private and off-the-record turns and
-guests. A conversation that has held one of those stays in the local voice for the model's replies, and once something is
-remembered about somebody, the model's replies to them usually do too. Timers and alarms without a name set by a grown-up
-the household knows, and household announcements, use the hosted voice when the core marks them; so does nothing else that
-rings. This program's own short lines ("Yes?") are local. It takes over when the service fails or is slow, for a minute before the service is tried again; if
-that happens partway through a sentence, the local voice says that part again from its start. A core that does not mark
-replies (an older one) gets the local voice for everything.
+**With a local `[tts]` voice too**, the hosted voice says everything except what stays home: what you asked to keep at
+home ("keep this at home") and the rest of that conversation, replies made from private context, and timers, alarms and
+reminders set that way. The local voice says those. It also takes over when the service fails or is slow, for a minute
+before the service is tried again; if that happens partway through a sentence, the local voice says that part again from
+its start.
 
-**The household decides** with the policy `hosted_voice` on the core. Built in, it answers as `hosted_allowed` does; on
-the admin page it is "May an online voice say this", where it can be set to never, or to conversation only.
+**Without `[tts]`** (leave the section out) the hosted voice says everything, and no speech server is needed at home. What
+was to stay home is still answered, by the hosted voice, which says once that this reply could not be kept at home. When
+the service fails there is then no voice.
+
+**What goes out** is therefore most of what the assistant says, including what it remembers about the household, lists,
+reminders, what other people said, and replies on "just for me" and off-the-record turns, for guests and for children.
+
+**The household decides** with the policy `hosted_voice` on the core, which can mark more to stay home. Built in, it
+says yes; on the admin page it is "May an online voice say this", where it can be set to never, or to conversation only.
 
 **The speaking style** is `narration` unless set. Change it with `style` in this section, on each program that speaks:
 `style = "warm"`, `style = "none"` (no instruction), or your own words, such as `style = "calm and brief"`. ElevenLabs

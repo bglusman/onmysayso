@@ -281,7 +281,7 @@ class AnnounceHost(Protocol):
         """(device, room) of the satellites that only these people have an account on."""
         ...
 
-    def queue_to(self, device_id: str, conn: Any, room: str, text: str, *, carried: bool) -> Callable[[float], bool | None]:
+    def queue_to(self, device_id: str, conn: Any, room: str, text: str) -> Callable[[float], bool | None]:
         """Send it there. What is returned waits up to so many seconds and says whether it has begun to play; None: it was dropped."""
         ...
 
@@ -416,7 +416,7 @@ def run_announce(args: Mapping[str, Any], host: AnnounceHost) -> SkillResult:
             question = ReadBack(f"I'd say in {_join_words(rooms)}: \"{spoken}\" Shall I?")
             question.agreed = {"agreed": _Agreed(spoken=spoken, rooms=tuple(rooms)), "sender": _KnownSender(sender or "")}
             return SkillResult(SkillStatus.FAILED, question, reason=READ_BACK)
-    sent = [(room, host.queue_to(dev, clients[dev, room], room, spoken, carried=bool(agreed.get("spoken")))) for (dev, room), out in judged.items() if out.allow]
+    sent = [(room, host.queue_to(dev, clients[dev, room], room, spoken)) for (dev, room), out in judged.items() if out.allow]
     if sent:
         host.record(host.rate_key)
     until = time.monotonic() + BEGAN_WAIT_S

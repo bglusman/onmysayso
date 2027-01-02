@@ -52,27 +52,26 @@ async def closing_stream(chunks: AsyncIterator[bytes]) -> AsyncIterator[AsyncIte
             await aclose()
 
 
-class HostedVoiceLine(str):
-    """A line from outside a turn (``notify``) that the household core marked ``hosted_voice``. Any other text made
-    from it, such as a shorter phrase put in its place, is an ordinary string and so stays with the local voice."""
+class KeptHomeLine(str):
+    """Words from the household core that stay home (``stays_home``): a voice at home says them where there is one. Any
+    other text is an ordinary string and is said by whatever voice the household chose."""
 
 
 class VoicePermit:
-    """Whether one turn's reply may be spoken by a hosted voice. It starts at no, is yes only while every piece of the
-    reply came marked so by the household core, and once no stays no. A brain that never says anything leaves it no."""
+    """Where one reply may be spoken. Anywhere, until a piece comes marked by the household core as staying home; then
+    at home for the rest of the reply."""
 
-    def __init__(self) -> None:
-        self._marked: bool | None = None
+    def __init__(self, *, stays_home: bool = False) -> None:
+        self.stays_home = stays_home
+        self._told = False
 
-    def note(self, shareable: bool) -> None:
-        self._marked = shareable and self._marked is not False
+    def note(self, stays_home: bool) -> None:
+        self.stays_home = self.stays_home or stays_home
 
-    def forbid(self) -> None:
-        self._marked = False
-
-    @property
-    def shareable(self) -> bool:
-        return self._marked is True
+    def claim_notice(self) -> bool:
+        """True once per reply: for saying that it could not be kept at home."""
+        told, self._told = self._told, True
+        return not told
 
 
 @dataclass(frozen=True)

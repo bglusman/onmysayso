@@ -20,7 +20,7 @@ from onmysayso_client.people import (
     voice_ceiling,
 )
 from onmysayso_voice.transport.raw_audio import RECORDING_KEYS, RecordingSettings, recording_settings
-from onmysayso_client.settings import ConfigError, CoreConfig, Endpoint, HostedVoiceConfig, hosted_voice_section, core_section, endpoint, flag, number, on_house_network
+from onmysayso_client.settings import ConfigError, CoreConfig, Endpoint, HostedVoiceConfig, hosted_voice_section, core_section, endpoint, local_voice, flag, number, on_house_network
 from onmysayso_voice.speakerid.embedders import vendor_dir
 from onmysayso_voice.speakerid.policy import Role, Tier
 from onmysayso_client.playback import PlaybackSettings, playback_settings
@@ -61,7 +61,7 @@ class Config:
     core: CoreConfig
     stt: Endpoint
     stt_language: str
-    tts: Endpoint
+    tts: Endpoint | None  # None: no speech server at home, only the hosted voice
     tts_voice: str | None
     tts_sample_rate: int
     listen_s: float
@@ -82,7 +82,7 @@ class Config:
     playback: PlaybackSettings = field(default_factory=PlaybackSettings)
     unknown_ceiling: Tier = Tier.RESTRICTED  # with [people]: what an unclear or unknown voice may do
     phrases: tuple[str, ...] = DEFAULT_PHRASES
-    hosted_voice: HostedVoiceConfig | None = None  # a hosted voice for replies that may leave the house; None: never
+    hosted_voice: HostedVoiceConfig | None = None  # a hosted voice, for what need not stay home; None: never
 
     def speakers(self, roles: Mapping[str, Role] | None = None,
                  introduced: Mapping[str, str] | None = None) -> list[Speaker]:
@@ -157,7 +157,7 @@ def parse_config(raw: dict[str, Any]) -> Config:
     if core is None and "core" not in raw:
         errors.append("[core] is required")
     hosted_voice = hosted_voice_section(raw, errors)
-    stt, tts = endpoint(t, "stt", errors), endpoint(t, "tts", errors)
+    stt, tts = endpoint(t, "stt", errors), local_voice(t, hosted_voice, errors)
     port = number(dev, "port", "[device] port", 6053, int, errors, positive=True)
     audio_port = number(dev, "audio_port", "[device] audio_port", 0, int, errors, minimum=0)
     rate = number(t["tts"], "sample_rate", "[tts] sample_rate", 24000, int, errors, positive=True)

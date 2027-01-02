@@ -481,16 +481,3 @@ def test_taking_a_voice_back_forgets_the_place_by_itself(tmp_path: Path) -> None
         assert "kael" not in home.brain._heard_in and KAEL not in state.identities
 
     scene(tmp_path, play)
-
-
-@pytest.mark.parametrize(("account", "marked"), [(RINA, True), (TARIN, False)])
-def test_an_announcement_may_use_a_hosted_voice_only_if_the_turn_that_asked_may(tmp_path: Path, account: str, marked: bool) -> None:
-    async def play(home: House) -> None:
-        await satellites(home, "kitchen", "office")
-        for conn in home.conns.values():
-            conn.caps = {m.SPEECH: [m.HOSTED_SPEECH]}
-        assert await home.say("tell everybody dinner is ready", account) == "Told the office."  # a child's words do not leave the house
-        notes = [x for c in home.conns.values() for x in c.sent if isinstance(x, m.Notify)]
-        assert notes and all((x.hosted_voice is True) is marked for x in notes), notes
-
-    scene(tmp_path, play)

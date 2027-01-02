@@ -51,6 +51,8 @@ def rms(frame: rtc.AudioFrame) -> float:
 
 
 async def synth(cfg: Config, text: str) -> list[rtc.AudioFrame]:
+    if cfg.tts is None:
+        raise SystemExit("the room probe needs [tts]: it does not use a hosted voice")
     tts = WyomingTTS(cfg.tts.host, cfg.tts.port, voice=cfg.tts_voice, sample_rate=cfg.tts_sample_rate)
     return [ev.frame async for ev in tts.synthesize(text)]
 

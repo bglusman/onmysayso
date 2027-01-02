@@ -323,8 +323,6 @@ class Agent:
             # Dated: "I set the light to 10 percent" from this morning was taken for how it is now.
             parts.append("Possibly relevant from earlier conversations, true when said and maybe not now: " + " | ".join(
                 f"({now_in_zone(tz, h.ts).strftime('%A %B %-d, %-I:%M %p')}) {h.text[:200]}" for h in hits))
-        if prof or items or hits:
-            t.household_words = True  # the prompt held something kept about this household
         return "\n\n".join(parts)
 
     def run(self, command: str, private: bool, t: Any, no_store: bool = False,

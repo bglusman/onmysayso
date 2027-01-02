@@ -182,7 +182,7 @@ def _fake_host(**overrides: Any) -> Any:
         def known_connected_rooms(self) -> frozenset[str]:
             return known_conn
 
-        def queue_to(self, device_id: str, conn: Any, room: str, text: str, *, carried: bool) -> Callable[[float], bool]:
+        def queue_to(self, device_id: str, conn: Any, room: str, text: str) -> Callable[[float], bool]:
             sent.append((device_id, conn, room, text))
             return lambda _timeout: room not in busy_rooms
 
@@ -414,8 +414,8 @@ def test_scene_three_rooms_busy_gone_child_and_two_at_once(tmp_path: Path) -> No
                 clients=[c[:3] for c in sched.connected_voice_clients()], asking_device_id="d-k",
                 known_connected=sched.known_rooms(),
             )
-            host.queue_to = lambda dev_id, conn, room, text, carried: sched.queue_room_announcement(
-                dev_id, conn, room, text, asker_device_id="d-k", asker_owner="rina", hosted_voice=False,
+            host.queue_to = lambda dev_id, conn, room, text: sched.queue_room_announcement(
+                dev_id, conn, room, text, asker_device_id="d-k", asker_owner="rina", stays_home=False,
             )
             # Two announcements at once.
             r1 = await asyncio.to_thread(run_announce, {"target_scope": "all", "message": "dinner is ready"}, host)
@@ -456,8 +456,8 @@ def test_announcement_expires_after_two_minutes_and_tells_asker(tmp_path: Path) 
             await sched.register_connection("d-o", office, owner=lambda: "kael", room="office")
             await sched.register_connection("d-s", study, owner=lambda: "bram", room="study")
 
-            sched.queue_room_announcement("d-o", office, "office", "Rina says: one.", asker_device_id="d-k", asker_owner="rina", hosted_voice=False, expires_after_s=ANNOUNCE_TTL_S)
-            sched.queue_room_announcement("d-s", study, "study", "Rina says: two.", asker_device_id="d-k", asker_owner="rina", hosted_voice=False, expires_after_s=ANNOUNCE_TTL_S)
+            sched.queue_room_announcement("d-o", office, "office", "Rina says: one.", asker_device_id="d-k", asker_owner="rina", stays_home=False, expires_after_s=ANNOUNCE_TTL_S)
+            sched.queue_room_announcement("d-s", study, "study", "Rina says: two.", asker_device_id="d-k", asker_owner="rina", stays_home=False, expires_after_s=ANNOUNCE_TTL_S)
             await asyncio.sleep(0.05)
 
             # Just under 2 minutes (120.0s): office still receives it.
@@ -1347,7 +1347,7 @@ def test_where_somebody_is_can_be_said_in_the_usual_words(answer: str) -> None:
 def test_the_answer_tells_a_refusal_from_a_wait_and_names_who_is_beside_the_asker() -> None:
     host, sent, _, _ = _house()
     host.heard["bram"] = ("d-kitchen", "kitchen")
-    host.queue_to = lambda _dev, _conn, room, _text, carried: lambda _timeout: None if room == "office" else True
+    host.queue_to = lambda _dev, _conn, room, _text: lambda _timeout: None if room == "office" else True
     res = run_announce({"target_scope": "multi", "target": "person:kael|person:bram|room:den", "message": "lunch"}, host)
     assert res.value == "Told the den. It couldn't be played in the office. Bram is here with you."
     assert run_announce({"target_scope": "person", "target": "kael", "message": "lunch"}, host).status is SkillStatus.FAILED

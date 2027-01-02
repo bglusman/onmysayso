@@ -62,10 +62,10 @@ def models_list(ctx: Context, args: dict[str, Any]) -> dict[str, Any]:
             sat = satellite_config(tomllib.loads(source))
         except ValueError:
             continue
-        speech.append({"satellite": device_id, "name": satellite_name(draft.labels, device_id), "hearing": f"{sat.stt.host}:{sat.stt.port}", "speaking": f"{sat.tts.host}:{sat.tts.port}"})
+        speech.append({"satellite": device_id, "name": satellite_name(draft.labels, device_id), "hearing": f"{sat.stt.host}:{sat.stt.port}", "speaking": f"{sat.tts.host}:{sat.tts.port}" if sat.tts else ""})
     unseen = unseen_satellites(raw, draft.satellites, draft.labels)
     for name, title, what, key in (("hearing", "Speech to text", "Turns what it hears into words.", "hearing"), ("speaking", "Voice", "Says the answers aloud.", "speaking")):
-        places = sorted({s[key] for s in speech})
+        places = sorted({s[key] for s in speech if s[key]})
         if places:
             entry = slot(name, title, what, on=True, address=", ".join(places), model="", key_name="", outside=any(not at_home(f"tcp://{p}") for p in places))
             if unseen:

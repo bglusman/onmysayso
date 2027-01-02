@@ -1,9 +1,9 @@
 """Hosted voices (ElevenLabs, OpenAI, Gemini), and the voice a room satellite or a call speaks with when one is chosen.
 
 What goes to the provider is the text of a reply, never the microphone's audio. ``SpokenVoice`` is a ``Synthesizer``
-whose ``synthesize_pcm`` is the local voice, always: a hosted voice is used only by ``synthesize_shareable``, which the
-voice core calls for text the household core has said may leave the house. The hosted service failing or being slow
-means the local voice says it instead. Nothing said and no key is ever logged.
+whose ``synthesize_pcm`` is the hosted voice, with the local one (if the household has one) taking over when the service
+fails or is slow. ``synthesize_at_home`` is the local voice, or None without one: the voice core uses it for what the
+household core says stays home. Nothing said and no key is ever logged.
 """
 
 from __future__ import annotations
@@ -117,42 +117,46 @@ _END = object()
 
 
 class SpokenVoice:
-    """A local ``Synthesizer`` with a hosted one beside it. Both give mono 16-bit PCM at the local voice's rate."""
+    """A hosted voice, with a local ``Synthesizer`` beside it where there is one. Mono 16-bit PCM at the local voice's
+    rate, or at ``sample_rate`` without one."""
 
-    def __init__(self, local: Any, provider: str, key: str, *, voice: str | None = None, style: str | None = None,
-                 model: str | None = None, timeout_s: float = 5.0,
+    def __init__(self, local: Any | None, provider: str, key: str, *, voice: str | None = None, style: str | None = None,
+                 model: str | None = None, timeout_s: float = 5.0, sample_rate: int = 24000,
                  opener: Callable[..., Any] | None = None, clock: Callable[[], float] = time.monotonic) -> None:
         if provider not in HOSTED_TTS:
             raise ValueError(f"unknown hosted voice {provider!r}; choose from {list(HOSTED_TTS)}")
         self._local, self.provider, self._timeout_s, self._clock = local, provider, timeout_s, clock
+        self._out_rate = sample_rate
         self._rate, self._synth = make_hosted_tts(provider, voice, style, model, opener=opener or no_redirect_opener, key=key,
                                                   timeout=timeout_s)
         self._down_until = 0.0
+        # None: there is no voice at home, and the voice core says so once when a reply was to stay there.
+        self.synthesize_at_home: Callable[[str], AsyncIterator[bytes]] | None = None if local is None else local.synthesize_pcm
 
     def __repr__(self) -> str:
         return f"SpokenVoice({self.provider})"
 
     @property
     def sample_rate(self) -> int:
-        return self._local.sample_rate
+        return self._out_rate if self._local is None else self._local.sample_rate
 
-    def synthesize_pcm(self, text: str) -> AsyncIterator[bytes]:
-        """The local voice. The default on purpose: whoever does not ask for the hosted voice does not get it."""
-        return self._local.synthesize_pcm(text)
-
-    async def synthesize_shareable(self, text: str) -> AsyncIterator[bytes]:
-        """``text``, which may leave the house, in the hosted voice; in the local voice when that fails or is too slow.
-        If it fails after part was played, the local voice says ``text`` from its start: a repeat, not a loss."""
-        if self._clock() >= self._down_until:
+    async def synthesize_pcm(self, text: str) -> AsyncIterator[bytes]:
+        """``text`` in the hosted voice; in the local voice when that fails or is too slow. If it fails after part was
+        played, the local voice says ``text`` from its start: a repeat, not a loss. With no local voice the failure is
+        raised, and the next reply tries again."""
+        if self._local is None or self._clock() >= self._down_until:
             try:
                 async with closing_stream(self._hosted(text)) as chunks:
                     async for chunk in chunks:
                         yield chunk
                 return
-            except Exception as e:  # noqa: BLE001 - whatever the service did, the reply is still said
+            except Exception as e:
                 self._down_until = self._clock() + RETRY_AFTER_S
                 status = f" {e.code}" if isinstance(e, urllib.error.HTTPError) else ""  # never the message: it may quote the words
-                log.warning("hosted voice %s failed (%s%s): using the local voice", self.provider, type(e).__name__, status)
+                log.warning("hosted voice %s failed (%s%s)%s", self.provider, type(e).__name__, status,
+                            "" if self._local is None else ": using the local voice")
+                if self._local is None:
+                    raise
         async with closing_stream(self._local.synthesize_pcm(text)) as chunks:
             async for chunk in chunks:
                 yield chunk
