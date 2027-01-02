@@ -729,7 +729,7 @@ def _reminder_turn(call: FormTurnCall) -> FormTurnOutcome | None:
             return _reminder_turn(replace(call, text=again, open_only=call.store.peek(call.ctx.key) is not None))
     if (resumed := _resume_open("reminders", call, text, now, tz, people)) is not None or call.open_only:
         return resumed
-    if (asked_to := _REMIND_RE.search(text)) and (HELD_BACK_RE.search(text) or ASKED_AFTER_RE.search(text, asked_to.end())):
+    if (asked_to := _REMIND_RE.search(text)) and (HELD_BACK_RE.search(text) or ASKED_AFTER_RE.search(text[asked_to.end():])):
         return HandOn("negated" if HELD_BACK_RE.search(text) else "question")  # neither done, nor kept as the reminder's words
     if _REMIND_RE.search(text) and (back := _run_back("reminders", call, text, now, tz)) is not None:
         return back
