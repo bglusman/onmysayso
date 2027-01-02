@@ -32,7 +32,7 @@ from urllib.parse import urlsplit
 from pathlib import Path
 from typing import Any
 
-from onmysayso_memory.memory import Event, LogMemory, MemoryPolicy, Viewer
+from onmysayso_memory.memory import Event, LogMemory, MemoryPolicy, Viewer, most_restrictive
 from onmysayso_memory.people import PersonId, Roster, load_people_config
 from onmysayso_memory.seed import SeedConfig, SeedReport, apply_seed_to_registry, device_room_map, load_seed_file
 from onmysayso_memory.zones import TurnContext, ZoneRegistry, load_zones_config
@@ -553,7 +553,7 @@ class _ConnState:
     asked_to_forget: tuple[_HistoryKey, Asked] | None = None  # by the last turn, and answered by the next one or not at all
     asked_to_change: tuple[_HistoryKey, AskedChange] | None = None  # the same, for a tool of an MCP server
     pending_offer: ConfirmOffer | None = None
-    asked_if_for_me: tuple[_HistoryKey, str, float] | None = None  # (key, original_sentence, expires_at) after "Was that for me?"
+    asked_if_for_me: tuple[_HistoryKey, str, float, str] | None = None  # (key, original_sentence, expires_at, its mode) after "Was that for me?"
     identities: dict[str, int] = field(default_factory=dict)
     active_program_keys: set[str] = field(default_factory=set)
     game_accounts: set[str] = field(default_factory=set)
@@ -3179,6 +3179,10 @@ class HouseholdBrain:
         if (refusal := self.refuse_connect(device)) is not None:
             yield refusal
             return
+        # A "yes" to "Was that for me?" brings back the sentence before it, so also how private that was to be. Before anything
+        # is decided from the mode: a "yes" that turns out to answer something else is only treated more carefully.
+        if (asked := state.asked_if_for_me) is not None and time.monotonic() < asked[2] and read_answer(text) == "yes":
+            mode = most_restrictive(mode, asked[3])
         if rec is not None and rec.gateway:
             assert state.gateway is not None
             if not state.gateway.has_turn(turn_id):
@@ -4021,7 +4025,7 @@ class HouseholdBrain:
             state.pending_offer = ConfirmOffer(reason, tool, call, question, confirm_key, time.monotonic() + ANSWER_S, decision,
                                                asked_between_two=voice is not None and voice.why == "between_two")
         if turn_log.route.get("via") == "unsure_wake" and reply_text == UNSURE_WAKE_QUESTION and history_key is not None:
-            state.asked_if_for_me = (history_key, text, time.monotonic() + OPEN_FORM_TTL_S)
+            state.asked_if_for_me = (history_key, text, time.monotonic() + OPEN_FORM_TTL_S, decision.mode)
         completed = HistoryTurn(
             user_text=text,
             reply_text=kept(reply_text),
