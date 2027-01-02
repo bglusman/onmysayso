@@ -97,6 +97,9 @@ target_max_words = 40
 detail_max_words = 75
 stream_first_sentence = true          # start speaking before the whole answer is written
 
+[keys]
+talk = "space"                        # does what a room speaker's button does (or one letter, digit or sign; not m, s or q)
+
 # [recording]                          # whole-call debug recording. Off unless set.
 # enabled = true
 # consent = true                       # the people who can be heard here have agreed; needed in any kind of room

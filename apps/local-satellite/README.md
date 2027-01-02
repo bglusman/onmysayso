@@ -23,7 +23,7 @@ machine. It is not written, transcribed or sent. A wake hands over the phrase it
 seconds when you were talking straight into it. The detector is sometimes wrong, and then that much and the sentence after it go to
 your speech-to-text server, which drops them when they do not start with the phrase. After a wake, what is said goes to that server until
 the conversation window closes (20 seconds after the last answer, and at most five minutes without the phrase). The state line always
-says which of the two it is, a quiet tone marks a wake, and mute closes the microphone itself, so the system's microphone
+says which of the two it is, a quiet tone marks a wake (the talk key, below, opens it too), and mute closes the microphone itself, so the system's microphone
 light goes out. After a mute the phrase is needed again. When a timer goes off it listens for ten seconds without the phrase, for "stop".
 
 The two other settings hear more: `"transcript"` sends everything said to the speech-to-text server (and requires `allow_pre_wake_transcription = true` in `[listening]`), and `"off"` also answers it.
@@ -87,8 +87,19 @@ On Linux first: `sudo apt install libportaudio2 bzip2`.
    allow the terminal in System Settings, Privacy & Security, Microphone. Without permission macOS delivers silence, and the state
    line says so.
 
-Say "Librarian, what time is it?". Keys: `m` mute, `s` stop talking, `q` quit; from another terminal, `kill -USR1 <pid>` toggles mute.
+Say "Librarian, what time is it?". Keys: space talk, `m` mute, `s` stop talking, `q` quit; from another terminal, `kill -USR1 <pid>` toggles mute.
 It runs only while you run it: nothing is installed.
+
+**The talk key** does what the button on a room speaker does. Press it and talk: no wake word is needed, a short tone says it
+listens, and it stops listening when nothing is said for `idle_s` seconds. Press it again while it listens, thinks or talks to end
+that: what you were saying is dropped and an answer still to come is not spoken (what the request already did stays done; a timer
+still counts). `s` only stops what is being said and leaves the conversation open. The key says nothing about who you are: the same
+room, account, voice check and permissions apply as after the wake word. It never unmutes, and does nothing during a call. Change
+it with `[keys] talk`. It is a switch, not hold-to-talk: a terminal does not report a key being let go.
+
+The key works only while the satellite's terminal window has the keyboard. A key that works from any application (not built) would
+need a macOS event listener, which asks for the Input Monitoring or Accessibility permission, or a system hot key registered by a
+Mac application with its own event loop.
 
 **Calls come first (macOS 14.2 or later).** Apps share a microphone, so this does not take it from a call. While any other app is using
 a microphone, the satellite closes its own and stops talking; the state line says `ON A CALL` and names the app. It comes back about five seconds after

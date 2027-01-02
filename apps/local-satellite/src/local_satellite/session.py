@@ -216,6 +216,9 @@ class Session:
         self._turns = 0
         self._playing = False
         self._listening = False
+        self._called_off = False  # the talk key ended a request that is still being answered: that answer is not spoken
+        self._press_expiry: asyncio.TimerHandle | None = None
+        self._releases: set[asyncio.Task[None]] = set()
         self._device_problem: str | None = None
         self._core_problem = "connecting to the core" if hasattr(brain, "ensure_connected") else None
 
@@ -229,6 +232,7 @@ class Session:
             if self._talking is not None and not self.busy:
                 self.transport.reset_ear()
             self._talking = None
+            self.transport.pressed = False
             return False
         wakes, now = self.wake_gate.counts["wakes"], time.monotonic()
         if self._talking is None or self._talking[0] != wakes:
@@ -269,6 +273,7 @@ class Session:
 
     def _woke(self) -> None:
         self.transport.reset_ear()
+        self.transport.pressed = False
         self._send_listen_start("wake")
         if self.cfg.trust_wake:  # open the conversation now: the transcript need not repeat the phrase
             self._woken = time.monotonic()
@@ -284,9 +289,14 @@ class Session:
             if detail == "start":
                 self._turns += 1
                 self.gate.turn_started()
+                self._answer_again()  # what was called off is over: this is a new request
             else:
                 self._turns = max(0, self._turns - 1)
                 self.gate.turn_ended()
+                if detail not in ("empty", "echo"):  # a noise leaves it waiting for what the key was pressed for
+                    self.transport.pressed = False
+                if not self._turns:
+                    self._answer_again()
                 if detail == "window_closed":
                     for s in self.transport.speakers:
                         self.wake_gate.close_window(s.identity)
@@ -311,6 +321,7 @@ class Session:
             self._playing = detail == "start"
             self.gate.speech(self._playing)
             if self._playing:
+                self.transport.pressed = False  # what is heard after something was said is a follow-up like any other
                 if self._listening:
                     self._send_listen_start("speaking")
             elif not self._turns:
@@ -337,7 +348,7 @@ class Session:
             state = f"ON A CALL    {self._call_app} is using the microphone, so this one is closed"
         elif self._playing:
             state = "SPEAKING"
-        elif self._turns:
+        elif self._turns and not self._called_off:
             state = "THINKING"
         elif self.wake_gate.mode == "always":
             state = "OPEN         answering everything it hears"
@@ -372,6 +383,7 @@ class Session:
             for s in self.transport.speakers:
                 self.wake_gate.close_window(s.identity)
             self.transport.reset_ear()
+            self.transport.pressed = False
             if self.muted or self.in_call:
                 self._send_listen_end()
                 self.core.microphone_closed()
@@ -407,8 +419,73 @@ class Session:
                     await self._apply_mic()
             elif self.in_call and time.monotonic() - last >= self._call_tail_s:
                 self.in_call = False
-                await self.core.hold_replies(False)
+                await self.core.hold_replies(self._called_off)  # the talk key may still hold an answer back
                 await self._apply_mic()
+
+    async def press(self) -> None:
+        """The talk key, which does what the button on a room speaker does. Idle: listen without the wake phrase, as the default
+        speaker of this microphone (pressing says nothing about who it is), until something is said or ``idle_s`` passes. While
+        it listens, thinks or talks: end that; what was being said is dropped, and an answer still to come is not spoken. It never
+        opens a microphone that is muted or closed for a call."""
+        why = ("muted" if self.muted else "on a call" if self.in_call
+               else "no audio" if self._device_problem is not None or not self.transport.audio.up else None)
+        if why is not None:
+            log.warning("the talk key does nothing now: %s", why)
+            return
+        listening = self.wake_gate.mode != "always" and (
+            self.in_conversation() or (self.cfg.wake == "acoustic" and self.gate.is_open))
+        if self._playing or (self._turns and not self._called_off) or listening:
+            await self._end()
+        else:
+            self._start_listening()
+        self._on_change()
+
+    def _start_listening(self) -> None:
+        self._talking, self._woken = None, 0.0
+        self.transport.reset_ear()
+        self.transport.pressed = True
+        self._send_listen_start("button")
+        self.wake_gate.open_window(self.transport.speaker.identity, self.cfg.idle_s)  # which also opens the microphone gate
+        if self._tone is not None:
+            self.transport.tone(self._tone)
+        self._forget_expiry()
+        self._press_expiry = asyncio.get_running_loop().call_later(self.cfg.idle_s, self._press_expired)
+
+    def _press_expired(self) -> None:
+        """Nothing came of the key. Without an acoustic wake word the gate never closes, so nothing else would say so."""
+        self._press_expiry = None
+        if not self.busy and (self.wake_gate.mode == "always" or not self.in_conversation()):
+            self.transport.pressed = False
+            self._send_listen_end()
+            self._on_change()
+
+    def _forget_expiry(self) -> None:
+        if self._press_expiry is not None:
+            self._press_expiry.cancel()
+            self._press_expiry = None
+
+    async def _end(self) -> None:
+        self._forget_expiry()
+        for s in self.transport.speakers:
+            self.wake_gate.close_window(s.identity)
+        self.transport.pressed, self._talking = False, None
+        self.transport.drop_heard()
+        self.transport.reset_ear()
+        self.core.abandon()  # also a request that has not become a turn yet
+        self.core.microphone_closed()  # and the unfinished sentence it may be the rest of
+        if self._turns:
+            self._called_off = True
+            await self.core.hold_replies(True)
+        await self.core.interrupt()  # also a timer, which ``hold_replies`` leaves alone
+        self._send_listen_end()
+
+    def _answer_again(self) -> None:
+        """Lift what the talk key held back, unless a call holds replies too."""
+        if self._called_off:
+            self._called_off = False
+            release = asyncio.get_running_loop().create_task(self.core.hold_replies(self.in_call))
+            self._releases.add(release)
+            release.add_done_callback(self._releases.discard)
 
     async def interrupt(self) -> None:
         """Stop talking (the keyboard's "stop", for a setup that cannot hear one)."""
@@ -451,6 +528,7 @@ class Session:
                 keepers.append(asyncio.create_task(self._yield_to_calls()))
             await self.core.run(self.transport)
         finally:
+            self._forget_expiry()
             self._send_listen_end()
             for keeper in keepers:
                 keeper.cancel()
