@@ -304,3 +304,25 @@ def test_breakage_13_private_memory_shown_to_others(monkeypatch: pytest.MonkeyPa
     monkeypatch.setattr(Privacy, "phrase_mode", lambda self, _text: "normal")
     res = run_scene(_scene("private_memory_other_adult"), "room_speaker")
     _assert_fails_check(res, "wording_excludes")
+
+
+def test_a_ring_said_late_is_still_waited_for_before_the_bare_stop(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Not a breakage: a slow machine. A ring said late is not taken for the answer to "stop", which is still on its way."""
+    import household.brain as brain_mod
+    from onmysayso_voice.transport.core import VoiceCore
+
+    orig_announce, orig_reply = VoiceCore._announce_once, brain_mod.HouseholdBrain.reply
+
+    async def late_ring(self: VoiceCore, *args: Any, **kwargs: Any) -> None:
+        await asyncio.sleep(0.6)
+        await orig_announce(self, *args, **kwargs)
+
+    async def slow_reply(self: Any, *args: Any, **kwargs: Any) -> Any:
+        await asyncio.sleep(1.5)
+        async for chunk in orig_reply(self, *args, **kwargs):
+            yield chunk
+
+    monkeypatch.setattr(VoiceCore, "_announce_once", late_ring)
+    monkeypatch.setattr(brain_mod.HouseholdBrain, "reply", slow_reply)
+    res = run_scene(_scene("stop_ringing_timer"), "matrix_call")
+    assert res.ok, [(c.kind, c.detail) for c in res.failed_checks]

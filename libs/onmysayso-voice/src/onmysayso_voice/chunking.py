@@ -9,29 +9,40 @@ _CLAUSE_END = re.compile(r"[.!?;:,\n]")
 ABBREV_END = re.compile(r"(?:^|\s)(?:e\.g|i\.e|mr|mrs|ms|dr|prof|vs|st|[a-z](?:\.[a-z])+)\.$", re.IGNORECASE)
 
 
-def clause_chunks(tokens: Iterable[str], min_chars: int = 12, first_min_chars: int = 5) -> Iterator[str]:
-    """Group a token stream into speakable clauses for TTS.
+class Clauses:
+    """Speakable clauses of a reply that arrives in pieces: ``feed`` each one, then ``rest``.
 
-    Emit when the buffer ends in punctuation (.,;:!?) or newline and holds at least ``min_chars`` characters
-    (``first_min_chars`` for the very first chunk, to cut TTFA). Decimal points ("3.5") and ellipsis-like
-    runs are not boundaries until followed by whitespace. The remainder is flushed at the end.
-    """
-    buf = ""
-    first = True
-    for tok in tokens:
-        buf += tok
+    A clause is ready when the buffer ends in punctuation (.,;:!?) or newline and holds at least ``min_chars`` characters
+    (``first_min_chars`` for the very first one, to cut TTFA). Decimal points ("3.5") and ellipsis-like runs are not
+    boundaries until followed by whitespace."""
+
+    def __init__(self, min_chars: int = 12, first_min_chars: int = 5) -> None:
+        self._min, self._first_min = min_chars, first_min_chars
+        self._buf, self._first = "", True
+
+    def feed(self, token: str) -> list[str]:
+        self._buf += token
+        out: list[str] = []
         while True:
-            need = first_min_chars if first else min_chars
-            cut = _find_cut(buf, need)
+            cut = _find_cut(self._buf, self._first_min if self._first else self._min)
             if cut is None:
-                break
-            chunk, buf = buf[:cut].strip(), buf[cut:]
+                return out
+            chunk, self._buf = self._buf[:cut].strip(), self._buf[cut:]
             if chunk:
-                first = False
-                yield chunk
-    tail = buf.strip()
-    if tail:
-        yield tail
+                self._first = False
+                out.append(chunk)
+
+    def rest(self) -> list[str]:
+        tail, self._buf = self._buf.strip(), ""
+        return [tail] if tail else []
+
+
+def clause_chunks(tokens: Iterable[str], min_chars: int = 12, first_min_chars: int = 5) -> Iterator[str]:
+    """Group a token stream into speakable clauses for TTS (see ``Clauses``); the remainder is flushed at the end."""
+    clauses = Clauses(min_chars, first_min_chars)
+    for tok in tokens:
+        yield from clauses.feed(tok)
+    yield from clauses.rest()
 
 
 def _find_cut(buf: str, need: int) -> int | None:

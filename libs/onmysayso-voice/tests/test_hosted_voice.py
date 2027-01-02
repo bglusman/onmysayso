@@ -16,6 +16,7 @@ import numpy as np
 import pytest
 
 from onmysayso_voice.hosted_tts import SpokenVoice, no_redirect_opener
+from onmysayso_voice.speakerid.access import Cap
 from onmysayso_voice.transport import VoiceCore
 from onmysayso_voice.transport.fake import FakeTransport, StubSynthesizer, StubTranscriber
 from onmysayso_voice.transport.types import KeptHomeLine, VoicePermit
@@ -323,3 +324,18 @@ def test_the_brain_hears_of_a_hosted_voice_only_when_there_is_one(hosted: bool) 
     local = Aloud()
     VoiceCore(transcriber=StubTranscriber(), synthesizer=voice(Service(), local) if hosted else local, brain=Brain([]))
     assert told == ([True] if hosted else [])
+
+
+@pytest.mark.parametrize("kept", [True, False])
+def test_what_was_talked_over_and_is_told_later_keeps_its_place(kept: bool) -> None:
+    t, core, local, service = call(Marked([("All is well.", False)]))
+    core._untold[ADULT.identity] = [("The result came.", Cap.NONE, core._clock() + 60, kept)]
+    hear(t, core, lambda _n: local.said if kept else service.asked)
+    used, unused = (local.said, service.asked) if kept else (service.asked, local.said)
+    assert " ".join(used) == "The result came. All is well." and unused == []
+
+
+def test_with_no_local_voice_going_on_does_not_say_the_notice_again() -> None:
+    t, core, _local, service = call(Marked([(LONG, True)]), ("tell me", "go on"), at_home=False, reply_target_words=40)
+    hear(t, core, lambda n: len(service.asked) >= n, times=2)
+    assert " ".join(service.asked).count("couldn't keep this reply at home") == 1

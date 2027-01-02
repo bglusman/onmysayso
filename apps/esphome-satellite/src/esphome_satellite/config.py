@@ -20,7 +20,8 @@ from onmysayso_client.people import (
     voice_ceiling,
 )
 from onmysayso_voice.transport.raw_audio import RECORDING_KEYS, RecordingSettings, recording_settings
-from onmysayso_client.settings import ConfigError, CoreConfig, Endpoint, HostedVoiceConfig, hosted_voice_section, core_section, endpoint, local_voice, flag, number, on_house_network
+from onmysayso_client.settings import ConfigError, CoreConfig, Endpoint, HostedVoiceConfig, core_section, flag, hosted_voice_section, local_voice, number, on_house_network
+from onmysayso_client.settings import STT_KEYS, TTS_KEYS, stt_settings
 from onmysayso_voice.speakerid.embedders import vendor_dir
 from onmysayso_voice.speakerid.policy import Role, Tier
 from onmysayso_client.playback import PlaybackSettings, playback_settings
@@ -38,8 +39,8 @@ _KEYS = {
     "recording": set(RECORDING_KEYS),
     "core": None,  # checked by ``core_section``
     "hosted_voice": None,  # checked by ``hosted_voice_section``
-    "stt": {"host", "port", "language"},
-    "tts": {"host", "port", "voice", "sample_rate"},
+    "stt": set(STT_KEYS),
+    "tts": set(TTS_KEYS),
     "listening": {"listen_s", "conversation_max_s", "unfinished_wait_s", "vad_gain_db", "models_dir",
                   "phrases", "barge_in", "barge_in_ms", "barge_in_min_words",
                   "turn_silence_s", "turn_detector", "voxturn_model_dir", "turn_detector_eot_threshold", "turn_detector_min_silence_ms"},
@@ -157,10 +158,10 @@ def parse_config(raw: dict[str, Any]) -> Config:
     if core is None and "core" not in raw:
         errors.append("[core] is required")
     hosted_voice = hosted_voice_section(raw, errors)
-    stt, tts = endpoint(t, "stt", errors), local_voice(t, hosted_voice, errors)
+    hearing = stt_settings(t, errors)
+    tts, tts_voice, rate = local_voice(t, hosted_voice, errors)
     port = number(dev, "port", "[device] port", 6053, int, errors, positive=True)
     audio_port = number(dev, "audio_port", "[device] audio_port", 0, int, errors, minimum=0)
-    rate = number(t["tts"], "sample_rate", "[tts] sample_rate", 24000, int, errors, positive=True)
     raw_phrases = listening.get("phrases", list(DEFAULT_PHRASES))
     phrases = tuple(str(p).strip().lower() for p in raw_phrases if str(p).strip()) if isinstance(raw_phrases, list) else ()
     if not phrases:
@@ -189,8 +190,8 @@ def parse_config(raw: dict[str, Any]) -> Config:
         raise ConfigError("invalid satellite configuration:\n  - " + "\n  - ".join(errors))
     return Config(
         host=host, port=port, key_env=str(dev.get("key_env") or "") or None, wake_words=wake_words,
-        audio_port=audio_port, room=name, private=kind == "private", account=account, core=core, stt=stt,
-        stt_language=str(t["stt"].get("language") or "en"), tts=tts, tts_voice=str(t["tts"].get("voice") or "") or None,
+        audio_port=audio_port, room=name, private=kind == "private", account=account, core=core, stt=hearing.endpoint,
+        stt_language=hearing.language, tts=tts, tts_voice=tts_voice,
         tts_sample_rate=rate, listen_s=listen, conversation_max_s=longest, unfinished_wait_s=unfinished, vad_gain_db=gain,
         vad_model=Path(str(listening.get("models_dir") or vendor_dir())).expanduser() / "silero-vad" / "silero_vad.onnx",
         barge_in=barge, barge_in_ms=barge_ms, barge_in_min_words=barge_words,

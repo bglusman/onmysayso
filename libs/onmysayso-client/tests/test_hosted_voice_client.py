@@ -30,7 +30,7 @@ def test_the_local_voice_may_be_left_out_only_beside_a_hosted_one(raw: dict[str,
     cfg = hosted_voice_section({"core": CORE, "hosted_voice": {"provider": "openai"}}, errors) if hosted else None
     got = local_voice(raw, cfg, errors)
     if wanted is None:
-        assert got is None and not errors, errors
+        assert got[0] is None and not errors, errors
     else:
         assert wanted in errors, errors
 

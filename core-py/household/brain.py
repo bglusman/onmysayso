@@ -113,6 +113,7 @@ from onmysayso_voice.transport.reply_budget import is_continue, last_question, p
 from onmysayso_voice.transport.wake_gate import is_closer, plain_words
 from household.skill_spec import SkillRegistry
 from household.skills import capability_prompt, skill_listing
+from household.web_voice import WyomingSpeech
 from household.socratic import (
     ASK_FIRST_NOTE, CHILD_PROMPT, PROMPT, SocraticSession, ask_first_prompt, directive)
 from household.reviews import review_sink
@@ -120,6 +121,7 @@ from household.timers import (
     DEVICE_OWNER,
     DeviceTimers,
     speaks_hosted,
+    TurnKept,
     NotifyTarget,
     PersistentTimerScheduler,
     timer_scope,
@@ -2410,16 +2412,20 @@ class HouseholdBrain:
     def _speech_left_house(self, device_id: str, conn: Any) -> bool:
         """Whether the words were made from sound that a speech server outside the house was sent, as far as is known."""
         rec = self._records.get(device_id)
-        host = (rec.stt_host if rec is not None and rec.stt_host is not None else getattr(conn, "stt_host", None)) or ""
+        host = (getattr(conn, "core_heard_host", None)  # the core sent the sound itself: that is where it went
+                or (rec.stt_host if rec is not None and rec.stt_host is not None else getattr(conn, "stt_host", None)) or "")
         return bool(host.strip()) and not host_on_house_network(host.strip())
 
-    def stt_hints_for(self, device_id: str, *, room: str | None = None, stt_host: str | None = None) -> tuple[list[str], list[str]]:
+    def stt_hints_for(self, device_id: str, *, room: str | None = None, stt_host: str | None = None,
+                      heard_by_core: bool = False) -> tuple[list[str], list[str]]:
         """Recognition-bias ``(names, terms)`` gated by ``stt_hints`` policy.
 
         ``private_room`` comes strictly from the core's device records (never a client claim).
         When the device record configures ``stt_host``, the core uses that address instead of the client-reported one
         (so a satellite known to use a hosted recogniser cannot obtain hints by reporting a local host).
         Otherwise ``stt_host`` comes from the household's own authenticated satellite, which also sends the audio.
+        ``heard_by_core``: the core sends the audio itself, so ``stt_host`` is where the hints really go and the device
+        record's address (of a satellite's own recogniser) says nothing about it.
         When ``stt_host`` is absent, ``on_house_network`` is False so the built-in rule sends nothing.
         Returned lists are bounded by ``cfg.stt_hints`` (names take priority over terms).
         Hints are never read aloud, never logged, and never affect identity or authority.
@@ -2444,7 +2450,7 @@ class HouseholdBrain:
                 guest_device = all(spec.ceiling == "guest" for spec in rec.attested_accounts.values())
                 account_is_unknown = False
         person_words = self._people[person].words if private_room and person and person in self._people else ()
-        effective_host = rec.stt_host if (rec is not None and rec.stt_host is not None) else stt_host
+        effective_host = rec.stt_host if (rec is not None and rec.stt_host is not None and not heard_by_core) else stt_host
         host = effective_host.strip() if isinstance(effective_host, str) else ""
         local = bool(host) and host_on_house_network(host)
         outcome = unwrap_decision(self._policy.decide(
@@ -2638,11 +2644,17 @@ class HouseholdBrain:
         """Plain-word summary of clashing skill groups; empty string when nothing clashes."""
         return overlap_report(self._skills, order=self._cfg.decisions.skill_order)
 
+    def web_voice_report(self) -> tuple[str, str, list[str]]:
+        """``WyomingSpeech.report`` for ``--check``, which has no event loop of its own."""
+        speech = WyomingSpeech(self._cfg.stt, self._cfg.tts)
+        return asyncio.run(speech.report())
+
     def check(self) -> list[str]:
         """``endpoint.py --check``: what the configuration names but the services do not have or reject (read-only calls)."""
         problems = [] if self._mcp is None else self._mcp.check()
         if self.time_zone is None:
             problems.append("timezone: this computer's zone has no name here, only today's offset; set timezone, such as America/New_York")
+        problems.extend(self.web_voice_report()[2])
         if p := self._local_llm.probe():
             problems.append(f"llm: {p}")
         if self._hosted_llm is not None and (p := self._hosted_llm.probe()):
@@ -3517,6 +3529,8 @@ class HouseholdBrain:
         decision = replace(decision, after_kept_home=history.has_kept_home())
         if (decision.kept_home or decision.after_kept_home) and (keep := getattr(memory_view, "keep_home", None)) is not None:
             keep()  # a memory kept by a company gets nothing either
+        conn.hold_speech = bool((decision.kept_home or decision.after_kept_home) and self._cfg.tts is not None
+                                and not host_on_house_network(self._cfg.tts.endpoint.host))  # read by who speaks for the core
         turn_ends = time.monotonic() + self._cfg.turn_deadline_s
         turn_mcp = TurnMcp(self._mcp, before=change_before[1] if change_before is not None and change_before[0] == history_key else None,
                            seconds_left=lambda: turn_ends - time.monotonic(), stopped=cancel.is_set,
@@ -3536,12 +3550,13 @@ class HouseholdBrain:
             return str(unwrap_decision(self._policy.decide(ALARM_STOP_DECISION, AlarmStopFacts(
                 profile=decision.profile.value, own=own, perhaps_the_tv=decision.perhaps_the_tv, woke=turn_source == "wake", snooze=snooze, quieted=quieted))).action)
 
+        turn_kept = TurnKept()
         device_timers = DeviceTimers(
             self._sched, device.device_id, timer_owner, quiet=timer_quiet, cancel=cancel,
             known_people=self._known_people, remind_others_fn=_may_remind_others, room=mic_room, ids=self._people_ids,
-            stop_rule=_stop_rule, tz_name=place.timezone,
+            stop_rule=_stop_rule, tz_name=place.timezone, kept=turn_kept,
         )
-        device_timers.stays_home = decision.kept_home or decision.after_kept_home
+        turn_kept.stays_home = decision.kept_home or decision.after_kept_home
         gw_slot = state.gateway.view_for(acct) if state.gateway is not None else None
         asking_room = conn_room if rec is not None and rec.gateway and isinstance(conn_room, str) else None
         voice_known = (
@@ -3607,9 +3622,9 @@ class HouseholdBrain:
 
         def stays_home() -> bool:
             """What this reply is made from is kept from hosted models: kept at home now or earlier in the conversation, read
-            from what stays home, or a timer or reminder made so."""
+            from what stays home, or heard of something left behind so."""
             return (decision.kept_home or decision.after_kept_home or decision.context_private or turn_log.private_context
-                    or turn_log.core_private_reply or assistant.core_private_reply or device_timers.read_kept)
+                    or turn_log.core_private_reply or assistant.core_private_reply or turn_kept.heard)
 
         def not_for_hosted() -> bool:
             """What stays home, and what a household keeps there besides (policy ``hosted_voice``)."""
@@ -4241,5 +4256,6 @@ def build_household_config(
         time_scale=hh_cfg.time_scale,
         delay_s=0.0,
         brain=HouseholdBrain(hh_cfg, **brain_kwargs),
+        speech=WyomingSpeech(hh_cfg.stt, hh_cfg.tts),
         version=version if version is not None else read_version(),
     )

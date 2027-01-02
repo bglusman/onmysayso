@@ -14,7 +14,6 @@ that fails or is refused ends it. One that only looked something up tells what i
 
 from __future__ import annotations
 
-import functools
 import importlib
 import re
 import threading
@@ -298,7 +297,7 @@ class GoesOn:
     asked: str
     assistant: Callable[[], Any]  # the tools' surroundings without what belongs to the turn
     decide: Callable[[], TurnDecision | None]  # what the person may do now; None: it is no longer sure who they are
-    stays_home: bool = False  # the turn was kept at home: so is what is told of the program later
+    stays_home: bool = False  # the turn was kept at home: so is what is told of it later
 
 
 def lowered(asked: TurnDecision, now: TurnDecision | None) -> TurnDecision | None:
@@ -550,7 +549,11 @@ class TurnPrograms:
                     leave(must=ends > last)
             return self._wait(event, seconds) if job.later is None else event.is_set() or self._sleep(event, seconds)
 
-        tell: Callable[..., None] = functools.partial(on.programs.tell, stays_home=True) if on.stays_home else on.programs.tell
+        def tell(text: str) -> None:
+            if on.stays_home:
+                on.programs.tell(on.device, on.owner, text, stays_home=True)
+            else:
+                on.programs.tell(on.device, on.owner, text)
 
         def work() -> None:
             try:
@@ -564,9 +567,9 @@ class TurnPrograms:
             on.programs.drop(job)
             job.wake.set()
             if why:
-                tell(on.device, on.owner, f"I stopped something I was doing for you before it was finished: {why}.")
+                tell(f"I stopped something I was doing for you before it was finished: {why}.")
             elif printed.strip():
-                tell(on.device, on.owner, host.may_tell(printed))
+                tell(host.may_tell(printed))
 
         job.thread = threading.Thread(target=work, daemon=True, name=f"hh-program-{self.key}")
         job.thread.start()

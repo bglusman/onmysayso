@@ -26,6 +26,9 @@ faster); type "this is off the record" (the badge tightens when the transcript i
 (a user gesture, so iOS Safari allows sound and the permission prompt has its own click), then hold the big button:
 the server replies with a canned transcript of how much audio it heard and a two-note chirp.
 
+Against the real core (`core-py/endpoint.py --config`) nothing is canned: what is said is heard by the `stt` server of the
+household settings and the answer is spoken by the `tts` one (see `core-py/README.md`).
+
 The page keeps the microphone track silent unless the button is held, but the browser's recording indicator stays
 on while the microphone is enabled; "Turn microphone off" stops the tracks. The device token lives in memory and
 in `localStorage` only if "Remember on this device" is ticked.
@@ -51,7 +54,7 @@ a real WebSocket client).
 
 ## Left for the real endpoint
 
-Real pairing and device records, TLS, STT/LLM/TTS, the memory policy, speaker-driven identity, audio credit and
+The real core does pairing, TLS, STT/LLM/TTS and the memory policy. The mock has none of them, nor has it speaker-driven identity, audio credit and
 backpressure for slow clients, the hands-free switch, the multi-device notify registry, and the manual iPhone and
 Android check. The JavaScript is syntax-checked by Node when it is installed (`tests/test_js.py`) but is not
 executed by the tests: capture, resampling and playback need a browser and a microphone, so check them by hand.

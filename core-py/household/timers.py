@@ -1289,6 +1289,15 @@ class PersistentTimerScheduler:
             return new_attempts
 
 
+@dataclass
+class TurnKept:
+    """What one turn has to do with keeping things at home: whether it leaves its things to stay there, and whether it
+    heard of something that does."""
+
+    stays_home: bool = False
+    heard: bool = False
+
+
 class DeviceTimers:
     """``TimerManager``-compatible adapter scoped strictly to one ``(device_id, owner)``."""
 
@@ -1306,6 +1315,7 @@ class DeviceTimers:
         ids: Mapping[str, str] | None = None,
         stop_rule: Callable[[bool, bool, int], str] | None = None,
         tz_name: str | None = None,
+        kept: TurnKept | None = None,
     ) -> None:
         """``room``: where this turn was said. ``ids``: spoken name -> the owner that person's connections have. ``stop_rule(own, snooze,
         how often it was only put off)``: ``end``, ``quiet`` or ``ignore`` (policy ``alarm_stop``)."""
@@ -1325,8 +1335,7 @@ class DeviceTimers:
         self._made: list[int] = []
         self._pending: list[tuple[int, str]] = []
         self._cancelled: set[int] = set()
-        self.stays_home = False  # this turn is kept at home: so is what it leaves behind
-        self.read_kept = False  # this turn heard of something that stays home
+        self._turn_kept = kept if kept is not None else TurnKept()
 
     def alarm_env(self) -> dict[str, object]:
         return {"now_epoch": self._scheduler._clock(), "tz_name": self.tz_name or "",
@@ -1377,8 +1386,20 @@ class DeviceTimers:
         return self._set_entry(kind="reminder", due_epoch=due_epoch, label=label, quiet=self._quiet if not target_owner else False, wall_time=wall_time, recur=recur,
                                target_owner=self._ids.get(target_owner, target_owner))
 
+    @property
+    def stays_home(self) -> bool:
+        return self._turn_kept.stays_home
+
+    @stays_home.setter
+    def stays_home(self, value: bool) -> None:
+        self._turn_kept.stays_home = value
+
+    @property
+    def read_kept(self) -> bool:
+        return self._turn_kept.heard
+
     def _heard(self, stays_home: object) -> None:
-        self.read_kept = self.read_kept or bool(stays_home)
+        self._turn_kept.heard = self._turn_kept.heard or bool(stays_home)
 
     def entries(self, kind: str, *, to_change: bool = False) -> list[dict[str, object]]:
         """What this turn may hear of, or (``to_change``) cancel and move. A quiet view (a child, a guest, a voice that is not sure) hears no

@@ -871,10 +871,10 @@ def test_followup_stores_timers_reminders_and_ha_announcer_do_not_cross_places(t
             brain.timers._announcer = lambda text: (called.append(text), True)[1]
             brain.timers.mode = AnnounceMode.WS_THEN_HA
             assert await brain.timers._deliver_ha(999, "cabin-gw", "kettle", quiet=False, late=False) is False
-            assert await brain.timers._send_entry(997, "alarm", 0.0, [], ha_text="Alarm", device_id="cabin-gw", fixed="Alarm") is False
+            assert await brain.timers._send_entry(997, "alarm", 0.0, [], ha_text="Alarm", device_id="cabin-gw") is False
             assert called == []
             assert await brain.timers._deliver_ha(998, "home-gw", "kettle", quiet=False, late=False) is True
-            assert await brain.timers._send_entry(996, "alarm", 0.0, [], ha_text="Alarm", device_id="home-gw", fixed="Alarm") is True
+            assert await brain.timers._send_entry(996, "alarm", 0.0, [], ha_text="Alarm", device_id="home-gw") is True
             assert len(called) == 2
 
             assert brain._places["home"].quieter is not brain._places["cabin"].quieter
@@ -1581,7 +1581,7 @@ def test_mutants_policy_place_fact_and_announce_isolation_and_quiet_hours(tmp_pa
                     speaker_profile="adult", speaker_guest=False, speaker_lowered=False, speaker_voice_known=True,
                     sender_name="Person One", rate_key="person one", perhaps_the_tv=False, private_turn=False,
                     room_aliases={}, child_people=frozenset(), _heard_in=brain._heard_in, _accounts_on=accounts_on,
-                    _same_place=lambda did, p=pn: brain._place_for(did).name == p, _tz_name=brain._places[pn].timezone, _may_share=lambda: False,
+                    _same_place=lambda did, p=pn: brain._place_for(did).name == p, _tz_name=brain._places[pn].timezone, _stays_home=lambda: False,
                 )
             home_host = mk_host("home-gw", "home")
             cabin_host = mk_host("cabin-gw", "cabin")
