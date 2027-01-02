@@ -559,7 +559,7 @@ def test_decisions_config_validation() -> None:
     }
     default_decisions = parse_config(base).decisions
     assert default_decisions.router == "auto"
-    assert default_decisions.routes == ("announce", "books", "timers", "lights", "lists", "weather", "alarms", "reminders", "calculator")
+    assert default_decisions.routes == ("announce", "books", "timers", "lights", "lists", "weather", "alarms", "reminders", "calculator", "media")
     assert default_decisions.local is None
     assert parse_config({**base, "decisions": {"router": "off"}}).decisions.router == "off"
     assert parse_config({**base, "decisions": {"router": "gemini-decision-2"}}).decisions.router == "gemini-decision-2"
@@ -2064,7 +2064,7 @@ def test_explicit_backend_missing_fails_startup_and_auto_selects_and_logs(
         )
     assert cfg_local.brain is not None and cfg_local.brain._skill_router is not None
     assert cfg_local.brain.router_features == (
-        "router_local", "router_announce", "router_books", "router_timers", "router_lights", "router_lists", "router_weather", "router_alarms", "router_reminders", "router_calculator")
+        "router_local", "router_announce", "router_books", "router_timers", "router_lights", "router_lists", "router_weather", "router_alarms", "router_reminders", "router_calculator", "router_media")
     assert cfg_local.brain.smoke_router_feature() is None
     assert any(
         "decision router: local qwen at 127.0.0.1:8001" in r.getMessage() and "none sent to hosted" in r.getMessage()

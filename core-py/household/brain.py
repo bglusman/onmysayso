@@ -32,7 +32,7 @@ from urllib.parse import urlsplit
 from pathlib import Path
 from typing import Any
 
-from onmysayso_memory.memory import Event, LogMemory, MemoryPolicy, Viewer
+from onmysayso_memory.memory import Event, LogMemory, MemoryPolicy, Viewer, most_restrictive
 from onmysayso_memory.people import PersonId, Roster, load_people_config
 from onmysayso_memory.seed import SeedConfig, SeedReport, apply_seed_to_registry, device_room_map, load_seed_file
 from onmysayso_memory.zones import TurnContext, ZoneRegistry, load_zones_config
@@ -52,7 +52,7 @@ from onmysayso_tools.skill_spec import Asker
 from onmysayso_tools.ha import OFFICE_LIGHT, OFFICE_LIGHTS, WEATHER_ENTITY, HaClient, HaError
 from onmysayso_tools.ha import Device as HomeDevice
 from onmysayso_tools.audiobookshelf import AbsClient
-from onmysayso_tools.builtin_routes import load_builtin_routes
+from onmysayso_tools.builtin_routes import equipped_routes, load_builtin_routes, place_skill_extra
 from onmysayso_tools.form import OPEN_FORM_TTL_S, FormKey, FormStore, HandOnCounter
 from onmysayso_tools.home import HOME_TOOL, NO_HOME_PROMPT, NO_HOME_REPLY, HomeTool, asks_home_control
 from onmysayso_tools.media import CallerTarget, HEARD_AFTER_S, MEDIA_TOOL, MediaTool, say_stopped
@@ -69,7 +69,7 @@ from web_client.server import Config, InterimText
 
 from household.action_facts import CHOOSE, NO_ACTION, NO_ACTION_SCHEMA, READ_NOW, ASKS, CHOICE_TEXT_CHARS, TurnFacts, declines, says_any
 from household.authority import (
-    TOOL_CAP, cap_for_tool, dispatch_tool, has_forecast, has_home_control, may_change, may_set_listening,
+    TOOL_CAP, cap_for_tool, carried_confirm_assumed, dispatch_tool, has_forecast, has_home_control, may_change, may_set_listening,
     mcp_refusal, offered_tools, permitted_skills, ProfileName, select_turn_models, validate_skills,
 )
 from household.config import (
@@ -553,7 +553,7 @@ class _ConnState:
     asked_to_forget: tuple[_HistoryKey, Asked] | None = None  # by the last turn, and answered by the next one or not at all
     asked_to_change: tuple[_HistoryKey, AskedChange] | None = None  # the same, for a tool of an MCP server
     pending_offer: ConfirmOffer | None = None
-    asked_if_for_me: tuple[_HistoryKey, str, float] | None = None  # (key, original_sentence, expires_at) after "Was that for me?"
+    asked_if_for_me: tuple[_HistoryKey, str, float, str] | None = None  # (key, original_sentence, expires_at, its mode) after "Was that for me?"
     identities: dict[str, int] = field(default_factory=dict)
     active_program_keys: set[str] = field(default_factory=set)
     game_accounts: set[str] = field(default_factory=set)
@@ -569,15 +569,6 @@ def _voice_recognized(slot: SlotView, voice: m.SpeakerVoice | None, *, guest_hin
     if guest_hint or slot.state is not SlotState.IDENTIFIED or voice is None or slot.ceiling == "unknown":
         return False
     return voice.how == "voice"
-
-
-def _carried_confirm_assumed(decision: TurnDecision, voice: m.SpeakerVoice | None) -> bool:
-    """True when a turn's voice must not answer yes to an open confirmation under ``carried_yes`` policy."""
-    if not m.voice_is_assumed(voice) or voice is None:
-        return False
-    facts = CarriedYesFacts(how=voice.how, alike=voice.alike is True, kind="confirm")
-    res = decision.dispatcher.decide("carried_yes", facts) if decision.dispatcher is not None else decide("carried_yes", facts)
-    return not unwrap_decision(res).allow
 
 
 def _policy_profile(decision: TurnDecision) -> str:
@@ -1131,7 +1122,7 @@ class HouseholdAgent(Agent):
                 and (forgetting._before.private or forgetting._before.local)
             )
             no_voice_for: str | None = getattr(self.assistant, "no_voice_for", None)
-            if forgetting is not None and "forget" in names and (reply := forgetting.answer(command, ctx, assumed=_carried_confirm_assumed(decision, voice), no_voice_for=no_voice_for)) is not None:
+            if forgetting is not None and "forget" in names and (reply := forgetting.answer(command, ctx, assumed=carried_confirm_assumed(decision, voice), no_voice_for=no_voice_for)) is not None:
                 if was_private_before:
                     turn_log.private_context = True
                     turn_log.core_private_reply = True
@@ -1143,7 +1134,7 @@ class HouseholdAgent(Agent):
                 asked_in = replace(decision, context_private=False)
                 on_tool(True)
                 try:
-                    reply = mcp.answer(command, person=decision.person, assumed=_carried_confirm_assumed(decision, voice),
+                    reply = mcp.answer(command, person=decision.person, assumed=carried_confirm_assumed(decision, voice),
                                        no_voice_for=no_voice_for,
                                        may=lambda server, tool: still_valid() and mcp_refusal(server, tool, decision=asked_in, place=mcp.place) is None)
                 finally:
@@ -1163,7 +1154,7 @@ class HouseholdAgent(Agent):
                     yield "Okay, I won't do that."
                     return
                 else:
-                    same_request = (decision.lowered and not decision.private_turn
+                    same_request = (not offer_before.asked_between_two and decision.lowered and not decision.private_turn
                                     and getattr(self.assistant, "turn_source", None) == "followup"
                                     and (voice is None or not (voice.nearest or "").strip() or voice.how == "session"))
                     on_tool(True)
@@ -1337,6 +1328,12 @@ class HouseholdAgent(Agent):
                 socratic, command, starting=socratic_starting, in_play=game is not None and game.active(),
                 dispatcher=decision.dispatcher)
             self.assistant.thinking_first = bool(ask_first_line)
+            routed_out: list[str] = []
+
+            def note_routed(name: str, args: dict[str, Any], out: str) -> None:
+                routed_out.append(out)
+                note_devices(name, args, out)
+
             if not busy and not route_blocked and not switch_out and not (review_notice and asked_review):
                 routed = run_routed_skill(
                     command,
@@ -1350,7 +1347,7 @@ class HouseholdAgent(Agent):
                     on_tool=on_tool,
                     turn_log=turn_log,
                     remaining_s=t0 + deadline_s - time.perf_counter(),
-                    on_result=note_devices,
+                    on_result=note_routed,
                     prefetched=pending_route,
                     form_store=getattr(self.assistant, "form_store", None),
                     form_handons=getattr(self.assistant, "form_handons", None),
@@ -1366,6 +1363,13 @@ class HouseholdAgent(Agent):
                 if cancel.is_set() or not still_valid():
                     raise TurnCancelled("turn cancelled")
                 if routed is not None:
+                    if getattr(self.assistant, "pending_offer", None) is not None:
+                        turn_log.must_hear = True
+                    # As after the model's own call: a speaker asked for few words says nothing about what is heard.
+                    elif (getattr(self.assistant, "reply_max_words", None) is not None and routed_out
+                          and isinstance(routed_out[-1], Heard)):
+                        turn_log.heard_instead = routed
+                        return
                     yield routed
                     return
                 if (
@@ -2252,6 +2256,7 @@ class HouseholdBrain:
     def _init_skill_router(self, cfg: HouseholdConfig, *, decision_client: Any = None, local_decision_client: Any = None) -> None:
         dec = cfg.decisions
         active_routes = tuple(r for r in dec.routes if r != "books" or cfg.books is not None)
+        active_routes = equipped_routes(active_routes, (cfg, *cfg.places.values()))
         if "books" in dec.routes and cfg.books is None:
             log.info("books: off (no books server configured)")
             if "books" in self._skills:
@@ -3193,6 +3198,10 @@ class HouseholdBrain:
         if (refusal := self.refuse_connect(device)) is not None:
             yield refusal
             return
+        # A "yes" to "Was that for me?" brings back the sentence before it, so also how private that was to be. Before anything
+        # is decided from the mode: a "yes" that turns out to answer something else is only treated more carefully.
+        if (asked := state.asked_if_for_me) is not None and time.monotonic() < asked[2] and read_answer(text) == "yes":
+            mode = most_restrictive(mode, asked[3])
         if rec is not None and rec.gateway:
             assert state.gateway is not None
             if not state.gateway.has_turn(turn_id):
@@ -3563,7 +3572,7 @@ class HouseholdBrain:
             announce_host=announce_host,
             skill_extra={"announce": {"room_aliases": place_aliases, "known_rooms": known_rooms, "known_people": known_people,
                                       "another_voice": voice is not None and voice.how == "none" and voice.why in ("not_alike", "between_two")},
-                         "weather": place.weather.as_dict()},
+                         "weather": place.weather.as_dict(), **place_skill_extra(place)},
             said=text,
             about_books=is_about_books(history.last_texts(2)),
             books_offered=history.just_offered_books(),
@@ -4032,9 +4041,10 @@ class HouseholdBrain:
             state.asked_to_change = history_key, turn_mcp.asked
         if assistant.pending_offer is not None:
             reason, tool, call, question = assistant.pending_offer
-            state.pending_offer = ConfirmOffer(reason, tool, call, question, confirm_key, time.monotonic() + ANSWER_S, decision)
+            state.pending_offer = ConfirmOffer(reason, tool, call, question, confirm_key, time.monotonic() + ANSWER_S, decision,
+                                               asked_between_two=voice is not None and voice.why == "between_two")
         if turn_log.route.get("via") == "unsure_wake" and reply_text == UNSURE_WAKE_QUESTION and history_key is not None:
-            state.asked_if_for_me = (history_key, text, time.monotonic() + OPEN_FORM_TTL_S)
+            state.asked_if_for_me = (history_key, text, time.monotonic() + OPEN_FORM_TTL_S, decision.mode)
         completed = HistoryTurn(
             user_text=text,
             reply_text=kept(reply_text),

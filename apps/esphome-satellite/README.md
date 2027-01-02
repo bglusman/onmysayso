@@ -85,6 +85,15 @@ only a turn with about two seconds of speech or more can be found to be clearly 
 (`close_call_ends`), also when that person fits a little better. At every level the assistant treats such a turn as unsure: it is not written to your memory, it cannot confirm that something is forgotten, it saves
 and deletes nothing lasting, and it cannot cancel all timers at once. It does not make the session last longer either. You are asked for a full sentence instead when it matters.
 
+**People who sound alike.** Two saved voices that are easily confused are noticed by themselves, and one of them must then be ahead of the other by twice `margin`.
+Voices learned only in a quiet place can hide that they will be confused across a room. If you know that two people sound alike, name them: `sounds_alike = [["alex", "sam"]]`.
+They are then held to twice the margin, too: a turn of one who is not clearly ahead of the other reaches the assistant as an unknown voice, with no more rights than the lower of the two has,
+and no more than it would have without this setting, in a call too. So one is less often taken for the other, and both are more often nobody in particular. It is only about what the
+assistant does with a turn: introducing somebody, learning voices and who spoke last go on as without it. It is empty by default, and takes names from `accounts` and `newcomers`.
+It needs an `unknown` account that is nobody's: the device does not start with both `sounds_alike` and a person's account as `unknown`.
+An unsure "no" may not cancel an offer ("Shall I play it in the kitchen?") either: it counts as an unknown voice's, and the offer stays open for up to a minute, so that a later clear "yes" still does it.
+Say a full sentence to be sure. Learn such voices in the room where they will be used as well as up close ("Meet Alex" adds to what is known; `learn` on the command line replaces it).
+
 In a **shared room**, a remark that only goes on from your last one has your rights only if it also sounds like you. A very
 short "yes" or "stop" may not: then it runs with `unknown_ceiling`, and you are asked for a full sentence when it matters.
 In a **private room** (and on a call), it keeps ordinary rights (lights, timers, music, answers), but high-harm actions (locks, purchases, private memory, hosted audio) and saying yes to an open confirmation require a voice recognized from this turn (or a session turn that still sounds like you; typed text and channels with no saved voice stay unchanged); otherwise it refuses in one short sentence and asks you to say: "yes, please do that." A household can change this with the `carried_yes` policy rule. Locks and covers go by words here: until the voice is recognized, "close everything in the kitchen" or "dim the garage light" is refused as well.

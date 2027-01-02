@@ -27,7 +27,7 @@ PEOPLE_KEYS = frozenset({
     "profiles", "model", "unknown", "sensitivity", "threshold", "margin", "keep_s", "short_s", "short_threshold",
     "joined_threshold", "joined_margin", "stay_threshold", "judge_s", "close_call_ends", "accounts", "newcomers",
     "children", "still_learning", "private_phrases", "unknown_ceiling",
-    "default_kind", "change_kind_s", "ask_kind", "max_new_per_day",
+    "default_kind", "change_kind_s", "ask_kind", "max_new_per_day", "sounds_alike",
 })
 
 
@@ -57,6 +57,7 @@ class People:
     change_kind_s: float = 30.0  # seconds after saving during which the introducer may change that role by voice
     ask_kind: bool = False  # ask the introducer which role a brand-new name should have instead of assuming
     max_new_per_day: int = 3  # maximum number of brand-new names that may be added by voice per day
+    sounds_alike: tuple[tuple[str, ...], ...] = ()  # people known to sound alike: one must be ahead of the other by twice the margin
 
     @property
     def own_limits(self) -> str:
@@ -87,6 +88,15 @@ def people_section(section: dict[str, Any], errors: list[str]) -> People:
     everyone_else = [a for n, a in (*accounts.items(), *newcomers.items()) if n not in children] + [str(section.get("unknown", ""))]
     if any({**accounts, **newcomers}[c] in everyone_else for c in children):
         errors.append(f"{where} a child needs an account of their own: not another person's, and not the unknown one")
+    alike = section.get("sounds_alike", [])
+    if not isinstance(alike, list) or any(
+            not isinstance(g, list) or any(not isinstance(n, str) or (n not in accounts and n not in newcomers) for n in g) or len(set(g)) < 2
+            for g in alike):
+        errors.append(f"{where} sounds_alike must be a list of groups of two or more names from accounts or newcomers, such as [[\"alex\", \"sam\"]]")
+        alike = []
+    if alike and unknown in accounts.values():  # a turn that is not clearly one of them would become that person's
+        errors.append(f"{where} sounds_alike needs an unknown account that is nobody's: {unknown!r} is also the account of "
+                      f"{' and '.join(sorted(n for n, a in accounts.items() if a == unknown))}. Give unknown an account of its own, or remove sounds_alike")
     phrases = section.get("private_phrases", [])
     if not isinstance(phrases, list) or any(not isinstance(p, str) or not p.strip() for p in phrases):
         errors.append(f"{where} private_phrases must be a list of phrases")
@@ -131,7 +141,8 @@ def people_section(section: dict[str, Any], errors: list[str]) -> People:
                   default_kind=default_kind,
                   change_kind_s=number(section, "change_kind_s", f"{where} change_kind_s", 30.0, float, errors, minimum=0),
                   ask_kind=flag(section, "ask_kind", f"{where} ask_kind", False, errors),
-                  max_new_per_day=int(number(section, "max_new_per_day", f"{where} max_new_per_day", 3, int, errors, minimum=0)))
+                  max_new_per_day=int(number(section, "max_new_per_day", f"{where} max_new_per_day", 3, int, errors, minimum=0)),
+                  sounds_alike=tuple(tuple(g) for g in alike))
 
 
 def unknown_ceiling_setting(section: dict[str, Any], errors: list[str]) -> Tier:
@@ -199,6 +210,7 @@ def people_who_line(people: People, unknown_ceiling: Tier) -> str:
     return (f"PEOPLE BY VOICE: {', '.join(sorted(people.accounts))}. Any other or unclear voice is "
             f"{people.unknown!r}{', ONE OF THEM' if people.unknown in people.accounts.values() else ''}. "
             f"How easily a voice is accepted: {people.sensitivity}{people.own_limits}. "
+            f"{''.join(f'Known to sound alike: {" and ".join(g)}. ' for g in people.sounds_alike)}"
             f"A voice can be imitated or mistaken: it is not a lock. "
             f"An unclear or unknown voice is {unknown_ceiling.name.lower()}.")
 
@@ -249,7 +261,7 @@ def _maker(people: People, embed: Embed, brain: Brain | None, clock: Callable[[]
                            keep_s=people.keep_s, stay_threshold=people.stay_threshold, judge_s=people.judge_s, close_call_ends=people.close_call_ends,
                            short_threshold=people.short_threshold,
                            joined=Policy(threshold=people.joined_threshold, margin=people.joined_margin), sessions=sessions,
-                           channel=channel, newcomer_most=lambda: newcomer_cap(brain), clock=clock)
+                           channel=channel, newcomer_most=lambda: newcomer_cap(brain), sounds_alike=people.sounds_alike, clock=clock)
     return picker
 
 
@@ -346,6 +358,8 @@ def build_people_wiring(
     picker.voice_problem = problem
     if callable(set_source := getattr(core_brain, "set_introduced_role_source", None)):
         set_source(picker.introduced_role_for)
+    if isinstance(brain, Introductions):
+        brain.before_cap = lambda: picker.before_cap
     return picker, brain
 
 
