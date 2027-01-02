@@ -28,6 +28,7 @@ from onmysayso_programs.types import ClockFn, ProgramLimits, ProgramResult, Wait
 from onmysayso_tools.home import HOME_TOOL, HomeTool
 from onmysayso_tools.logic import describe_duration
 from onmysayso_tools.outcome import Changed, Failed, Looked, LookupFailed, Malformed, Outcome, Unsure, Untried, went_wrong
+from onmysayso_tools.outside import plain
 from onmysayso_tools.tools import ToolContext
 from onmysayso_voice.speakerid.access import Cap
 
@@ -382,6 +383,8 @@ class CoreHostTools:
         refused = _room_refusal(self._ctx, args=args) if q is not None and name == getattr(q, "tool_name", None) else None
         out = refused if refused is not None else (self._call_later(name, args, later) if later is not None else dispatch_tool(
             name, args, self._ctx, decision=self._decision, still_valid=self._still_valid))
+        self._ctx.outside.next_step()  # the script has the result at once, and its next call may hold any of it
+        out = plain(out)
         if self._made is not None:
             self._made.append((name, args, out))
         if self._job is not None and self._job.later is not None and went_wrong(out):  # also a call that was running when the turn ended
@@ -431,6 +434,7 @@ class TurnPrograms:
         self._wait_fn = wait_fn
         self._foreground_s = foreground_s
         self._turn_ends = self._clock() + turn_s
+        self.ran = False  # something was run this turn, whatever came of it
         self.goes_on: GoesOn | None = None  # None: a program ends with its turn
         self.may_stop: Callable[[], list[_Job]] = list  # what runs now that this turn may stop, also when it may start nothing
         self.started: list[_Job] = []  # those of this turn that went on
@@ -467,6 +471,7 @@ class TurnPrograms:
         still_valid: Callable[[], bool] = _always_valid,
     ) -> str:
         """Run ``code`` with per-channel/per-turn cancellation; return the tool result string. ``Changed`` with ``STARTED``: it goes on."""
+        self.ran = True
         if (refused := _room_refusal(ctx, code=code)) is not None:
             return refused
         if self.goes_on is not None and not decision.guest and not decision.private_turn:

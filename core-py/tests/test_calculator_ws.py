@@ -18,6 +18,7 @@ from household.skill_router import is_compound
 from household.skill_spec import SkillStatus
 from household.socratic import ASK_FIRST_PROMPT
 from onmysayso_tools.calculator_skill import CALCULATOR_SKILL
+from onmysayso_tools.outside import TurnOutside
 from test_gateway_ws import _text_of, _WSSession
 from test_skill_router import FakeDecisionClient, FakeLLM
 from test_timer_routes_ws import _make_routed_app
@@ -112,7 +113,7 @@ def test_code_answers_again_once_nothing_asks_them_to_think_first(tmp_path: Path
 
 
 def test_a_call_nobody_offered_is_refused_on_such_a_turn() -> None:
-    ctx = SimpleNamespace(assistant=SimpleNamespace(thinking_first=True))
+    ctx = SimpleNamespace(assistant=SimpleNamespace(thinking_first=True), outside=TurnOutside())
     decision = decide_turn(ceiling="adult", user="Alice", mode="normal", guest_hint=False)
     result = dispatch_skill(CALCULATOR_SKILL, {"question": "what is 7 times 8"}, ctx, decision=decision)  # type: ignore[arg-type]
     assert result.status is SkillStatus.REFUSED and result.value is None

@@ -16,6 +16,7 @@ from typing import Any
 
 import pytest
 from onmysayso_tools.home import HomeTool
+from onmysayso_tools.outside import TurnOutside
 from onmysayso_voice.speakerid.access import (
     DeviceProfile,
     IdentityConfig,
@@ -77,7 +78,7 @@ def test_home_request(vec: dict[str, Any]) -> None:
     home = HomeTool(Ha())  # type: ignore[arg-type]
     home.names, home.screen_names = list(HOME_NAMES), []
     d = decide_turn(ceiling=i["ceiling"], user=i["user"], mode="normal", guest_hint=i["guest_hint"])
-    ctx = SimpleNamespace(assistant=SimpleNamespace(home=home))
+    ctx = SimpleNamespace(assistant=SimpleNamespace(home=home), outside=TurnOutside())
     out = dispatch_tool("home_assistant", {"request": HOME_REQUESTS[i["about"]]}, ctx, decision=d)  # type: ignore[arg-type]
     assert out.startswith("done") == bool(asked) and (asked or out.startswith("refused")), out
     sv.check(vec, {"answered": bool(asked)}, GAPS)
