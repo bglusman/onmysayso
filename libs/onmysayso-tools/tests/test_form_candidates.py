@@ -259,3 +259,135 @@ def test_a_named_day_is_never_taken_for_a_place() -> None:
 
 def test_code_reads_a_half_hour_and_minutes_without_a_model() -> None:
     assert parse_set_timer_args("set a timer for half an hour and 5 minutes") == {"seconds": 2100}
+
+
+# ------------------------------------------------------------------ statements, questions and answers
+
+
+@pytest.mark.parametrize("text", [
+    "will the pasta timer end now",
+    "will the pasta timer end now?",
+    "would the pasta timer turn off?",
+    "will the ten minute timer stop?",
+    "can the pasta timer stop now?",
+    "the pasta timer will end now",
+    "you will end the pasta timer",
+    "that timer for the pasta will end right now",
+    "turn the timer off for 5 minutes",
+    "i cancel the pasta timer",
+    "could the egg timer be off",
+])
+def test_a_statement_or_question_never_cancels_a_timer(text: str) -> None:
+    model = _Model()
+    assert isinstance(_run(CANCEL_TIMER_ROUTE, text, model), HandOn)
+    assert model.calls == []
+
+
+@pytest.mark.parametrize("text", [
+    "turn the pasta timer off",
+    "can you please get rid of the pasta timer right now",
+])
+def test_a_request_that_opens_with_the_verb_cancels(text: str) -> None:
+    assert _run(CANCEL_TIMER_ROUTE, text, _Model()) == Ready({"label": "pasta"})
+
+
+@pytest.mark.parametrize("text", [
+    "i have a timer going for 10 minutes",
+    "we have 10 minutes on the clock",
+    "i have a ten minute timer going",
+    "we need a second on the clock",
+    "will the ten minute timer start",
+    "will the 10 minute timer go off",
+    "have you set a 10 minute timer",
+    "did you set a timer",
+    "you have 5 minutes on the clock",
+    "we have a timer",
+    "i like the timer",
+    "time to get going",
+    "the 10 minute timer has to start",
+    "set a timer to kick off the pasta for 10 minutes",
+    "set an egg timer for 10 minutes for the pasta",
+    "you set a timer",
+    "you want a 10 minute timer",
+])
+def test_a_statement_or_question_never_sets_a_timer(text: str) -> None:
+    store = FormStore()
+    assert isinstance(_run(SET_TIMER_ROUTE, text, _Model(), store=store), HandOn)
+    assert store.peek(FormKey("dev", "person_a")) is None
+
+
+@pytest.mark.parametrize(("text", "want"), [
+    ("let me have a timer for 10 minutes for the pasta", {"seconds": 600, "label": "pasta"}),
+    ("set a timer for ten minutes please thank you", {"seconds": 600}),
+    ("set a timer for 10 minutes for the pasta egg", {"seconds": 600, "label": "pasta egg"}),
+])
+def test_requests_still_set_a_timer(text: str, want: dict[str, Any]) -> None:
+    assert _run(SET_TIMER_ROUTE, text, _Model()) == Ready(want)
+
+
+def _asked() -> FormStore:
+    store = FormStore()
+    assert isinstance(_run(SET_TIMER_ROUTE, "set a timer", _Model(), store=store), Ask)
+    return store
+
+
+@pytest.mark.parametrize(("answer", "want"), [
+    ("ten minutes", {"seconds": 600}),
+    ("um, 10 minutes", {"seconds": 600}),
+    ("10 minutes, thanks", {"seconds": 600}),
+    ("10 minutes thanks", {"seconds": 600}),
+    ("10 minutes thank you", {"seconds": 600}),
+    ("uh ten minutes", {"seconds": 600}),
+    ("ten minutes for the pasta", {"seconds": 600, "label": "pasta"}),
+])
+def test_an_answer_to_how_long_is_taken(answer: str, want: dict[str, Any]) -> None:
+    full = SET_TIMER_ROUTE.form.is_full_request  # type: ignore[union-attr,misc]
+    assert full is not None and not full(answer)
+    assert _run(SET_TIMER_ROUTE, answer, None, store=_asked(), open_only=True) == Ready(want)
+
+
+@pytest.mark.parametrize("unit", ["minutes", "five minutes"])
+def test_a_number_without_a_unit_is_asked_about_and_never_assumed(unit: str) -> None:
+    store = _asked()
+    again = _run(SET_TIMER_ROUTE, "five", None, store=store, open_only=True)
+    assert isinstance(again, Ask) and again.question == "Is that five seconds, minutes or hours?"
+    full = SET_TIMER_ROUTE.form.is_full_request  # type: ignore[union-attr,misc]
+    assert full is not None and not full(unit)
+    assert _run(SET_TIMER_ROUTE, unit, None, store=store, open_only=True) == Ready({"seconds": 300})
+
+
+@pytest.mark.parametrize("text", [
+    "take the umbrella",
+    "bring in my boots",
+    "put on some rain",
+    "can you put on rain",
+    "take my coat for me",
+    "look out for snow",
+    "we know it's going to rain",
+    "i love the rain",
+    "wear a coat",
+    "get my boots",
+    "is it going to be cold in May",
+    "how warm is it in the bath",
+])
+def test_a_command_or_statement_is_not_a_forecast_request(text: str) -> None:
+    model = _Model()
+    assert isinstance(_run(WEATHER_SKILL, text, model), HandOn)
+    assert model.calls == []
+
+
+@pytest.mark.parametrize(("skill", "text"), [
+    (SET_TIMER_ROUTE, "set a timer for 5 minutes"),
+    (CANCEL_TIMER_ROUTE, "cancel the pasta timer"),
+    (WEATHER_SKILL, "what's the weather like tomorrow"),
+])
+def test_a_request_code_reads_whole_ends_an_open_question(skill: Skill, text: str) -> None:
+    store = _asked()
+    assert isinstance(_run(skill, text, None, store=store), Ready)
+    assert store.peek(FormKey("dev", "person_a")) is None
+
+
+def test_an_answer_naming_another_timer_is_not_taken() -> None:
+    store = FormStore()
+    assert isinstance(_run(SET_TIMER_ROUTE, "set a pasta timer", _Model(), store=store), Ask)
+    assert _run(SET_TIMER_ROUTE, "ten minutes for the egg", None, store=store, open_only=True) is None

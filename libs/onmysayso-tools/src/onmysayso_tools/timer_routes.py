@@ -13,6 +13,7 @@ import re
 from onmysayso_router.route import _FRACTIONS, _UNIT, _count, timer_intent
 from onmysayso_tools.form import (
     MAX_SPOKEN_SECONDS,
+    Ask,
     Candidate,
     Field,
     FieldLimits,
@@ -452,7 +453,7 @@ def parse_cancel_timer_args(text: str) -> dict[str, str] | None:
 # It acts only when every word is a picked value or one of these, so nothing said is dropped.
 _COURTESY = "please hey hi ok okay just can could would will you thanks thank now right the a an my our"
 _SET_WORDS = frozenset(
-    f"{_COURTESY} i i'd me us let's set start run put give make create get need want like have to begin kick off up going "
+    f"{_COURTESY} i i'd me us let let's set start run put give make create get need want like have to begin kick off up going "
     "on for of from timer countdown count down clock time called named labeled labelled".split()
 )
 _CANCEL_WORDS = frozenset(
@@ -461,8 +462,28 @@ _CANCEL_WORDS = frozenset(
 )
 _ONE_TIMER = re.compile(r"\b(?:one|another|new)\s+(?=(?:countdown\s+)?(?:timer|countdown)\b)", re.IGNORECASE)
 _SET_CUE = re.compile(r"\b(?:timer|countdown|count\s+down|clock)\b|^\W*(?:(?:please|hey|ok|okay|can\s+you|could\s+you)\W+)*time\b", re.I)
-_ASK_VERB = re.compile(r"\b(?:set|start|run|put|give|make|create|get|need|want|like|have|kick)\b", re.I)
-_CANCEL_VERB = re.compile(r"\b(?:cancel|stop|clear|delete|remove|end|kill|scrap|off|rid)\b", re.I)
+# A statement or a question about a timer has these words too: only a sentence that opens as a request is one.
+_OPENING = r"^\W*(?:(?:please|hey|hi|ok|okay|just|thanks|um|uh|now|right)\W+)*"
+_YOU = r"(?:(?:can|could|will|would)\s+you\W+(?:(?:please|just)\W+)*)?"
+_SET_REQUEST = re.compile(
+    _OPENING + r"(?:for\s+(?:the\s+|my\s+|our\s+)?[\w'-]+\s+)?(?:"
+    + _YOU + r"(?:set|start|run|put|give|make|create|get(?!\s+going)|kick\s+off|count)\b"
+    r"|(?:can|could)\s+(?:i|we)\s+(?:please\s+)?(?:have|get)\b"
+    r"|(?:i|we)\s+(?:need|want)\b|(?:i'd|we'd|i\s+would|we\s+would)\s+like\b"
+    r"|let\s+me\s+(?:have|set|get)\b|let'?s\s+(?:have|set|get|start)\b"
+    r"|time\s+(?=(?:me|for|a|an|\d+|one|two|three|four|five|six|seven|eight|nine|ten|fifteen|twenty|thirty|half|ninety)\b)"
+    r")",
+    re.I,
+)
+# Or the timer itself first ("five minute timer please"), read with its length and name taken out.
+_TIMER_FIRST = re.compile(_OPENING + r"(?:(?:a|an|another|one|new)\s+)*(?:countdown\s+)?(?:timer|countdown)\b", re.I)
+_CANCEL_REQUEST = re.compile(
+    _OPENING + _YOU + r"(?:(?:please|just)\W+)?"
+    # "off for five minutes" is a pause, which is not cancelling.
+    r"(?:cancel|stop|clear|delete|remove|end|kill|scrap|get\s+rid\s+of|turn\b(?=.*\boff\b(?!\s+for\b)))\b",
+    re.I,
+)
+_HOLD_ON = re.compile(r"\b(?:a|one)\s+(?:sec|second|moment|minute|min)\s+on\s+the\b", re.I)
 _NOUN = re.compile(r"\b(?:timer|countdown)\b", re.I)
 _NAME_AFTER = re.compile(r"\b(?:for|called|named|labeled|labelled)\s+(?:(?:the|my|our|a|an)\s+)?", re.I)
 _QUANTITY = re.compile(r"\d|\b(?:half|quarter|couple|few|seconds?|secs?|minutes?|mins?|hours?|hrs?)\b", re.I)
@@ -526,33 +547,73 @@ _CANCEL_FORM = Form(
 )
 
 
-def _answered_seconds(text: str) -> int | None:
-    """The answer to "how long?": a length of time and nothing else."""
-    bare = re.sub(r"^(?:(?:for|make\s+it|um|uh)\s+)+|(?:[ ,]+please)?[.!?]*$", "", _one_spaced(text), flags=re.IGNORECASE)
-    return _parse_strict_duration(bare)
+_ANSWER_LEAD = re.compile(r"^(?:(?:for|make\s+it|um+|uh+|er|hmm|ok|okay|just)\b[\s,]*)+", re.I)
+_ANSWER_TAIL = re.compile(r"(?:[\s,]+(?:please|thanks|thank\s+you|for\s+me))*[\s.!?]*$", re.I)
+_ANSWER_NAME = re.compile(r"^(?P<length>.+?)[\s,]+for\s+(?:(?:the|my|our|a|an)\s+)?(?P<name>[A-Za-z][A-Za-z' -]*)$", re.I)
+_UNIT_ONLY = re.compile(r"^(?:seconds?|secs?|minutes?|mins?|hours?|hrs?)$", re.I)
+
+
+def _answer(text: str) -> dict[str, int | str] | None:
+    """The answer to "how long?": ``seconds`` (and perhaps ``label``), a ``number`` with no unit, or a ``unit`` alone."""
+    bare = _ANSWER_TAIL.sub("", _ANSWER_LEAD.sub("", _one_spaced(text)))
+    if _UNIT_ONLY.match(bare):
+        return {"unit": bare.lower()}
+    if bare.lower() not in ("a", "an") and parse_number_text(bare) is not None:
+        return {"number": bare.lower()}
+    if (seconds := _parse_strict_duration(bare)) is not None:
+        return {"seconds": seconds}
+    if (m := _ANSWER_NAME.match(bare)) is None or (seconds := _parse_strict_duration(m.group("length"))) is None:
+        return None
+    name = _clean_label(m.group("name"))
+    return None if name is None else {"seconds": seconds, "label": name}
+
+
+def _answered(call: FormTurnCall) -> FormTurnOutcome | None:
+    open_form = call.store.peek(call.ctx.key)
+    answer = _answer(call.text)
+    if open_form is None or open_form.form_name != _SET_FORM.name or answer is None:
+        return None
+    values = dict(open_form.values)
+    number = values.pop("number", None)
+    if "number" in answer:  # "five": five of what is not said, so it is asked and never assumed
+        said = answer["number"]
+        stored = call.store.put(call.ctx.key, open_form.with_changes({"number": said}))
+        return Ask(question=f"Is that {said} seconds, minutes or hours?", form=stored)
+    if "unit" in answer:
+        seconds = None if number is None else _parse_strict_duration(f"{number} {answer['unit']}")
+        if seconds is None:
+            return None
+        answer = {"seconds": seconds}
+    if values.get("label") and answer.get("label", values["label"]) != values["label"]:
+        return None  # another timer's name: not the answer to this one
+    call.store.clear(call.ctx.key)
+    return Ready({**values, **answer})
+
+
+def _is_request(text: str, said: list[str]) -> bool:
+    bare = text
+    for words in sorted(said, key=len, reverse=True):
+        bare = re.sub(rf"(?<!\w){re.escape(words)}(?!\w)[\s-]*", "", bare, count=1)
+    return bool(_SET_REQUEST.search(text) or _TIMER_FIRST.search(bare))
 
 
 def _set_turn(call: FormTurnCall) -> FormTurnOutcome | None:
-    open_form = call.store.peek(call.ctx.key)
     if call.open_only:
-        seconds = _answered_seconds(call.text)
-        if open_form is None or open_form.form_name != _SET_FORM.name or seconds is None:
-            return None
-        call.store.clear(call.ctx.key)
-        return Ready({**open_form.values, "seconds": seconds})
+        return _answered(call)
     if (args := parse_set_timer_args(call.text)) is not None:
         call.store.clear(call.ctx.key)
         return Ready(args)
     text = _one_spaced(call.text).replace("\u2019", "'")
     plain = _ONE_TIMER.sub("", text)
     durations = duration_candidates(text)
+    said = [c.said for c in (*durations, *_timer_names(text))]
     if (
         not _SET_CUE.search(text)
-        or (_SPORT_OR_ASIDE.search(text) and (_HANG_ON.search(text) or not _ASK_VERB.search(text)))
-        or (text.endswith("?") and not _ASKING_FOR_IT.search(text))
+        or not _is_request(text, said)
+        or _HOLD_ON.search(text)
         or len(durations) > 1
         # Every other word must be a name or known: checked before the model is asked anything.
-        or unaccounted(plain, [c.said for c in (*durations, *_timer_names(text))], _SET_WORDS)
+        or unaccounted(plain, said, _SET_WORDS)
     ):
         return HandOn("not_a_plain_timer", mine=False)
     call.store.clear(call.ctx.key)
@@ -574,11 +635,12 @@ def _cancel_turn(call: FormTurnCall) -> FormTurnOutcome | None:
     if call.open_only:
         return None
     if (args := parse_cancel_timer_args(call.text)) is not None:
+        call.store.clear(call.ctx.key)
         return Ready(args)
     text = _one_spaced(call.text).replace("\u2019", "'")
     # Without one named timer the tool cancels every timer, so this path always has a name or does nothing.
     targets = _cancel_targets(text, call.ctx)
-    if not (_NOUN.search(text) and _CANCEL_VERB.search(text)) or unaccounted(text, [c.said for c in targets], _CANCEL_WORDS):
+    if not (_NOUN.search(text) and _CANCEL_REQUEST.search(text)) or unaccounted(text, [c.said for c in targets], _CANCEL_WORDS):
         return HandOn("not_a_plain_cancel", mine=False)
     outcome = fill_form(
         _CANCEL_FORM, text, ctx=call.ctx, store=call.store, decision_client=call.decision_client,
@@ -592,7 +654,7 @@ def _cancel_turn(call: FormTurnCall) -> FormTurnOutcome | None:
 
 SET_TIMER_FORM = Form(
     name=_SET_FORM.name, fields=_SET_FORM.fields, run_turn=_set_turn, picked_only=True,
-    stop_closes=True, clear_on_other_turn=True, is_full_request=lambda text: _answered_seconds(text) is None,
+    stop_closes=True, clear_on_other_turn=True, is_full_request=lambda text: _answer(text) is None,
 )
 CANCEL_TIMER_FORM = Form(name=_CANCEL_FORM.name, fields=_CANCEL_FORM.fields, run_turn=_cancel_turn, picked_only=True)
 

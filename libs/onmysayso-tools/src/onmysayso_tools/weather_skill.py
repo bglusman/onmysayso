@@ -393,6 +393,14 @@ _PLACE_AFTER = re.compile(r"\b(?:in|at|near|for)\s+", re.I)
 _HOW_GENERAL = re.compile(r"\bhow\s+(?:cold|warm|hot|chilly|cool|sunny|cloudy|bad|nice|wet|dry|rainy|snowy)\b", re.I)
 
 
+# The words of a command are among the known ones ("put on some rain"), so the sentence must open as a question.
+_ASKS = re.compile(
+    r"^\W*(?:what(?:'s)?|how(?:'s)?|is|are|will|would|should|could|can|do|does|any|tell\s+me|let\s+(?:me|us)\s+know|weather|forecast)\b",
+    re.I,
+)
+_LOOKS_UP = re.compile(r"^\W*(?:check|show|give|get)\b", re.I)  # only with the weather itself: "get my boots" is not
+
+
 def _place_candidates(text: str, _ctx: FormContext | None = None) -> list[Candidate]:
     """Up to three words after "in", "at", "near" or "for" that could name a place."""
     out: list[Candidate] = []
@@ -446,6 +454,7 @@ def _weather_turn(call: FormTurnCall) -> FormTurnOutcome | None:
     if call.open_only:
         return None
     if (args := parse_weather_args(call.text)) is not None:
+        call.store.clear(call.ctx.key)
         return Ready(args)
     text = _strip_polite(call.text).replace(",", " ")
     text = " ".join(text.split())
@@ -458,6 +467,7 @@ def _weather_turn(call: FormTurnCall) -> FormTurnOutcome | None:
     general = [m.group(0) for m in _HOW_GENERAL.finditer(rest)]
     if (
         not one_day
+        or not (_ASKS.search(rest) or (_LOOKS_UP.search(rest) and _WEATHER_CUE.search(rest)))
         or not (topics or general or _WEATHER_CUE.search(rest))
         or len(topics) > 1  # "rain or snow": the answer is about one thing
         or (home and places)
