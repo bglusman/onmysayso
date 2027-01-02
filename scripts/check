@@ -17,6 +17,14 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
+# uv.lock leaves Intel Macs out (pyproject.toml). Say so here, not halfway through. The sysctl tells an Apple silicon
+# Mac running this shell under Rosetta from an Intel one.
+if [ "$(uname -s)" = Darwin ] && [ "$(uname -m)" = x86_64 ] && [ "$(sysctl -n hw.optional.arm64 2>/dev/null)" != 1 ]; then
+  echo "On My Say-So does not support Intel Macs. Use an Apple silicon Mac or Linux (README.md, What you need)." >&2
+  echo "An old Intel Mac can still be a satellite if it runs Linux (not tried by us on Mac hardware)." >&2
+  exit 2
+fi
+
 # A user-level UV_ENV_FILE can inject keys into test runs; the gate never reads one.
 unset UV_ENV_FILE
 # A stale .pyc once gave false failures; the gate neither reads nor writes bytecode.
