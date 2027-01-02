@@ -17,6 +17,7 @@ from typing import Any
 import pytest
 from onmysayso_memory.memory import LogMemory, MemoryPolicy
 from onmysayso_programs.types import ProgramLimits
+from onmysayso_tools.outside import plain
 from onmysayso_tools.tools import BY_NAME, ToolContext
 from onmysayso_voice.speakerid.access import Cap
 from web_client.server import create_app
@@ -191,23 +192,24 @@ def test_a_teen_keeps_timers_programs_home_and_the_game_on_every_turn(tmp_path: 
 
 def test_network_tools_are_refused_with_private_context_directly_and_inside_a_program(tmp_path: Path, web: list[str]) -> None:
     house = House(tmp_path)
+    routine = "routine with https://example.com/biopsy"  # an address is opened when the person said it
     nested = ('print(call("web_search", {query = "biopsy"}))\n'
               'print(call("fetch_url", {url = "https://example.com/biopsy"}))\nprint("ran to the end")')
     house.local.script = {"search": ("web_search", {"query": "biopsy"}), "fetch": ("fetch_url", {"url": "https://example.com/"}),
-                          "routine": ("run_program", {"code": nested})}
+                          routine: ("run_program", {"code": nested})}
 
     async def case() -> None:
         async with _WSSession(house.app) as s:
             await s.hello("hh-alice", "tok")
-            await say(s, "routine")
+            await say(s, routine)
             await say(s, "search")
             assert len(web) == 3, "positive control: an ordinary adult turn reaches the web both ways"
             web.clear()
             await say(s, SECRET, "private")
-            for text in ("search", "fetch", "routine"):
+            for text in ("search", "fetch", routine):
                 assert "refused" in await say(s, text)
                 assert SECRET in house.local.turns[-1][0]
-            reply = await say(s, "routine")
+            reply = await say(s, routine)
             assert "ran to the end" in reply and reply.count("nothing may leave the house") == 2, "it ran, both calls refused"
             assert web == []
 
@@ -228,7 +230,7 @@ def test_a_speaker_whose_identity_is_withdrawn_mid_turn_loses_the_ordinary_tools
 def test_dispatch_refuses_network_tools_on_the_decision_alone(tmp_path: Path, web: list[str]) -> None:
     ctx = ToolContext(assistant=None, memory=None, user="Alice", session="s", private=False)  # type: ignore[arg-type]
     normal = decide_turn(ceiling="adult", user="Alice", mode="normal", guest_hint=False)
-    assert dispatch_tool("web_search", {"query": "x"}, ctx, decision=normal) == "from the web"
+    assert plain(dispatch_tool("web_search", {"query": "x"}, ctx, decision=normal)) == "from the web"
     assert dispatch_tool("web_search", {"query": "x"}, ctx, decision=replace(normal, context_private=True)).startswith("refused")
     assert len(web) == 1
 

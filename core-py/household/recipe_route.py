@@ -19,6 +19,8 @@ from collections import OrderedDict
 from collections.abc import Callable
 from dataclasses import dataclass, replace
 
+from onmysayso_tools.outside import plain
+
 CURSOR_TTL_S = 1800.0
 CURSOR_MAX = 64
 NOT_OFFERED = "I can't look up recipes on this turn."
@@ -162,7 +164,7 @@ def run_recipe_ask(ask: RecipeAsk, call: Callable[[dict[str, object]], str], cur
     place = cursors.get(key)
 
     def ingredients(rid: str, others: str = "") -> str:
-        out = call({"action": "ingredients", "id": rid})
+        out = plain(call({"action": "ingredients", "id": rid}))
         if out.startswith(("error", "refused", "failed")):
             return "I couldn't read that recipe just now."
         text = _spoken_ingredients(out)
@@ -170,7 +172,7 @@ def run_recipe_ask(ask: RecipeAsk, call: Callable[[dict[str, object]], str], cur
         return f"{text} Say next step to begin.{others}"
 
     def find(query: str, by: str) -> str:
-        out = call({"action": "search", "query": query, "by": by})
+        out = plain(call({"action": "search", "query": query, "by": by}))
         if out.startswith("refused"):
             return NOT_OFFERED
         if out.startswith("error"):
@@ -194,7 +196,7 @@ def run_recipe_ask(ask: RecipeAsk, call: Callable[[dict[str, object]], str], cur
     if place is None or not (ask.explicit or place.fresh):
         return None
     n = {"next": place.n + 1, "repeat": max(place.n, 1), "first": 1, "previous": max(place.n - 1, 1)}[ask.kind]
-    out = call({"action": "step", "id": place.rid, "n": n})
+    out = plain(call({"action": "step", "id": place.rid, "n": n}))
     if out.startswith(("error", "refused")):
         return "I couldn't read that step just now."
     if out.startswith("Step "):

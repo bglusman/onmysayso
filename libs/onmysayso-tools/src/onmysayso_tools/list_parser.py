@@ -14,6 +14,7 @@ from dataclasses import dataclass
 from typing import Literal
 
 from onmysayso_tools.form import HandOn, parse_bool_text
+from onmysayso_tools.spoken_words import TAKEN_BACK_RE
 
 ListAction = Literal["add", "read", "check", "tick", "remove", "clear", "names", "undo", "make_list", "delete_list"]
 
@@ -52,7 +53,9 @@ _SINGLE_SUFFIX = re.compile(r"\s+(?:as\s+(?:one|a\s+single)\s+(?:item|thing)|all
 _UNDO_RE = re.compile(r"^undo(?:\s+(?:that|it))?$", re.I)
 _NAMES_RE = re.compile(r"^(?:(?:what|which)\s+(?:are\s+)?(?:all\s+)?(?:the\s+|my\s+|our\s+)?lists(?:\s+(?:do\s+(?:we|i)\s+have|are\s+there))?|(?:list|show|name)\s+(?:all\s+)?(?:the\s+|my\s+|our\s+)?lists)$", re.I)
 _READ_RE = re.compile(r"^(?:read(?:\s+me|\s+out)?|what(?:'s|\s+is)\s+on|list\s+(?:the\s+)?(?:items|things)\s+on)\s+(?P<list>.+)$", re.I)
-_CHECK_RE = re.compile(r"^(?:is|are)\s+(?P<items>.+?)\s+on\s+(?P<list>.+)$", re.I)
+_CHECK_RE = re.compile(r"^(?:is|are)\s+(?:there\s+(?:(?:any|some|an?)\s+)?|any\s+)?(?P<items>.+?)\s+on\s+(?P<list>.+)$", re.I)
+_ANYTHING_RE = re.compile(r"^(?:anything|something|items|things)(?:\s+else)?$", re.I)
+_PRONOUN_RE = re.compile(r"^(?:(?:all|both)(?:\s+of)?\s+)?(?:it|that|this|them|those|these)(?:\s+(?:one|ones|too|also|as\s+well))?$", re.I)
 _CLEAR_ALL_RE = re.compile(r"^(?:(?:remove|delete|clear)\s+(?:all|everything)(?:\s+(?:items|entries|things))?\s+(?:from|off(?:\s+of)?|on)\s+(?P<l1>.+)|(?:clear(?:\s+out)?|empty)\s+(?P<l2>.+))$", re.I)
 _MAKE_LIST_RE = re.compile(r"^(?:make|create|start)\s+(?:a\s+)?(?:new\s+)?list(?:\s+(?:called|named|for)\s+(?P<name>.+))?$", re.I)
 _DELETE_LIST_RE = re.compile(r"^(?:delete|remove)\s+(?P<list>.+)$", re.I)
@@ -124,6 +127,11 @@ def is_generic_list_ref(raw: str) -> bool:
     return norm_list_text(raw) in _GENERIC_REFS
 
 
+def is_pronoun_item(item: str) -> bool:
+    """"it" or "them" points at something said before: it is not the name of a thing to put on a list."""
+    return _PRONOUN_RE.fullmatch(item.strip()) is not None
+
+
 def _clean(text: str) -> str:
     s = " ".join(text.replace("\u2019", "'").replace("\u2018", "'").replace("\u201c", '"').replace("\u201d", '"').split())
     return _TAIL_POLITE.sub("", _LEAD_POLITE.sub("", s).strip()).strip().rstrip(".!?").strip()
@@ -191,6 +199,8 @@ def _item_turn(action: ListAction, raw_items: str, raw_list: str | None, raw: st
         ok, ln = _list_target(raw_list, known, priv)
         if not ok:
             return HandOn("not_a_list_request")
+    if is_pronoun_item(raw_items):
+        return HandOn("pronoun_item")  # only the chat model, which has the conversation, can tell what is meant
     if _bad_items(raw_items) or (reject_all and (_ALL_PREFIX_RE.match(raw_items.strip()) or _TICKED_PHRASE_RE.fullmatch(raw_items.strip()))):
         return HandOn("not_a_list_request")
     items, amb, rp = split_items_with_ambiguity(raw_items, keep_together=kt)
@@ -217,6 +227,8 @@ def parse_list_turn(
         return HandOn("empty" if not raw else "compound_non_list")
     if not (cleaned := _clean(raw)):
         return HandOn("empty")
+    if TAKEN_BACK_RE.search(cleaned):  # "tick off milk, don't" ticked two things, one of them "don't"
+        return HandOn("negated")
     for pat, reason in _BLOCK_RES:
         if pat.search(cleaned):
             return HandOn(reason)
@@ -235,6 +247,9 @@ def parse_list_turn(
         ok, ln = _list_target(m.group("list"), known, priv)
         return ParsedListTurn("read", list_name=ln, raw=raw) if ok else HandOn("not_a_list_request")
     if m := _CHECK_RE.fullmatch(cleaned):
+        if _ANYTHING_RE.fullmatch(m.group("items")):
+            ok, ln = _list_target(m.group("list"), known, priv)
+            return ParsedListTurn("read", list_name=ln, raw=raw) if ok else HandOn("not_a_list_request")
         return _item_turn("check", m.group("items"), m.group("list"), raw, known, priv, keep_together)
     if m := _CLEAR_TICKED_RE.fullmatch(cleaned):
         rl = m.group("list")

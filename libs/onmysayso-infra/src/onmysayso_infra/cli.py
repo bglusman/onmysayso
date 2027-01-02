@@ -1,4 +1,5 @@
-"""`onmysayso`: doctor (read-only health checks for a site), setup (plan/apply/rollback), repair, site init/trust. For doctor: Exit 0 ok, 1 a check failed, 2 the site or a manifest is
+"""`onmysayso`: doctor (read-only health checks for a site), setup (plan/apply/rollback), repair, site init/trust,
+report (an anonymized problem report; sends nothing). For doctor: Exit 0 ok, 1 a check failed, 2 the site or a manifest is
 invalid, 3 the command itself broke (a bug; the error type is printed, never its message)."""
 
 from __future__ import annotations
@@ -14,7 +15,7 @@ from onmysayso_infra.manifest import ManifestError, find_manifests, load_manifes
 from onmysayso_infra.probes import LocalProbes
 from onmysayso_infra.doctor_report import render_human, render_json
 from onmysayso_infra.site import SiteError, find_site_file, load_site
-from onmysayso_infra import setup_cli, site_init, verify_cli
+from onmysayso_infra import problem_report, setup_cli, site_init, verify_cli
 from onmysayso_infra import ssh_transport as ssh
 
 
@@ -144,6 +145,7 @@ def main(argv: list[str] | None = None) -> int:
     d.add_argument("--timeout", type=_positive, help="cap in seconds for each check (greater than 0)")
     setup_cli.add_parsers(sub)
     verify_cli.add_parser(sub)
+    problem_report.add_parser(sub)
     s = sub.add_parser("site", help="site file helpers")
     ss = s.add_subparsers(dest="site_command", required=True)
     ini = ss.add_parser("init", help="write a starter site file from a few plain questions")
@@ -163,6 +165,8 @@ def main(argv: list[str] | None = None) -> int:
             return setup_cli.run(args, RUNNER)
         if args.command == "verify":
             return verify_cli.run(args, RUNNER, LOCAL_RUNNER)
+        if args.command == "report":
+            return problem_report.run(args, root=_root(args.root), runner=RUNNER)
         if args.command == "site" and args.site_command == "init":
             return _init(args)
         return _trust(args) if args.command == "site" else _doctor(args)
