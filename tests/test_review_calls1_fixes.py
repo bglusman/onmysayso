@@ -342,9 +342,10 @@ def test_p2_multiple_untold_action_results_all_reported_failures_first() -> None
     async def script() -> None:
         t.add_speaker(sp)
         say(t, sp)
-        await asyncio.sleep(0.15)
+        while not tts.said:  # noqa: ASYNC110 - closing the call gives up a turn that has not answered yet
+            await asyncio.sleep(0.01)
 
-    asyncio.run(drive(core, t, script))
+    asyncio.run(asyncio.wait_for(drive(core, t, script), 15))
     assert tts.said == ["Sorry, I couldn't lock the door. I dimmed the hall. It is noon."]
 
     # Lower-tier turn hears only the allowed untold result and leaves the higher-tier one hidden.
@@ -362,10 +363,11 @@ def test_p2_multiple_untold_action_results_all_reported_failures_first() -> None
     async def script_child() -> None:
         t2.add_speaker(child)
         say(t2, child)
-        await asyncio.sleep(0.15)
+        while not tts.said:  # noqa: ASYNC110 - closing the call gives up a turn that has not answered yet
+            await asyncio.sleep(0.01)
         kept_inside.extend(e[0] for e in core._untold.get(child.identity, ()))
 
-    asyncio.run(drive(core, t2, script_child))
+    asyncio.run(asyncio.wait_for(drive(core, t2, script_child), 15))
     assert tts.said == ["I dimmed the hall. It is noon."]
     assert kept_inside == ["The door is unlocked."]
 

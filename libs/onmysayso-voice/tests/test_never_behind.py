@@ -519,7 +519,7 @@ def test_what_came_of_an_adults_request_is_not_told_to_a_lower_voice():
     async def script():
         t.add_speaker(CHILD)
         say(t, CHILD)
-        while not tts.said:  # closing the call gives up a turn that has not answered yet; run() bounds the wait
+        while not tts.said:  # noqa: ASYNC110 - closing the call gives up a turn that has not answered yet; run() bounds the wait
             await asyncio.sleep(0.01)
         # still held for a voice that may hear it (looked at before the call ends, which drops it)
         assert [entry[0] for entry in core._untold[CHILD.identity]] == ["The front door is unlocked."]

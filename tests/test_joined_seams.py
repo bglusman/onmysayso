@@ -404,7 +404,10 @@ async def test_p2_3_untold_result_stream_mode_restored_on_cancel_and_not_doubled
 
         async def reply(self, text: str, history: Any, access: Any, **kwargs: Any) -> str:
             kwargs["on_delta"]("Dinner is at seven.")
-            await asyncio.sleep(0.12)
+            # until the first playback has ended and been counted as heard: the floor is given up only after that
+            async with asyncio.timeout(10):
+                while not (call_b.drains and not core_b._floor.locked()):  # noqa: ASYNC110 - nothing to await on
+                    await asyncio.sleep(0.01)
             return "Dinner is at seven."
 
     class _CutSecondSynth:
@@ -419,6 +422,7 @@ async def test_p2_3_untold_result_stream_mode_restored_on_cancel_and_not_doubled
                 raise asyncio.CancelledError
             yield b"\x00\x01" * 800
 
+    call_b = FakeTransport()
     core_b = VoiceCore(
         transcriber=StubTranscriber("when is dinner"),
         synthesizer=_CutSecondSynth(),
@@ -430,7 +434,7 @@ async def test_p2_3_untold_result_stream_mode_restored_on_cancel_and_not_doubled
     core_b._untold[sp.identity] = [("I couldn't turn off the oven.", Cap.DEVICE_CONTROL, core_b._clock() + 60, True)]
     st_b = _SpeakerState(active_gen=1)
     heard = await core_b._turn_body(
-        FakeTransport(), sp, b"", None, core_b._clock(), {}, (), [],
+        call_b, sp, b"", None, core_b._clock(), {}, (), [],
         heard_text="when is dinner", state=st_b, gen=1,
     )
     assert heard == "cut"
