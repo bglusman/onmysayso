@@ -25,7 +25,3 @@ dev = ["hypothesis>=6", "pytest>=8"]
 [build-system]
 requires = ["hatchling"]
 build-backend = "hatchling.build"
-
-[tool.pytest.ini_options]
-testpaths = ["tests"]
-addopts = "--import-mode=importlib"
