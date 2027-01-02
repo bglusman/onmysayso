@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+from dataclasses import replace
 import sys
 from pathlib import Path
 from typing import Any
@@ -19,6 +20,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from household.brain import CANNOT_KEEP_HOME, UNSURE_WAKE_QUESTION
+from household.config import LLMEndpoint, endpoint_is_private_capable
 from household.memory_view import MAX_HISTORY_TURNS
 from household.policy import decide_turn
 from test_gateway_ws import _text_of, _WSSession
@@ -215,7 +217,6 @@ def test_no_rule_lets_a_kept_turn_out() -> None:
             from household.decisions import DecisionResult, DecisionStatus, HostedAllowedOutcome
             return DecisionResult(DecisionStatus.DECIDED, HostedAllowedOutcome(allowed=True))
 
-    from dataclasses import replace
     turn = decide_turn(ceiling="adult", user="Alice", mode="normal", guest_hint=False)
     turn = replace(turn, dispatcher=SaysYes())  # type: ignore[arg-type]
     assert turn.hosted_allowed and turn.decision_model_may_hear and turn.decision_model_may_pick
@@ -300,8 +301,28 @@ def test_after_a_kept_turn_a_game_is_not_judged_or_reviewed_outside(tmp_path: Pa
     house.brain._questions_judge = Judge()
     house.brain.questions._review_sink = queued.append
     first = [f"keep this at home: {SECRET}"] if kept else []
+    games, kept_in = house.brain.questions, []
+    keep_local = games.keep_local
+
+    def noted(*args: Any) -> Any:
+        kept_in.append(1)
+        return keep_local(*args)
+
+    games.keep_local = noted  # the game itself is gone once the room has hung up
     house.say(*first, "start solo game of questions now", "are you ready?", "do you like tea?")
     assert bool(judged) is not kept
-    assert [game.local_only for game in house.brain.questions._games.values()] == [kept], "nor sent out for review later"
+    assert bool(kept_in) is kept, "nor sent out for review later"
     if kept:
         assert queued == [] and house.hosted_llm.requests == []
+
+
+@pytest.mark.parametrize("which", ["llm", "decisions"])
+def test_a_company_model_marked_private_capable_cannot_keep_anything_at_home(tmp_path: Path, which: str) -> None:
+    house = House(tmp_path, decisions={"addressed": "on"})
+    cfg = house.brain._cfg
+    away = LLMEndpoint(url="https://models.example.com/v1", model="m", private_capable=True)
+    assert endpoint_is_private_capable(away), "positive control: the household lets it read private memories"
+    house.brain._cfg = replace(cfg, llm=away) if which == "llm" else replace(cfg, decisions=replace(cfg.decisions, local=away))
+    assert house.say(f"keep this at home: {SECRET}") == [CANNOT_KEEP_HOME]
+    assert house.local.requests == [] and house.local_decider.states == [] and house.local_decider.calls == []
+

@@ -74,7 +74,7 @@ from household.authority import (
 )
 from household.config import (
     DEFAULT_FOREGROUND_S, DEFAULT_PLACE, AnnounceMode, DeviceRecord, HouseholdConfig, MemoryConfig,
-    WeatherConfig, endpoint_is_private_capable,
+    WeatherConfig, endpoint_is_at_home, endpoint_is_private_capable,
 )
 from household.decisions import (
     LOWERED_TO_RESTRICTED, CarriedYesFacts, MemoryKeepFacts, MemoryKeepOutcome, MemoryReadsFacts, MemoryStartFacts,
@@ -702,10 +702,12 @@ class HouseholdAgent(Agent):
     """``Agent`` subclass that enforces ``TurnAccess`` on routing/tools and propagates LLM failures."""
 
     def __init__(self, hosted: Any | None, local: Any | None, memory: Any, assistant: Any, user: str = "household",
-                 max_steps: int = 4, *, guest: bool = False, local_is_private: bool, open_question: _OpenQuestion | None = None) -> None:
+                 max_steps: int = 4, *, guest: bool = False, local_is_private: bool, open_question: _OpenQuestion | None = None,
+                 models_at_home: bool = False) -> None:  # both the chat and the decision model at home, by address
         super().__init__(hosted=hosted, local=local, memory=memory, assistant=assistant,
                          user=user, max_steps=max_steps, guest=guest)
         self.local_is_private, self._open_q = local_is_private, open_question
+        self.models_at_home = models_at_home
 
     def system_prompt(self, viewer: Viewer, command: str, t: Any, *, hosted: bool = True) -> str:
         return (super().system_prompt(viewer, command, t, hosted=hosted)
@@ -733,7 +735,7 @@ class HouseholdAgent(Agent):
         child = decision.child
         if cancel.is_set() or not still_valid():
             raise TurnCancelled("turn cancelled")
-        if decision.kept_home and not (self.local is not None and self.local_is_private
+        if decision.kept_home and not (self.models_at_home and self.local is not None and self.local_is_private
                                        and getattr(getattr(self.assistant, "skill_router", None), "local_client", None) is not None):
             turn_log.route["via"], turn_log.route["tools"] = "direct", []
             yield CANNOT_KEEP_HOME
@@ -2280,6 +2282,12 @@ class HouseholdBrain:
                         ids.setdefault(called.strip().lower(), owner)
         return written, ids
 
+    @property
+    def _models_at_home(self) -> bool:
+        """What "keep this at home" needs beyond ``private_capable``: the chat and decision models really are in the house."""
+        local_decisions = self._cfg.decisions.local
+        return endpoint_is_at_home(self._cfg.llm) and (local_decisions is None or endpoint_is_at_home(local_decisions))
+
     def _init_skill_router(self, cfg: HouseholdConfig, *, decision_client: Any = None, local_decision_client: Any = None) -> None:
         dec = cfg.decisions
         active_routes = tuple(r for r in dec.routes if r != "books" or cfg.books is not None)
@@ -3472,7 +3480,7 @@ class HouseholdBrain:
             decision = replace(decision, kept_home=True)
             if (mark_private := getattr(memory_view, "mark_private", None)) is not None:
                 mark_private()
-            if (self._local_llm is not None and self._llm_private_capable
+            if (self._models_at_home and self._local_llm is not None and self._llm_private_capable
                     and getattr(self._skill_router, "local_client", None) is not None):
                 history.keep_at_home()  # before anything can fail or be cut short; where it is refused, nothing changes
         decision = replace(decision, after_kept_home=history.has_kept_home())
@@ -3700,6 +3708,7 @@ class HouseholdBrain:
             user=agent_user,
             guest=guest,
             local_is_private=self._llm_private_capable,
+            models_at_home=self._models_at_home,
             open_question=open_question,
         )
 
