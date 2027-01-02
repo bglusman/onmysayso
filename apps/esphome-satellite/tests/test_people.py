@@ -498,6 +498,9 @@ async def test_check_says_when_a_voice_is_not_learned_yet(monkeypatch, capsys, t
     monkeypatch.setenv("ONMYSAYSO_RAW_AUDIO_ACCOUNT", "*")
     assert await check(config(**PEOPLE)) == 1
     assert "PROBLEM  cannot inspect raw audio directory /dev/null/raw" in capsys.readouterr().out
+    monkeypatch.setenv("ONMYSAYSO_RAW_AUDIO_DIR", str(tmp_path / "gone"))
+    assert await check(config(**PEOPLE)) == 1
+    assert f"recording is ON; the folder {tmp_path / 'gone'} is not there, so no sound is saved in it" in capsys.readouterr().out
     (tmp_path / "locked").mkdir(mode=0o500)
     monkeypatch.setenv("ONMYSAYSO_RAW_AUDIO_DIR", str(tmp_path / "locked" / "raw"))
     assert await check(config(**PEOPLE)) == 1

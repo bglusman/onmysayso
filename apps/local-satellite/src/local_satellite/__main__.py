@@ -24,12 +24,13 @@ from typing import Any
 from onmysayso_protocol.messages import room_name_problem
 from onmysayso_client.core_brain import CoreBrain
 from onmysayso_client.people import check_people, learn_voice, who
+from onmysayso_client.recording import last_sound_words
 from onmysayso_voice.speakerid.embedders import front_end
 from onmysayso_voice.speakerid.policy import Policy, ProfileStore, find_collisions
 from onmysayso_client.settings import ConfigError, secret
 from onmysayso_client.wyoming_client import WyomingError, WyomingSynthesizer, WyomingTranscriber
 from onmysayso_voice.transport import SAMPLE_RATE
-from onmysayso_voice.transport.raw_audio import expire_at_startup, recording_dirs
+from onmysayso_voice.transport.raw_audio import DIR_ENV, expire_at_startup, recording_dirs, recording_env
 from onmysayso_voice.turn_config import TurnDetectorError, build_turn_detector_factory
 from onmysayso_voice.voxturn import VOXTURN_LICENSE
 from local_satellite.audio_io import DeviceNotFound, Resampler, SoundDeviceBackend, find_device
@@ -136,6 +137,12 @@ async def run(cfg: Config) -> None:
     print()
 
 
+def _recording_words(cfg: Config) -> str:
+    if not recording_check(cfg):
+        return "recording is off"
+    return f"recording is ON; {last_sound_words(recording_env(cfg.recording, os.environ)[DIR_ENV].strip())}"
+
+
 async def check(cfg: Config) -> int:
     """Everything that can be checked without listening or making a sound."""
     bad = 0
@@ -162,7 +169,7 @@ async def check(cfg: Config) -> int:
                  lambda: silero_model(cfg) and "voice activity model",
                  lambda: (f"turn detector: voxturn ({VOXTURN_LICENSE}) at {cfg.turn_detector.voxturn_model_dir} (directory checked; model not loaded)"
                           if build_turn_detector_factory(cfg.turn_detector) is not None else "turn detector: silence"),
-                 lambda: "recording is ON" if recording_check(cfg) else "recording is off"):
+                 lambda: _recording_words(cfg)):
         try:
             report(True, str(what()))
         except (ConfigError, TurnDetectorError) as e:

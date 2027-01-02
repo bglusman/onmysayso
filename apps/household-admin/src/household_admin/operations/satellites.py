@@ -26,6 +26,7 @@ _ONE = thing({
     "id": STR, "name": STR, "kind": STR, "room": STR, "place": STR, "room_kind": STR, "owner": STR, "who": listing(_WHO), "privacy": STR,
     "unknown_may": STR, "tells_voices_apart": flag(), "records": flag(), "listening": maybe(_LISTENING), "problem": STR, "settings_here": flag(),
     "state": STR, "says": STR, "playing": STR, "last_seen": maybe(number()), "muted": maybe(flag()),
+    "sound": choice("", "saved", "none", "missing", "unknown"), "last_sound": maybe(number()),
     "version_state": STR, "version_says": STR})
 
 
@@ -50,6 +51,7 @@ def _describe(draft: Draft, device: dict[str, Any], now: dict[str, Any]) -> dict
         "room": str(raw.get("room", {}).get("name") or label.get("room", "")), "room_kind": str(raw.get("room", {}).get("kind", "")),
         "owner": "", "unknown_may": "", "tells_voices_apart": False, "records": False, "listening": None,
         "state": now["state"], "says": now["says"], "playing": now["playing"], "last_seen": now["last_seen"], "muted": now["muted"],
+        "sound": "", "last_sound": None,
         "version_state": now["version_state"], "version_says": now["version_says"]}
     if cfg is None:
         return out
@@ -58,6 +60,7 @@ def _describe(draft: Draft, device: dict[str, Any], now: dict[str, Any]) -> dict
         "owner": next((w["person"] for w in who if w["account"] == cfg.account), "") if out["room_kind"] == "private" and cfg.people is None else "",
         "unknown_may": cfg.unknown_ceiling.name.lower() if cfg.people is not None else "",
         "tells_voices_apart": cfg.people is not None, "records": cfg.recording.enabled,
+        **({"sound": now["sound"], "last_sound": now["last_sound"]} if cfg.recording.enabled else {}),
         "listening": {
             "wake": "acoustic" if voice else cfg.wake, "names": [w.replace("_", " ") for w in cfg.wake_words] if voice else list(cfg.phrases),
             "after_answer_s": cfg.listen_s if voice else cfg.idle_s, "conversation_max_s": cfg.conversation_max_s,
@@ -79,7 +82,7 @@ def satellites_list(ctx: Context, args: dict[str, Any]) -> dict[str, Any]:
     devices = [d for d in draft.household.get("devices", []) if isinstance(d, dict) and d.get("device_id")]
     now = ctx.live.satellites([str(d["device_id"]) for d in devices])
     if not (ctx.caller.owner or ctx.caller.words):  # when somebody last spoke comes from the record, and tells who is at home
-        now = {i: {**s, "last_seen": None} for i, s in now.items()}
+        now = {i: {**s, "last_seen": None, "sound": "", "last_sound": None} for i, s in now.items()}
     rows = [_describe(draft, d, now[str(d["device_id"])]) for d in devices]
     raw_places = draft.household.get("places") if isinstance(draft.household.get("places"), dict) else None
     if raw_places:

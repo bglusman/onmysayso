@@ -4,6 +4,7 @@ import asyncio
 import contextlib
 import json
 import os
+import shutil
 import time
 import wave
 from dataclasses import replace
@@ -344,9 +345,21 @@ async def test_a_recording_covers_a_day_and_what_is_a_week_old_is_deleted(tmp_pa
         await speak()
         (second,) = tmp_path.iterdir()
         assert second != first and "[RECORDING]" in s.state_line()
-        s.transport.recorder._mic.failed = True
+        s.transport.recorder._mic._failed = True
         assert "NOT RECORDING" in s.state_line()
     assert [r.pcm.startswith(SPEECH[:1000]) for r in load_runs(second)][:1] == [True]
+
+
+async def test_a_deleted_recording_folder_is_noticed_with_the_next_turn(tmp_path):
+    env = {"ONMYSAYSO_RAW_AUDIO_DIR": str(tmp_path / "raw"), "ONMYSAYSO_RAW_AUDIO_ACCOUNT": "*"}
+    dev = FakeDevice()
+    async with running(dev, Stt(), environ=env) as s:
+        assert "[RECORDING]" in s.state_line()
+        shutil.rmtree(tmp_path / "raw")
+        await dev.wake()
+        await dev.say(SPEECH)
+        await until(lambda: dev.state == "IDLE")
+        assert "NOT RECORDING" in s.state_line() and "[RECORDING]" not in s.state_line()
 
 
 async def test_a_device_that_nobody_talks_to_deletes_old_recordings_too(tmp_path):

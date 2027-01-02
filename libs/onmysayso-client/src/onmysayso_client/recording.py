@@ -4,11 +4,12 @@ from __future__ import annotations
 
 import logging
 import os
+import time
 from collections.abc import Collection, Mapping
 from pathlib import Path
 
 from onmysayso_client.settings import ConfigError
-from onmysayso_voice.transport.raw_audio import ACCOUNT_ENV, DIR_ENV, EVERYONE, RecordingStatus, check_recording_dir, recording_status
+from onmysayso_voice.transport.raw_audio import ACCOUNT_ENV, DIR_ENV, EVERYONE, RecordingStatus, check_recording_dir, last_sound, recording_status
 
 
 def check_recording_env(environ: Mapping[str, str] | None, *, log: logging.Logger, cannot_record: str | None = None,
@@ -46,6 +47,15 @@ def check_recording_creatable(directory: str) -> None:
     if nearest != Path(directory).absolute() and not (nearest.is_dir() and os.access(nearest, os.W_OK | os.X_OK)):
         raise ConfigError(f"call recording OFF (misconfigured): cannot create raw audio directory {directory}: "
                           f"{nearest} is not a folder this user can write to")
+
+
+def last_sound_words(directory: str) -> str:
+    """For ``check``: when sound was last written to ``directory``, as the files there show it."""
+    state, written = last_sound(directory)
+    if written is not None:
+        return f"sound last written {time.strftime('%Y-%m-%d %H:%M', time.localtime(written))}"
+    return {"none": "no sound written there yet", "missing": f"the folder {directory} is not there, so no sound is saved in it",
+            "unknown": f"cannot look for sound in {directory}"}[state]
 
 
 def records_everyone(environ: Mapping[str, str] | None, accounts: Collection[str] = ()) -> bool:

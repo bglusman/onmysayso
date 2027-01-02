@@ -19,7 +19,7 @@ from onmysayso_voice.speakerid.policy import VoiceChannel
 from onmysayso_voice.transport.raw_audio import DIR_ENV, expire_at_startup
 from livekit_agent import matrix_rtc as rtc_rules
 from onmysayso_client.people import check_people
-from onmysayso_client.recording import check_recording_creatable
+from onmysayso_client.recording import check_recording_creatable, last_sound_words
 from onmysayso_client.settings import ConfigError, secret
 from livekit_agent.config import CONFIG_ENV, wake_word_status_line
 from livekit_agent.matrix_call import NoKeyProvider, decide_join
@@ -104,6 +104,7 @@ def recording_line(require: bool = False, cfg: Any = None) -> str:
         status = check_recording(require=require, cfg=cfg)
         if status.enabled:
             check_recording_creatable(os.environ[DIR_ENV].strip())
+            return f"ok   {status.line}; {last_sound_words(os.environ[DIR_ENV].strip())}"
         return f"ok   {status.line}"
     except ConfigError as e:
         return f"FAIL {e}"

@@ -3,6 +3,7 @@
 import asyncio
 import os
 import glob
+import shutil
 
 import numpy as np
 import pytest
@@ -11,7 +12,7 @@ from satfakes import (
 )
 
 from onmysayso_client.settings import ConfigError
-from onmysayso_voice.transport.raw_audio import recording_env
+from onmysayso_voice.transport.raw_audio import CallAudioLog, RawAudioCapture, recording_env
 from onmysayso_voice.speakerid.access import PROFILES
 from local_satellite.session import Session
 
@@ -379,6 +380,19 @@ async def test_a_track_that_cannot_be_opened_is_not_shown_as_recording(tmp_path,
         await until(lambda: "NOT RECORDING" in r.s.state_line())
 
 
+@pytest.mark.parametrize("gone", ["deleted", "moved away"])
+async def test_a_recording_folder_that_is_gone_is_noticed_with_the_next_turn(tmp_path, gone):
+    async with Running(FakeRoom(), stt=Stt("Librarian, hi"), environ=recorder_env(tmp_path)) as r:
+        assert "[RECORDING]" in r.s.state_line()
+        if gone == "deleted":
+            shutil.rmtree(tmp_path / "raw")
+        else:
+            (tmp_path / "raw").rename(tmp_path / "bin")  # as a desktop's trash does: the open file is still there
+        r.room.speak(wake_and())
+        await until(lambda: r.brain.asked)
+        assert "NOT RECORDING" in r.s.state_line() and "[RECORDING]" not in r.s.state_line()
+
+
 async def test_a_recording_covers_a_day_at_most_so_that_old_ones_can_expire(tmp_path):
     async with Running(FakeRoom(), config(listening={"idle_s": 1.0}, recording={"consent": True}), stt=Stt("Librarian, one", "Librarian, two"),
                        environ=recorder_env(tmp_path)) as r:
@@ -632,3 +646,19 @@ async def test_local_satellite_sends_spoken_question_only_for_spoken_followup():
     assert seen[0] == ("play Hammett", "wake", None)
     assert seen[1] == ("Yes.", "followup", "Did you mean Dashiell Hammett?")
     assert seen[2] == ("Sure, buy it.", "followup", None)
+
+
+def test_check_says_when_sound_was_last_written_to_the_recording_folder(tmp_path, monkeypatch):
+    from local_satellite.__main__ import _recording_words
+
+    monkeypatch.setenv("ONMYSAYSO_RAW_AUDIO_DIR", str(tmp_path / "raw"))
+    monkeypatch.setenv("ONMYSAYSO_RAW_AUDIO_ACCOUNT", "*")
+    cfg = config(recording={"consent": True})
+    assert "recording is ON; the folder" in _recording_words(cfg) and "is not there" in _recording_words(cfg)
+    call = CallAudioLog(str(tmp_path / "raw"), 16000)
+    mic = RawAudioCapture(str(call.path), ACCOUNT)
+    assert _recording_words(cfg).endswith("no sound written there yet")
+    mic.write(b"\x01\x02" * 100)
+    mic.close()
+    call.close()
+    assert "sound last written 20" in _recording_words(cfg)
