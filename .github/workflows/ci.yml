@@ -352,11 +352,24 @@ jobs:
         run: |
           mkdir -p "$RUNNER_TEMP/flaky-plan"
           plan_file="$RUNNER_TEMP/flaky-plan/plan.json"
-          cleanup() { [ -d "$RUNNER_TEMP/base" ] && git worktree remove --force "$RUNNER_TEMP/base" >/dev/null 2>&1 || true; }
+          hook="$GITHUB_WORKSPACE/.git/hooks/post-checkout"
+          cleanup() { rm -f "$hook"; [ -d "$RUNNER_TEMP/base" ] && git worktree remove --force "$RUNNER_TEMP/base" >/dev/null 2>&1 || true; }
           trap cleanup EXIT
           if [ "$EVENT" = "pull_request" ]; then
             uv sync --locked --quiet
             git worktree add --detach --quiet "$RUNNER_TEMP/base" "$BASE"
+            # The planner (from the base commit) collects the base tests in a worktree of its own, which lacks the compiled module.
+            # A planner that cannot build it (no _build_compiled) gets it from git's post-checkout hook, run in that new worktree.
+            if ! grep -qs "def _build_compiled" "$RUNNER_TEMP/base/checks/flaky.py"; then
+              cat > "$hook" <<'HOOK'
+          #!/bin/sh
+          set -e
+          unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE
+          [ -f libs/onmysayso-policy/pyproject.toml ] || exit 0
+          UV_PROJECT_ENVIRONMENT="$RUNNER_TEMP/base-venv" uv sync --locked --quiet --package onmysayso-policy
+          HOOK
+              chmod +x "$hook"
+            fi
             if grep -qs -- "--github-output" "$RUNNER_TEMP/base/checks/flaky.py"; then
               (cd "$RUNNER_TEMP/base" && PYTHONPATH="$RUNNER_TEMP/base" "$GITHUB_WORKSPACE/.venv/bin/python" -m checks.flaky plan --base "$BASE" --root "$GITHUB_WORKSPACE" --exceptions "$RUNNER_TEMP/base/checks/flaky_exceptions.toml" --out "$plan_file" --github-output "$GITHUB_OUTPUT")
             else

@@ -14,6 +14,7 @@ import os
 import re
 import struct
 import threading
+import time
 import urllib.parse
 import zipfile
 from collections.abc import Callable, Iterator
@@ -143,6 +144,14 @@ def is_drm_protected(path: Path, *, limits: EpubLimits | None = None) -> bool:
     return False
 
 
+def inside(folder: Path, path: Path) -> bool:
+    """``path`` is a file that really lies in ``folder``: no ``..`` and no link that leads out of it."""
+    try:
+        return path.resolve(strict=True).is_relative_to(folder.resolve(strict=True)) and path.is_file()
+    except (OSError, RuntimeError, ValueError):
+        return False
+
+
 def _read_metadata_fast(path: Path) -> tuple[str, str, bool]:
     """Read title, author, and DRM status without parsing every chapter."""
     protected = is_drm_protected(path)
@@ -224,7 +233,7 @@ class EbookShelf:
             return []
         found: list[EbookEntry] = []
         for path in sorted(self.root.rglob("*.epub")):
-            if not path.is_file():
+            if not inside(self.root, path):
                 continue
             title, author, protected = _read_metadata_fast(path)
             found.append(EbookEntry(_ebook_id(path), title, author, path, protected=protected))
@@ -264,13 +273,17 @@ class EbookShelf:
             return dict(self._progress.get(item_id) or {})
 
     def save_progress(self, item_id: str, *, chapter_index: int, sentence_index: int = 0,
-                      position_s: float = 0.0, total_chapters: int = 0) -> None:
+                      position_s: float = 0.0, total_chapters: int = 0, pct: float | None = None,
+                      finished: bool = False) -> None:
         with self._lock:
             self._progress[item_id] = {
                 "chapter_index": max(0, int(chapter_index)),
                 "sentence_index": max(0, int(sentence_index)),
                 "position_s": round(max(0.0, float(position_s)), 1),
                 "total_chapters": max(0, int(total_chapters)),
+                "at": round(time.time(), 1),
+                "pct": round(float(pct), 2) if pct is not None else None,
+                "finished": bool(finished),
             }
             snapshot = dict(self._progress)
         if self.progress_path is None:
@@ -291,11 +304,14 @@ class EbookShelf:
             chapters, marks = self._marks.get((item_id, chapter_index, marks_key), (0, []))
             sentence = max((i for at, i in list(marks) if at <= position_s), default=None)
         if ended:  # after the last one, the book begins again
-            self.save_progress(item_id, chapter_index=(chapter_index + 1) % max(1, chapters), total_chapters=chapters)
+            self.save_progress(item_id, chapter_index=(chapter_index + 1) % max(1, chapters), total_chapters=chapters,
+                               finished=chapter_index + 1 >= chapters > 0)
         elif sentence is not None:
             self.save_progress(item_id, chapter_index=chapter_index, sentence_index=sentence, position_s=position_s, total_chapters=chapters)
 
     def read_book(self, entry: EbookEntry) -> Book:
+        if self.root is not None and not inside(self.root, entry.path):
+            raise EpubError("That file is not in the ebook folder.")
         if entry.protected or is_drm_protected(entry.path):
             raise EpubDrmError("This ebook is copy-protected (DRM), so I cannot read it aloud.")
         return read_epub(entry.path)

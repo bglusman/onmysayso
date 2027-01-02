@@ -29,3 +29,5 @@ KOReader. Does not import the core; the core does not name it.
 ## Standalone
 `git sparse-checkout set libs/onmysayso-books libs/onmysayso-client libs/onmysayso-protocol libs/onmysayso-voice libs/onmysayso-providers`,
 then `uv run --package onmysayso-books pytest libs/onmysayso-books/tests`.
+Book sources (`sources.py`, one `BookSource` interface): Booklore, OPDS, Calibre, a folder, with a KOReader login's place first.
+To add one, subclass `BookSource` and add it in `wiring.open_shelves`. The core's settings are in `core-py/README.md`.

@@ -45,7 +45,8 @@ def _route(**facts: Any) -> dict[str, Any]:
 
 
 def _books(**facts: Any) -> dict[str, Any]:
-    return {"speaker_profile": "adult", "speaker_guest": False, "speaker_child": False, "speaker_voice_known": True, "perhaps_the_tv": False, "private_turn": False, **facts}
+    return {"speaker_profile": "adult", "speaker_guest": False, "speaker_child": False, "speaker_voice_known": True, "perhaps_the_tv": False, "private_turn": False,
+            "speaker_is_owner": True, "owner_set": True, "other_adults": False, **facts}
 
 
 def _start(**facts: Any) -> dict[str, Any]:
@@ -163,8 +164,8 @@ RULES: tuple[Rule, ...] = (
           ("A child tries to remind someone else", {"profile": "child", "lowered": False, "guest": False, "child": True, "private_turn": False, "perhaps_the_tv": False}),
           ("A private turn tries to remind someone else", {"profile": "adult", "lowered": False, "guest": False, "child": False, "private_turn": True, "perhaps_the_tv": False}))),
     Rule("books", "Who may open the ebook shelf", "Somebody asks for a book to be read, or how much of it is left. The shelf and the place in the book belong to one person.",
-         "Only a grown-up whose voice is known, on an ordinary turn. Nobody else, and nothing that may be the television.",
-         (("Maya asks for the book", _books()), ("Theo, a child", _books(speaker_profile="child", speaker_child=True)), ("A guest", _books(speaker_profile="guest", speaker_guest=True)),
+         "Only the grown-up whose book account it is, known by voice, on an ordinary turn; other grown-ups too where the household allows it. Nobody else, and nothing that may be the television.",
+         (("Maya asks for the book", _books()), ("Jonas, another grown-up", _books(speaker_is_owner=False)), ("Theo, a child", _books(speaker_profile="child", speaker_child=True)), ("A guest", _books(speaker_profile="guest", speaker_guest=True)),
           ("A voice nobody knows", _books(speaker_profile="unknown", speaker_voice_known=False)), ("Perhaps the television", _books(perhaps_the_tv=True)))),
     Rule("calendar_access", "Who may hear a calendar", "Somebody asks what is on today, tomorrow or this week. Read this calendar to them?",
          "The household's calendars to adults, teens and children. A person's calendar only to that person, recognized by this turn's own voice or device, and one marked private not in a shared room. Nothing to guests, unknown voices, lowered turns, or anything that may be the television.",

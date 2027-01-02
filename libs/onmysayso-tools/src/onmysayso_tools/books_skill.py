@@ -2,19 +2,21 @@
 
 Every word of a spoken request must be accounted for; leftover words return ``None``
 so the turn hands on rather than acting on a partial match. Reading aloud needs a
-``BookPlayer`` implementation, which is not connected yet. Access to the
+``BookPlayer``: ``books_player.AccountBookPlayer`` streams to the device that asks. What to do with a name is decided by the
+read-only look-up in ``offer``. Access to the
 owner's Booklore account is governed by the ``books`` policy decision (default:
 identified grown-ups only; children, guests, unknown voices, TV-doubtful turns, and
-private turns are refused).
+private turns are refused). Of the grown-ups, only the account's owner
+(``books.owner``) is answered unless ``books.other_adults`` is set.
 """
 
 from __future__ import annotations
 
 import logging
 import re
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
-from typing import Any, Protocol
+from typing import Any, Protocol, cast
 
 from onmysayso_tools.form import (
     Ask,
@@ -29,6 +31,7 @@ from onmysayso_tools.form import (
     OpenForm,
     parse_duration_text,
 )
+from onmysayso_tools.offer import Offer, offer
 from onmysayso_tools.skill_spec import Asker, PolicyLimit, Skill, SkillLlm, SkillResult, SkillStatus
 from onmysayso_voice.speakerid.access import Cap
 
@@ -37,6 +40,8 @@ log = logging.getLogger(__name__)
 BOOKS_DECISION = "books"
 DEFAULT_REWIND_S = 30.0
 _MAX_DISAMBIG_OPTIONS = 3
+# What a model is told when it asks the skill for what is left to whatever else plays.
+LEFT_ELSEWHERE = "The books skill cannot do that here. Use the media tool for whatever plays."
 
 _LEAD_POLITE_RE = re.compile(
     r"^(?:(?:hey|hi|hello|please|thanks|thank\s+you|okay|ok|alright|well|so|"
@@ -135,6 +140,11 @@ _UNHANDLED_TAIL_RE = re.compile(
     r"and\s+(?:turn|switch|set|dim|play|pause|stop|remind|tell|ask))\b",
     re.I,
 )
+_YES_RE = re.compile(r"^(?:(?:yes|yeah|yep|sure|ok|okay)(?:[ ,]+(?:please|go\s+(?:ahead|on)|do))?|"
+                     r"please(?:\s+do)?|go\s+(?:ahead|on)(?:\s+please)?|do\s+that|read\s+it)[.! ]*$", re.I)
+# Words that are no book's name when no book has them: such a request is somebody else's.
+_NOT_A_TITLE = re.compile(r"\b(?:lists?|messages?|e-?mails?|news|recipes?|weather|forecast|score|timers?|alarms?|reminders?|calendar)\b",
+                          re.I)
 _CANCEL_RE = re.compile(r"^(?:cancel|never\s*mind|forget\s+it|none(?:\s+of\s+them)?|stop|no(?:\s+thanks)?)$", re.I)
 _ORDINALS = {
     "1": 0, "one": 0, "first": 0, "the first": 0, "the first one": 0, "first one": 0, "number 1": 0, "number one": 0,
@@ -149,6 +159,8 @@ _REFUSALS = {
     "guest": "Guests don't have access to the owner's books.",
     "child": "Children don't have access to the owner's books.",
     "adult_only": "Only an identified grown-up can open the owner's books.",
+    "not_owner": "These are another person's books, so I can't open them for you.",
+    "no_owner": "I don't know whose books these are, so I haven't opened them. The books owner setting says whose.",
     "policy_error": "I couldn't check book access policy, so nothing was opened.",
 }
 
@@ -163,6 +175,9 @@ class BooksFacts:
     speaker_voice_known: bool
     perhaps_the_tv: bool
     private_turn: bool
+    speaker_is_owner: bool  # of the book account
+    owner_set: bool
+    other_adults: bool  # the household lets other grown-ups open them too
 
 
 @dataclass(frozen=True)
@@ -177,7 +192,7 @@ BOOKS_FALLBACK = BooksOutcome(False, "policy_error")
 
 
 def decide_books(facts: BooksFacts) -> BooksOutcome:
-    """Default policy: only an identified grown-up may access the owner's books; private/TV/child/guest denied."""
+    """Default policy: only the account's owner, identified and grown up, or another grown-up where the household allows it."""
     checks = (
         (facts.private_turn, "private_turn"),
         (facts.perhaps_the_tv, "perhaps_the_tv"),
@@ -185,6 +200,7 @@ def decide_books(facts: BooksFacts) -> BooksOutcome:
         (facts.speaker_guest or facts.speaker_profile == "guest", "guest"),
         (facts.speaker_child or facts.speaker_profile == "child", "child"),
         (facts.speaker_profile != "adult", "adult_only"),
+        (not (facts.other_adults or facts.speaker_is_owner), "not_owner" if facts.owner_set else "no_owner"),
     )
     for hit, reason in checks:
         if hit:
@@ -205,6 +221,13 @@ class BookSummary:
     chapter_title: str = ""
     chapter_minutes_left: float | None = None
     book_minutes_left: float | None = None
+    started: bool | None = None  # None: taken from ``pct`` and ``last_read_at``
+    finished: bool = False
+
+    @property
+    def in_progress(self) -> bool:
+        started = self.started if self.started is not None else self.pct > 0 or self.last_read_at is not None
+        return started and not self.finished
 
 
 @dataclass(frozen=True)
@@ -222,12 +245,15 @@ class ReadingStatus:
     playing: bool = False
     saved: bool | None = None
     save_reason: str = ""
+    problem: str = ""  # why it could not be started, to be said as it is
 
 
 class BookPlayer(Protocol):
     """Playback interface behind which satellite audio output connects."""
 
-    def start(self, book: BookSummary, *, rewind_s: float = 0.0) -> ReadingStatus: ...
+    def start(self, book: BookSummary, *, rewind_s: float = 0.0, restart: bool = False) -> ReadingStatus:
+        """``restart``: from the beginning, and the saved place moves with it. Only after the person was asked."""
+        ...
     def resume(self) -> ReadingStatus | None: ...
     def stop(self) -> ReadingStatus | None: ...
     def rewind(self, seconds: float) -> ReadingStatus | None: ...
@@ -243,11 +269,18 @@ class BooksHost(Protocol):
     speaker_voice_known: bool
     perhaps_the_tv: bool
     private_turn: bool
-    player: BookPlayer
+    speaker_is_owner: bool
+    owner_set: bool
+    other_adults: bool
+    player: BookPlayer | None  # None: nothing here reads aloud
 
+    other_playback: bool  # audiobooks or ebooks can be played by other means
+
+    def playing_here(self) -> bool: ...
     def decide(self, facts: BooksFacts) -> BooksOutcome: ...
     def reading(self) -> list[BookSummary]: ...
     def find(self, query: str) -> list[BookSummary]: ...
+    def unreachable(self) -> tuple[str, ...]: ...  # sources that did not answer the last look-up
 
 
 class BookProtectedError(ValueError):
@@ -324,6 +357,105 @@ def parse_books_command(text: str) -> BooksIntent | None:
     return None
 
 
+def left_to_other_playback(action: str, host: BooksHost) -> bool:
+    """With nothing here to read aloud, whether ``action`` is for whatever else plays: media, or ebooks on a device."""
+    if _get_player(host) is not None:
+        return False
+    if action in ("read_title", "resume", "stop", "rewind"):
+        return True
+    if not host.other_playback or action not in ("read_current", "where", "left_chapter", "left_book"):
+        return False
+    # A question of place or time is about what plays or is paused here, and for whoever may not open the shelf about theirs.
+    return action == "read_current" or host.playing_here() or not _check_policy(host).allow
+
+
+def _for_something_else(intent: BooksIntent, text: str, host: BooksHost) -> bool:
+    """The same for spoken words, which also say whether a book of the shelf is meant at all."""
+    if _get_player(host) is not None:
+        return False
+    if left_to_other_playback(intent.action, host) or (intent.action == "where" and not intent.explicit):
+        return True
+    # Beside audiobooks, "what chapter am I on" may be about one of those: only "... book" is the shelf's.
+    return host.other_playback and re.search(r"\bbook\b", text, re.I) is None
+
+
+class _Shelf(Protocol):
+    """The part of the owner's library (``onmysayso_books.sources.Library``) that is asked."""
+
+    def reading(self) -> list[Any]: ...
+    def find(self, query: str) -> list[Any]: ...
+
+
+def _book_summary(book: Any) -> BookSummary:
+    """One ``ShelfBook`` for this skill."""
+    return BookSummary(book.book_id, book.title, book.author, last_read_at=book.last_read_at, pct=book.pct,
+                       started=book.started, finished=book.finished)
+
+
+@dataclass(frozen=True)
+class ShelfHost:
+    """The ``BooksHost`` of one turn: the owner's library, the ``books`` decision and what plays in the place."""
+
+    _shelf: _Shelf
+    _decide: Callable[[BooksFacts], BooksOutcome]
+    _place: Any  # its ``media`` tool and the one that quietens a room, either of which may be None
+    _room: str | None
+    _device_id: str
+    speaker_profile: str
+    speaker_guest: bool
+    speaker_child: bool
+    speaker_voice_known: bool
+    perhaps_the_tv: bool
+    private_turn: bool
+    speaker_is_owner: bool
+    owner_set: bool
+    other_adults: bool
+    _on_read: Callable[[], None]  # what comes off the shelf is the owner's: the reply is kept private
+    _caller: Any = None  # the device that asks (``media.CallerTarget``)
+
+    @property
+    def player(self) -> BookPlayer | None:
+        """None: no voice server, no speaker tool or a device that plays no sound, so nothing is read aloud."""
+        media = self._place.media
+        if getattr(media, "account_books", None) is None or self._caller is None or not self._caller.can_play:
+            return None
+        from onmysayso_tools.books_player import AccountBookPlayer  # it imports the speaker tool, which this module must not
+
+        return AccountBookPlayer(media, self._caller)
+
+    def allowed(self) -> bool:
+        """Whether this turn may hear the owner's books."""
+        return _check_policy(cast("BooksHost", self)).allow
+
+    def unreachable(self) -> tuple[str, ...]:
+        return tuple(getattr(self._shelf, "failed", ()))
+
+    @property
+    def other_playback(self) -> bool:
+        """Audiobooks or ebooks can be played by other means."""
+        media = self._place.media
+        return media is not None and ((media.config.audiobooks and media.abs is not None) or media.ebooks is not None)
+
+    def decide(self, facts: BooksFacts) -> BooksOutcome:
+        return self._decide(facts)
+
+    def playing_here(self) -> bool:
+        here = self._place.quieter
+        return here is not None and (here.holds_book_here(self._room)
+                                     or here.asked_here(self._room, "stop", device_id=self._device_id) is not None)
+
+    def reading(self) -> list[BookSummary]:
+        return self._read(self._shelf.reading())
+
+    def find(self, query: str) -> list[BookSummary]:
+        return self._read(self._shelf.find(query))
+
+    def _read(self, books: list[Any]) -> list[BookSummary]:
+        if books:
+            self._on_read()
+        return [_book_summary(b) for b in books]
+
+
 def _format_minutes(minutes: float | None) -> str:
     if minutes is None:
         return "an unknown amount of time"
@@ -338,6 +470,10 @@ def _format_minutes(minutes: float | None) -> str:
         return f"about {h_part}"
     m_part = f"{mins} minute" if mins == 1 else f"{mins} minutes"
     return f"about {h_part} and {m_part}"
+
+
+def _so_far(st: ReadingStatus) -> str:
+    return f" You're at {round(st.pct)} percent of {st.title}." if st.pct > 0 else ""
 
 
 def _format_label(title: str, author: str) -> str:
@@ -364,6 +500,9 @@ def _check_policy(host: BooksHost) -> BooksOutcome:
             speaker_voice_known=host.speaker_voice_known,
             perhaps_the_tv=host.perhaps_the_tv,
             private_turn=host.private_turn,
+            speaker_is_owner=host.speaker_is_owner,
+            owner_set=host.owner_set,
+            other_adults=host.other_adults,
         )
     )
 
@@ -395,12 +534,58 @@ def _status_or_current(host: BooksHost) -> ReadingStatus | None:
     )
 
 
-def _start_book(host: BooksHost, book: BookSummary) -> SkillResult:
+def _unreachable(host: BooksHost) -> str:
+    ask = getattr(host, "unreachable", None)
+    return " and ".join(ask()) if ask is not None else ""
+
+
+def _plain_title(title: str) -> str:
+    said = title.lower().replace("&", " and ").replace("'", "").replace("\u2019", "")
+    return re.sub(r"^(?:the|a|an) ", "", " ".join(re.findall(r"[^\W_]+", said)))
+
+
+def _look_up(host: BooksHost, query: str, matches: list[BookSummary]) -> Offer[BookSummary]:
+    said = _plain_title(query.rpartition(" by ")[0] or query)
+
+    def exact(book: BookSummary) -> bool:
+        titles = {_plain_title(book.title), _plain_title(query)}
+        # Said without its subtitle, and nothing else it could be.
+        short = len(matches) == 1 and _plain_title(re.split(r": | - | \(", book.title)[0]) == said
+        return len(titles) == 1 or _plain_title(book.title) == said or short
+
+    return offer(matches, exact=exact, going=lambda b: b.in_progress, sure=not _unreachable(host))
+
+
+def _question(host: BooksHost, book: BookSummary) -> str:
+    """The one thing to ask before ``book`` is read."""
+    label = _format_label(book.title, book.author)
+    away = _unreachable(host)
+    lead = f"I couldn't reach {away}, so your place may be old. " if away else ""
+    if book.finished:
+        return f"{lead}You've finished {label}. Shall I read it again from the start? Your saved place would move back."
+    if book.in_progress:
+        return f"{lead}Did you mean {label}? Shall I go on with it?"
+    return f"{lead}I have {label}, which you haven't started. Shall I read it from the start?"
+
+
+def _ask(call: FormTurnCall, host: BooksHost, query: str, books: list[BookSummary], *, confirm: bool) -> Ask:
+    saved = [{"book_id": b.book_id, "title": b.title, "author": b.author, "finished": b.finished} for b in books]
+    form = OpenForm(form_name="books", values={"action": "read_title", "query": query, "candidates": saved, "confirm": confirm},
+                    asked_field="book_id", private=bool(host.private_turn))
+    question = _question(host, books[0]) if confirm else _format_disambig(books)
+    return Ask(question, call.store.put(call.ctx.key, form))
+
+
+def _start_book(host: BooksHost, book: BookSummary, *, restart: bool = False) -> SkillResult:
     player = _get_player(host)
     if player is None:
-        return SkillResult(SkillStatus.FAILED, "Playback isn't set up here.", reason="no_player")
-    st = player.start(book)
+        at = f"You're at {round(book.pct)} percent of " if book.pct > 0 else "Your book is "
+        return SkillResult(SkillStatus.FAILED, f"{at}{_format_label(book.title, book.author)}, but I can't read it aloud here yet.",
+                           reason="no_player")
+    st = player.start(book, restart=True) if restart else player.start(book)
     if not st.playing:
+        if st.problem:
+            return SkillResult(SkillStatus.FAILED, st.problem, reason="not_playing")
         return SkillResult(SkillStatus.FAILED, f"I couldn't start reading {_format_label(st.title, st.author)}.", reason="not_playing")
     where = f" in {st.chapter_title}" if st.chapter_title else ""
     pct_txt = f" at {round(st.pct)} percent" if st.pct > 0 else ""
@@ -438,12 +623,21 @@ def run_books(args: Mapping[str, Any], host: BooksHost) -> SkillResult:
         return SkillResult(SkillStatus.FAILED, "I couldn't reach your book shelf right now.", reason="shelf_error")
 
 
+def _not_found(host: BooksHost, query: str) -> str:
+    away = _unreachable(host)
+    if away:
+        return f"I couldn't reach {away}, so I can't tell whether you have {query}."
+    return f"I couldn't find a book called {query}."
+
+
 def _run_books_inner(args: Mapping[str, Any], host: BooksHost) -> SkillResult:
     action = str(args.get("action") or "").strip().lower()
     if action == "read_current":
         reading = host.reading()
         if not reading:
-            return SkillResult(SkillStatus.FAILED, "You don't have a book in progress right now.")
+            away = _unreachable(host)
+            said = f"I couldn't reach {away}, and I have no other book in progress." if away else "You don't have a book in progress right now."
+            return SkillResult(SkillStatus.FAILED, said, reason="unreachable" if away else "no_book")
         return _start_book(host, reading[0])
 
     if action == "read_title":
@@ -456,15 +650,25 @@ def _run_books_inner(args: Mapping[str, Any], host: BooksHost) -> SkillResult:
                 chosen = next((b for b in host.find(query) if b.book_id == book_id), None)
             if chosen is None:
                 return SkillResult(SkillStatus.FAILED, "I couldn't find that book anymore.")
-            return _start_book(host, chosen)
+            return _start_book(host, chosen, restart=args.get("restart") is True)
         if not query:
             return SkillResult(SkillStatus.FAILED, "Which book would you like me to read?")
         matches = host.find(query)
         if not matches:
-            return SkillResult(SkillStatus.FAILED, f"I couldn't find a book called {query}.")
-        if len(matches) == 1:
-            return _start_book(host, matches[0])
-        return SkillResult(SkillStatus.FAILED, _format_disambig(matches), reason="ambiguous")
+            return SkillResult(SkillStatus.FAILED, _not_found(host, query))
+        if _get_player(host) is None:
+            if len(matches) == 1:
+                return _start_book(host, matches[0])
+            return SkillResult(SkillStatus.FAILED, _format_disambig(matches), reason="ambiguous")
+        found = _look_up(host, query, matches)
+        if found.verdict == "start":
+            return _start_book(host, found.items[0])
+        if found.verdict == "choose":
+            return SkillResult(SkillStatus.FAILED, _format_disambig(list(found.items)), reason="ambiguous")
+        # A yes could not be tied to this answer, so the words that ask again are given.
+        book = found.items[0]
+        return SkillResult(SkillStatus.FAILED, f"I have {_format_label(book.title, book.author)}. "
+                           f"To hear it, say: read me the book {book.title}.", reason="ambiguous")
 
     if action == "resume":
         player = _get_player(host)
@@ -506,21 +710,27 @@ def _run_books_inner(args: Mapping[str, Any], host: BooksHost) -> SkillResult:
     if action == "where":
         st = _status_or_current(host)
         if st is None:
-            return SkillResult(SkillStatus.FAILED, "You don't have a book open right now.")
+            return SkillResult(SkillStatus.FAILED, "You don't have a book open right now.", reason="no_book")
         ch_part = f", in {st.chapter_title}" if st.chapter_title else (f", chapter {st.chapter_index}" if st.chapter_index else "")
+        if st.pct <= 0 and not ch_part:
+            return SkillResult(SkillStatus.OK, f"You're reading {_format_label(st.title, st.author)}, but I can't tell how far you are.")
         return SkillResult(SkillStatus.OK, f"You're at {round(st.pct)} percent of {_format_label(st.title, st.author)}{ch_part}.")
 
     if action == "left_chapter":
         st = _status_or_current(host)
         if st is None:
-            return SkillResult(SkillStatus.FAILED, "You don't have a book open right now.")
+            return SkillResult(SkillStatus.FAILED, "You don't have a book open right now.", reason="no_book")
         ch_name = st.chapter_title or "this chapter"
+        if st.chapter_minutes_left is None:
+            return SkillResult(SkillStatus.OK, f"I can't tell how much is left in {ch_name}.{_so_far(st)}")
         return SkillResult(SkillStatus.OK, f"There is {_format_minutes(st.chapter_minutes_left)} left in {ch_name}.")
 
     if action == "left_book":
         st = _status_or_current(host)
         if st is None:
-            return SkillResult(SkillStatus.FAILED, "You don't have a book open right now.")
+            return SkillResult(SkillStatus.FAILED, "You don't have a book open right now.", reason="no_book")
+        if st.book_minutes_left is None:
+            return SkillResult(SkillStatus.OK, f"I can't tell how long is left in {st.title}.{_so_far(st)}")
         return SkillResult(SkillStatus.OK, f"There is {_format_minutes(st.book_minutes_left)} left in {st.title}.")
 
     return SkillResult(SkillStatus.FAILED, "I didn't understand that book request.")
@@ -543,6 +753,12 @@ def _pick_candidate(text: str, raw_candidates: list[dict[str, str]]) -> dict[str
     return hits[0] if len(hits) == 1 else None
 
 
+def _executed(res: SkillResult) -> Executed:
+    """What a dispatched book action says, kept private; a failure without words of its own never says "Done"."""
+    ok = res.status is SkillStatus.OK
+    return Executed(str(res.value or ("Done." if ok else "I couldn't do that with your book.")), changed=ok, failed=not ok, private=True)
+
+
 def _run_books_turn(call: FormTurnCall) -> FormTurnOutcome:
     raw_host = call.ctx.extra.get("books_host")
     host: BooksHost | None = raw_host if raw_host is not None else None
@@ -555,25 +771,9 @@ def _run_books_turn(call: FormTurnCall) -> FormTurnOutcome:
         return HandOn("books_not_configured", mine=False)
 
     if open_form is not None and open_form.values.get("candidates"):
-        norm = _strip_polite(call.text)
-        if _CANCEL_RE.match(norm):
-            call.store.clear(key)
-            return Executed("Okay, nothing started.")
-        raw_cands = list(open_form.values["candidates"])
-        picked = _pick_candidate(call.text, raw_cands)
-        if picked is not None:
-            gate = _check_policy(host)
-            if not gate.allow:
-                call.store.clear(key)
-                return Executed(_REFUSALS.get(gate.reason, _REFUSALS["policy_error"]), failed=True)
-            call.store.clear(key)
-            res = call.dispatch({"action": "read_title", "book_id": picked["book_id"], "query": picked["title"]})
-            if isinstance(res, SkillResult):
-                return Executed(str(res.value or "Done."), changed=res.status is SkillStatus.OK, failed=res.status is not SkillStatus.OK)
-            return Executed(str(res or "Done."))
-        fresh = parse_books_command(call.text)
-        if fresh is None:
-            return HandOn("not_a_book_choice", mine=False)
+        chosen = _answered(call, host, open_form)
+        if chosen is not None:
+            return chosen
 
     if call.open_only:
         return HandOn("no_open_books_form", mine=False)
@@ -581,11 +781,28 @@ def _run_books_turn(call: FormTurnCall) -> FormTurnOutcome:
     intent = parse_books_command(call.text)
     if intent is None:
         return HandOn("not_a_books_command", mine=False)
+    player = _get_player(host)
+    # Before the policy: what is not about the shelf must not be answered with "I can't open the owner's books".
+    if _for_something_else(intent, call.text, host):
+        return HandOn("not_for_the_shelf", mine=False)
+    ours = player.status() if player is not None else None
+    if player is not None and ours is None:
+        if intent.action in ("stop", "rewind"):
+            return HandOn("no_book_playing", mine=False)
+        if intent.action in ("where", "left_chapter", "left_book") and host.other_playback and (
+                host.playing_here() or re.search(r"\bbook\b", call.text, re.I) is None):
+            return HandOn("about_something_else", mine=False)
 
     # Check policy before querying the shelf (never leak titles to unauthorized speakers).
     gate = _check_policy(host)
     if not gate.allow:
         call.store.clear(key)
+        if player is not None and intent.action == "stop":  # anybody may stop what is being read; nothing is told
+            player.stop()
+            return Executed("Stopped.")
+        if intent.action == "read_title" and not intent.explicit and (
+                _NOT_A_TITLE.search(intent.query) or (player is not None and host.other_playback)):
+            return HandOn("not_for_the_shelf", mine=False)
         return Executed(_REFUSALS.get(gate.reason, _REFUSALS["policy_error"]), failed=True)
 
     if intent.action == "rewind" and not _is_playing(host):
@@ -593,39 +810,75 @@ def _run_books_turn(call: FormTurnCall) -> FormTurnOutcome:
     if intent.action == "where" and not intent.explicit and not _is_playing(host):
         return HandOn("no_book_playing", mine=False)
 
-    if intent.action == "read_title":
-        try:
+    try:
+        if intent.action == "read_title":
             matches = host.find(intent.query)
-        except ValueError as exc:
-            if _is_protected_error(exc):
-                log.warning("books refused copy-protected book during %s: %s", intent.action, type(exc).__name__)
-                return Executed("That book is copy-protected, so I can't read it aloud.", failed=True)
-            raise
-        except (TimeoutError, OSError, RuntimeError) as exc:
-            log.warning("books shelf error during %s: %s", intent.action, type(exc).__name__)
-            return Executed("I couldn't reach your book shelf right now.", failed=True)
-        if len(matches) > 1:
-            saved = [{"book_id": b.book_id, "title": b.title, "author": b.author} for b in matches]
-            new_form = OpenForm(
-                form_name="books",
-                values={"action": "read_title", "query": intent.query, "candidates": saved},
-                asked_field="book_id",
-                private=bool(host.private_turn),
-            )
-            stored = call.store.put(key, new_form)
-            return Ask(_format_disambig(matches), stored)
-        if not matches:
-            if intent.explicit:
-                return Executed(f"I couldn't find a book called {intent.query}.", failed=True)
-            return HandOn("no_matching_book", mine=False)
-        res = call.dispatch({"action": "read_title", "book_id": matches[0].book_id, "query": intent.query})
-    else:
-        res = call.dispatch({"action": intent.action, "query": intent.query, "seconds": intent.seconds})
+            if not matches:
+                # "Read me the forecast" and a misheard title look alike: only words that name a book get an answer.
+                named = intent.explicit or " by " in intent.query
+                if named and not _NOT_A_TITLE.search(intent.query):
+                    return Executed(_not_found(host, intent.query), failed=True)
+                return HandOn("no_matching_book", mine=False)
+            if player is None:
+                if len(matches) > 1:
+                    return _ask(call, host, intent.query, matches, confirm=False)
+                chosen_book = matches[0]
+            else:
+                found = _look_up(host, intent.query, matches)
+                if found.verdict != "start":
+                    return _ask(call, host, intent.query, list(found.items), confirm=found.verdict == "confirm")
+                chosen_book = found.items[0]
+            res = call.dispatch({"action": "read_title", "book_id": chosen_book.book_id, "query": intent.query})
+        else:
+            if player is not None and ours is None and intent.action in ("read_current", "resume"):
+                reading = host.reading()
+                if reading and _unreachable(host):  # another place may be newer: asked, not assumed
+                    return _ask(call, host, reading[0].title, reading[:1], confirm=True)
+            res = call.dispatch({"action": intent.action, "query": intent.query, "seconds": intent.seconds})
+    except ValueError as exc:
+        if _is_protected_error(exc):
+            log.warning("books refused copy-protected book during %s: %s", intent.action, type(exc).__name__)
+            return Executed("That book is copy-protected, so I can't read it aloud.", failed=True)
+        raise
+    except (TimeoutError, OSError, RuntimeError) as exc:
+        log.warning("books shelf error during %s: %s", intent.action, type(exc).__name__)
+        return Executed("I couldn't reach your book shelf right now.", failed=True)
 
     call.store.clear(key)
+    if isinstance(res, SkillResult) and res.reason == "no_book" and player is None:
+        return HandOn("no_book_in_progress", mine=False)  # nothing to say about it: not claimed
     if isinstance(res, SkillResult):
-        return Executed(str(res.value or "Done."), changed=res.status is SkillStatus.OK, failed=res.status is not SkillStatus.OK)
-    return Executed(str(res or "Done."))
+        return _executed(res)
+    return Executed(str(res or "Done."), private=True)
+
+
+def _answered(call: FormTurnCall, host: BooksHost, open_form: OpenForm) -> FormTurnOutcome | None:
+    """The answer to "which book?" or "shall I read it?"; None when this turn is a new request."""
+    key = call.ctx.key
+    norm = _strip_polite(call.text)
+    said = " ".join(call.text.strip().strip(".!?").split())
+    if _CANCEL_RE.match(norm):
+        call.store.clear(key)
+        return Executed("Okay, nothing started.")
+    raw_cands = list(open_form.values["candidates"])
+    confirm = bool(open_form.values.get("confirm"))
+    picked = raw_cands[0] if confirm and (_YES_RE.match(said) or _YES_RE.match(norm)) else _pick_candidate(call.text, raw_cands)
+    if picked is None:
+        if parse_books_command(call.text) is None:
+            return HandOn("not_a_book_choice", mine=False)
+        return None
+    gate = _check_policy(host)
+    call.store.clear(key)
+    if not gate.allow:
+        return Executed(_REFUSALS.get(gate.reason, _REFUSALS["policy_error"]), failed=True)
+    if picked.get("finished") and not confirm:  # picked from a list: starting it over still moves the saved place
+        book = BookSummary(picked["book_id"], picked["title"], picked["author"], finished=True)
+        return _ask(call, host, picked["title"], [book], confirm=True)
+    args = {"action": "read_title", "book_id": picked["book_id"], "query": picked["title"]}
+    if picked.get("finished"):
+        args["restart"] = True
+    res = call.dispatch(args)
+    return _executed(res) if isinstance(res, SkillResult) else Executed(str(res or "Done."))
 
 
 BOOKS_FORM = Form(
@@ -657,6 +910,9 @@ def _may_read_books(who: Asker) -> bool:
             speaker_voice_known=who.profile != "unknown",
             perhaps_the_tv=False,
             private_turn=who.private_turn,
+            speaker_is_owner=True,  # whose the account is, is asked on the turn; this is about the role alone
+            owner_set=True,
+            other_adults=False,
         )
     ).allow
 
@@ -664,8 +920,8 @@ def _may_read_books(who: Asker) -> bool:
 BOOKS_SKILL = Skill(
     name="books",
     title="Books",
-    description="Read an ebook aloud from the place the person has reached, go back in it, or say how much of the book is left. Reading aloud on a device is not connected yet.",
-    examples=("read me my book", "how much is left in this chapter", "go back a bit"),
+    description="Say which ebook you are reading and how far you are in it, as a percentage. Only the owner of the book account is answered unless the household allows other grown-ups. Reads it aloud on the device that asks, from where you are, and goes back in it; a book you have not started is asked about first. Planned, not working yet: saying how much is left.",
+    examples=("where am I in my book", "read me my book"),
     read_args=lambda _t: None,
     run=_skill_run,
     speak=lambda r: r.value if isinstance(r.value, str) and r.value.strip() else "Done.",
@@ -680,4 +936,5 @@ BOOKS_SKILL = Skill(
     limits=(PolicyLimit(_may_read_books),),
     llm=SkillLlm.SOMETIMES,
     decision_model=True,
+    direct_reply=True,  # a chat model that asks for it gets nothing back to retell
 )

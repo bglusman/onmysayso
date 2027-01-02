@@ -198,6 +198,16 @@ class AbsClient:
         file = RangedFile(lambda start, length: self.fetch(playback, start, length))
         return IterableStreamSource(wav_from(file, playback.offset_s), "audio/wav")
 
+    def progress(self, item_id: str) -> tuple[float, float] | None:
+        """``(percent, last listened, epoch seconds)``; None for a book never started or a server that does not say."""
+        try:
+            got = self._call("GET", f"/api/me/progress/{_safe_id(item_id, 'item')}")
+            if not isinstance(got, dict) or got.get("isFinished"):
+                return None
+            return float(got.get("progress") or 0) * 100.0, float(got.get("lastUpdate") or 0) / 1000.0
+        except (AbsError, TypeError, ValueError):
+            return None  # never started answers 404
+
     def save_progress(self, item_id: str, current_s: float, duration_s: float) -> None:
         body: dict[str, Any] = {"currentTime": round(current_s, 1)}
         if duration_s > 0:
