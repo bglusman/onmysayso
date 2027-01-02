@@ -4,7 +4,7 @@ version = "0.1.0"
 description = "One admin API for the household's settings, and the page that uses it"
 requires-python = ">=3.12,<3.13"
 dependencies = [
-    "cryptography>=42",
+    "cryptography>=50",
     "ifaddr>=0.1.7",
     "uvicorn>=0.40",
     "zeroconf>=0.152.1",

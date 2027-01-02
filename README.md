@@ -30,14 +30,15 @@ Verified by automated tests and live household use (as of 2026-12-28):
 - **Plex music playback**: Plex music playback is not set up.
 - **Matrix end-to-end encrypted calls & chats**: Not implemented yet. Typed chat works in direct chats without encryption, and whoever runs the Matrix server can read it. Calls are joined only in unencrypted rooms with `allow_unencrypted_rooms = true`, a setting for a first test.
 - **In-place update rollbacks**: `onmysayso setup rollback` refuses to roll back a run that replaced code on an existing installation and prints how to set the desired `commit` in your site file and re-apply.
-- **The old name is still in it**: the default wake word of the computer satellite is "Librarian", from an earlier name of the project, and some settings and voices are called that too. You can set other phrases; the default will change.
+- **The old name is still in it**: a computer satellite whose config names no `phrases` still listens for "Librarian", from an earlier name of the project, and some settings and voices are called that too. The example config uses "Say So".
 - **Untested ESPHome hardware**: FutureProofHomes Satellite1, `linux-voice-assistant`, ReSpeaker XVF3800, and EchoMuse/echo-dot-assist are untested.
 
 ## What you need
 
 - **Hardware**:
   - A Debian/Ubuntu host or container for `core-py` (and optional local CPU `llama-server` or Wyoming services).
-  - A Mac (Apple silicon) or Linux machine to run `apps/local-satellite`, `apps/esphome-satellite`, and optionally `apps/mlx-stt-server` / `apps/ha-chatterbox-tts`.
+  - A Mac (Apple silicon; the default install needs macOS 14 or later) or Linux (x86_64 or 64-bit ARM) machine to run `apps/local-satellite`, `apps/esphome-satellite`, and optionally `apps/mlx-stt-server` / `apps/ha-chatterbox-tts`.
+  - **Intel Macs are not supported**: the current `cryptography` releases, which carry security fixes, do not publish for them. There `uv sync` stops with "The current Python platform is not compatible with the lockfile's supported environments". The hardware can still be a satellite if it runs Linux instead of macOS (not tried by us on Mac hardware).
   - Optionally, an ESPHome-class voice device (such as Home Assistant Voice Preview Edition) on your LAN.
 - **Accounts & services**:
   - Home Assistant URL and long-lived access token (optional: set `"dry_run": true` in `ha` to test without controlling devices).
@@ -114,7 +115,7 @@ run `sudo onmysayso-admin-apply --refresh-page` so the page sees the file.
 **Change, update, remove.** Always `sudo .venv/bin/onmysayso setup plan`, and then the command in its last line.
 
 - Settings are in `onmysayso.site.toml`; every one is described in `deploy/<component>/component.toml`.
-- Update: `git pull`, `uv sync --locked`, and put what `git rev-parse HEAD` prints into `commit` in that file.
+- Update: `git pull`, `uv sync --locked` (add `--extra wake` if a local satellite runs from this checkout), and put what `git rev-parse HEAD` prints into `commit` in that file.
 - Home Assistant: `ha_url = "http://<address>:8123"` and `ha_token_env = "HA_TOKEN"` under `[components.core.config]`, and the token in
   `secrets.env` as above. From then on it really switches things. By itself that is only one light called `light.office_lamp`: for the
   rest of the home set `"home_tool": true` under `ha` in `/etc/onmysayso/household.json`, then
@@ -138,15 +139,15 @@ This is the path by hand, with a microphone and a speaker, and without services.
 1. **Install Python dependencies** (Python 3.12 and `uv` 0.14.0):
    ```sh
    unset UV_ENV_FILE
-   uv sync --locked
+   uv sync --locked --extra wake      # `wake` is what the local satellite example's wake phrase needs
    ```
-   *How to tell it worked:* exits 0 and creates `.venv` (about 1 GB).
+   *How to tell it worked:* exits 0 and creates `.venv` (1 to 2 GB; 1.8 GB on an Apple silicon Mac).
 2. **Prepare a household config and device token** (do not commit your copy):
    ```sh
    cp docs/examples/household.example.json household.json
    python3 -c 'import hashlib, secrets; t = secrets.token_urlsafe(32); print("token:", t); print("sha256:", hashlib.sha256(t.encode()).hexdigest())'
    ```
-   Edit `household.json`: replace `token_sha256` with the printed hash, `state_dir` with a writable directory, and `llm.url` / `llm.model` with your OpenAI-compatible chat endpoint. Keep `ha.dry_run: true` if you are not connecting Home Assistant yet (and remove `ha.token_env` if you have no `HA_TOKEN`). Save the printed `<token>` for terminal 2 in step 5, and export the core's keys in terminal 1:
+   Edit `household.json`: replace `token_sha256` with the printed hash, `state_dir` with a writable directory outside this checkout (memory is kept there), and `llm.url` / `llm.model` with your OpenAI-compatible chat endpoint. If that model is on your own network, also delete `"private_capable": false`, or private turns are warned about and private memories withheld. Keep `ha.dry_run: true` if you are not connecting Home Assistant yet (and remove `ha.token_env` if you have no `HA_TOKEN`). Save the printed `<token>` for terminal 2 in step 5, and export the core's keys in terminal 1:
    ```sh
    export LLM_API_KEY="<your-llm-key>"
    export OPENCODE_GO_API_KEY="<your-key>"     # the decision model; for one at home see `decisions` in core-py/README.md
@@ -172,14 +173,14 @@ This is the path by hand, with a microphone and a speaker, and without services.
    - Download the wake-word and VAD models (~18 MB) as shown in [`apps/local-satellite/README.md`](apps/local-satellite/README.md#first-try) step 1.
    - Copy `apps/local-satellite/config.example.toml` to `~/.config/onmysayso/satellite.toml`. Set `[device]` from `uv run local-satellite devices`, `[core] device_id = "kitchen-satellite"`, and `[core] url = "ws://127.0.0.1:18765/ws"` (use an SSH tunnel or TLS if core runs on another host).
    - **Room identity warning:** `config.example.toml` defaults to `kind = "private"`, which treats **every** speaker at that microphone as `[room] account` (with that person's permissions and memory). For a **shared room**, set `kind = "shared"` and `account = "kitchen-unknown"` (it may do less than a `guest` account, the other choice for a shared room) — or add `[people]` with enrolled voices. Only set `kind = "private"` and `account = "kitchen-adult-one"` in a room only Adult One uses.
-   - **Speech server settings:** `config.example.toml` defaults `[tts]` to `ha-chatterbox-tts` (`port = 10210`, `voice = "librarian"`, `sample_rate = 24000`). If you started `deploy/wyoming-piper` in step 4, set `[tts]` `port = 10200`, `voice = "en_US-lessac-low"` (or the voice configured in its `component.toml`), and `sample_rate = 16000` (`22050` for `medium` Piper voices; `local-satellite check` prints the server's rate on a mismatch). Set `[stt]` `host` and `port` (default `10300`) to match your STT server.
+   - **Speech server settings:** `config.example.toml` defaults `[tts]` to `ha-chatterbox-tts` (`port = 10210`, `voice = "sayso"`, `sample_rate = 24000`). If you started `deploy/wyoming-piper` in step 4, set `[tts]` `port = 10200`, `voice = "en_US-lessac-low"` (or the voice configured in its `component.toml`), and `sample_rate = 16000` (`22050` for `medium` Piper voices; `local-satellite check` prints the server's rate on a mismatch). Set `[stt]` `host` and `port` (default `10300`) to match your STT server.
    - Export the device token from step 2 in terminal 2, then check and run:
    ```sh
    export ONMYSAYSO_SATELLITE_TOKEN="<token>"  # the token printed in step 2
    uv run local-satellite check
    uv run local-satellite run
    ```
-   *How to tell it worked:* `check` prints `ok` for audio devices, wake word, voice activity model, core connection, TTS, and STT understanding TTS. In `run`, grant microphone access if macOS asks, then say `"Librarian, what time is it?"`. (Live first-run on an outside machine with this exact hosted example is **not tested by us**.)
+   *How to tell it worked:* `check` prints `ok` for audio devices, wake word, voice activity model, core connection, TTS, and STT understanding TTS. In `run`, grant microphone access if macOS asks, then say `"Hey say so, what time is it?"`. (Live first-run on an outside machine with this exact hosted example is **not tested by us**.)
 6. **Optional extras** (skip for a first spoken answer):
    - Home Assistant control: set `ha.url`, `ha.token_env`, `ha.dry_run: false` and `ha.home_tool: true`. Without `home_tool` the only light it can switch is `light.office_lamp`.
    - Music via Music Assistant: set `media.music.backend` to `"music_assistant"` and your `media.speakers` entity.
@@ -199,6 +200,7 @@ The repository uses Python 3.12 (`>=3.12,<3.13`) and `uv` pinned to `0.14.0` (`s
    ```sh
    ./scripts/check
    ```
+   The gate syncs without extras, so run `uv sync --locked --extra wake` again before starting a local satellite from the same checkout.
    Use `./scripts/check --fast` to skip the `gitleaks` commit-history scan locally. (`spec/check` Dafny proofs run when `dafny` is installed.)
 3. **Check your site and components** (after creating your uncommitted config files):
    - Infrastructure health & config check: `uv run onmysayso doctor --site <site.toml>`

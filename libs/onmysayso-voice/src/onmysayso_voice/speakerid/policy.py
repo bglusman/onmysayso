@@ -98,6 +98,22 @@ def parse_role_word(word: str) -> Role | None:
     return next((r for r in VOICE_KINDS if r.value == low), None)
 
 
+def newcomer_cap(brain: object) -> Role | None:
+    """The most a voice-introduced person counts as in this household, as the core said it; None when it did not."""
+    word = getattr(brain, "voice_newcomer_most", None)
+    return parse_role_word(word) if isinstance(word, str) else None
+
+
+def counted_as(role: Role, most: Role | None) -> Role:
+    """``role``, lowered to ``most``: the more protective of the two."""
+    return role if most is None else min(role, most, key=ROLE_TIER.__getitem__)
+
+
+def counted_roles(roles: Mapping[str, Role], introduced: Collection[str], most: Role | None) -> dict[str, Role]:
+    """The kind each person counts as now: ``most`` limits those introduced by voice, and nobody else. The saved kind stays saved."""
+    return {n: counted_as(r, most) if n in introduced else r for n, r in roles.items()}
+
+
 def with_article(word: str) -> str:
     return f"an {word}" if word[:1].lower() in "aeiou" else f"a {word}"
 

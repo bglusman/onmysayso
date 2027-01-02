@@ -257,3 +257,33 @@ def test_household_example_does_not_start_without_its_decision_model(
     assert endpoint.main(["--config", str(cfg_path), "--check"]) == 1
     captured = capsys.readouterr()
     assert "OPENCODE_GO_API_KEY" in captured.out + captured.err
+
+
+def test_household_example_says_its_placeholder_token_opens_nothing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    raw = json.loads(EXAMPLE_JSON.read_text(encoding="utf-8"))
+    monkeypatch.setenv("LLM_API_KEY", "stub-llm")
+    monkeypatch.setenv("HA_TOKEN", "stub-ha")
+    monkeypatch.setenv("OPENCODE_GO_API_KEY", "stub-decisions")
+    cfg_path = tmp_path / "household.json"
+    for digest, warned in (("0" * 64, True), ("1" * 64, False)):
+        raw["devices"][0]["token_sha256"] = digest
+        cfg_path.write_text(json.dumps({**raw, "state_dir": str(tmp_path / "state")}), encoding="utf-8")
+        caplog.clear()
+        assert endpoint.main(["--config", str(cfg_path), "--check"]) == 0
+        assert ("still has the example's token_sha256" in caplog.text) is warned
+
+
+def test_check_names_state_dir_when_it_cannot_be_created(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    raw = json.loads(EXAMPLE_JSON.read_text(encoding="utf-8"))
+    monkeypatch.setenv("LLM_API_KEY", "stub-llm")
+    monkeypatch.setenv("HA_TOKEN", "stub-ha")
+    monkeypatch.setenv("OPENCODE_GO_API_KEY", "stub-decisions")
+    (tmp_path / "file").write_text("")
+    cfg_path = tmp_path / "household.json"
+    cfg_path.write_text(json.dumps({**raw, "state_dir": str(tmp_path / "file" / "state")}), encoding="utf-8")
+    assert endpoint.main(["--config", str(cfg_path), "--check"]) == 1
+    assert 'set "state_dir"' in capsys.readouterr().err

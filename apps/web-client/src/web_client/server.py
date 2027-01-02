@@ -337,13 +337,17 @@ class Connection:
             if isinstance(raw_hints, tuple) and len(raw_hints) == 2:
                 stt_names, stt_terms = raw_hints
         frame_limit = min(int(self.cfg.limits["max_text_frame_bytes"]), int(m.LIMITS["max_text_frame_bytes"]))
+        newcomers: list[str] = []
+        if kind := getattr(self.cfg.brain, "voice_newcomer_default_kind", None):
+            manage = "_manage" if getattr(self.cfg.brain, "voice_newcomers_can_manage", False) else ""
+            newcomers = [f"voice_newcomers_{kind}{manage}"]  # one feature for both
         hello_ok = _fit_hello_ok(m.HelloOk(
             protocol=1, session="s-" + secrets.token_hex(4), mode=dev.default_mode, guest=dev.guest,
             child=dev.child, user=dev.user, limits={k: int(self.cfg.limits[k]) for k in PUBLIC_LIMITS},
             features=["speaker_attestation", "voice_session", "smoke_check",
                       *(["debug_log"] if getattr(self.cfg.brain, "saves_requests", False) else []),
                       *(["announce_ha_only"] if getattr(self.cfg.brain, "announce_ha_only", False) else []),
-                      *(["voice_newcomers_can_manage"] if getattr(self.cfg.brain, "voice_newcomers_can_manage", False) else []),
+                      *newcomers,
                       *getattr(self.cfg.brain, "router_features", ()),
                       *smoke_router]
             if dev.gateway else None,

@@ -2036,8 +2036,14 @@ class HouseholdBrain:
         self._policy = policy if policy is not None else PolicyDispatcher(
             engines=resolved_engines, policies=cfg.policy.decisions,
         )
-        cfg.state_dir.mkdir(parents=True, exist_ok=True)
+        try:
+            cfg.state_dir.mkdir(parents=True, exist_ok=True)
+        except OSError as exc:
+            raise ValueError(f'state_dir {cfg.state_dir}: {exc.strerror}; set "state_dir" in the config to a folder this user can write') from exc
         self._records: dict[str, DeviceRecord] = cfg.device_records()
+        for device_id, record in self._records.items():
+            if record.token_sha256 == bytes(32):
+                log.warning("device %r still has the example's token_sha256 (all zeros): no token opens it", device_id)
         self._language, self._people = cfg.language, dict(cfg.people)
         if self._language is None or not self.english_replies:
             log.warning('"private" and "off the record" are recognised only in English: said in another language, a turn is '
@@ -2318,7 +2324,7 @@ class HouseholdBrain:
                 try:
                     hosted_client = OpenCodeGo(timeout=ROUTER_TIMEOUT_S, retries=0)
                 except MissingKey as exc:
-                    raise ValueError("decisions.router='gemini-decision-2' requires OPENCODE_GO_API_KEY or OPENCODE_API_KEY") from exc
+                    raise ValueError("decisions.router='gemini-decision-2' requires OPENCODE_GO_API_KEY or OPENCODE_API_KEY (or set decisions.router to 'local' with decisions.local, or to 'off')") from exc
             elif os.environ.get("OPENCODE_GO_API_KEY") or os.environ.get("OPENCODE_API_KEY"):
                 hosted_client = OpenCodeGo(timeout=ROUTER_TIMEOUT_S, retries=0)
         if dec.router == "local" and local_client is None:
@@ -2370,6 +2376,11 @@ class HouseholdBrain:
     def voice_newcomers_can_manage(self) -> bool:
         """Whether people introduced by voice may introduce others, change kinds, or remove voices."""
         return self._cfg.gateway.voice_newcomers_can_manage
+
+    @property
+    def voice_newcomer_default_kind(self) -> str:
+        """The most a voice-introduced person counts as."""
+        return self._cfg.gateway.voice_newcomer_default_kind
 
     @property
     def english_replies(self) -> bool:
@@ -3391,6 +3402,8 @@ class HouseholdBrain:
                     same_account=acct is not None and acct == oq.slot, room=mic_room, within_window=True,
                 ))).allow):
                 open_question = oq
+        # Who hears the reply besides the speaker: what is said aloud to them stays in this conversation for them.
+        company = speaker.company if speaker is not None and speaker.others_listening else None
         memory_view = memory_for_turn(
             active_policy,
             history,
@@ -3400,6 +3413,7 @@ class HouseholdBrain:
             guest=guest,
             private_reader=agent_user if decision.own_private_reader else None,
             own_only=decision.own_memory,
+            company=company,
             unsure_whose=m.voice_is_assumed(voice),
             session_unsure=voice is not None and voice.how == "session" and voice.alike is not True,
             private=decision.private_turn,  # run_turn calls mark_private if the context turns out to be private
@@ -4014,7 +4028,7 @@ class HouseholdBrain:
                         user_text=text, reply_text=kept(said, note), said_by=agent_user,
                         visibility=turn_visibility(), no_store=no_store, guest=guest, devices=turn_log.devices,
                         storable=mem_keep.may_log, refused=decide_keep(zone_can_store=zone_can_store).zone_refuses,
-                        private_turn=decision.private_turn, core_private_reply=turn_log.core_private_reply))
+                        private_turn=decision.private_turn, core_private_reply=turn_log.core_private_reply, company=company))
             elif (outcome == "cancelled" and still_valid() and not chunks and not acting and turn_source != "followup"
                   and rec is not None and rec.gateway and (listening_mode is not None or reply_max_words is not None)  # a voice call
                   and forgetting.asked is None and not forgetting.gone):
@@ -4023,7 +4037,7 @@ class HouseholdBrain:
                 history.add(HistoryTurn(
                     user_text=text, reply_text=kept("", WENT_ON), said_by=agent_user, visibility=turn_visibility(), no_store=no_store,
                     guest=guest, storable=mem_keep.may_log, refused=decide_keep(zone_can_store=zone_can_store).zone_refuses,
-                    private_turn=decision.private_turn, core_private_reply=turn_log.core_private_reply))
+                    private_turn=decision.private_turn, core_private_reply=turn_log.core_private_reply, company=company))
             if not finished and worker.is_alive() and not loop.is_closed():
                 await asyncio.to_thread(worker.join, 0.15)
 
@@ -4097,6 +4111,7 @@ class HouseholdBrain:
         if turn_log.route.get("via") == "unsure_wake" and reply_text == UNSURE_WAKE_QUESTION and history_key is not None:
             state.asked_if_for_me = (history_key, text, time.monotonic() + OPEN_FORM_TTL_S, decision.mode)
         completed = HistoryTurn(
+            company=company,
             user_text=text,
             reply_text=kept(reply_text),
             said_by=said_by,

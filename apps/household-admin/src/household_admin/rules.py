@@ -36,7 +36,7 @@ class Rule:
 
 def _access(**facts: Any) -> dict[str, Any]:
     return {"ceiling": "unknown", "device_user": None, "is_gateway": True, "mode": "normal", "guest_hint": False, "limit": None, "speaker_state": "identified", "speaker_person": "Maya",
-            "speaker_ceiling": "adult", "speaker_caps": ADULT, "playing": False, "turn_source": "wake", "voice_recognized": True, "place": "home", **facts}
+            "speaker_ceiling": "adult", "speaker_caps": ADULT, "playing": False, "turn_source": "wake", "voice_recognized": True, "place": "home", "others_listening": False, **facts}
 
 
 def _route(**facts: Any) -> dict[str, Any]:

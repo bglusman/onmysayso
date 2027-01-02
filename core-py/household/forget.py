@@ -130,7 +130,9 @@ class ForgetRequest:
         # Core-internal lookup uses the person's own read capability (enforced by TurnMemoryView._viewer),
         # only when the turn is NOT hosted (brain.py sets allow_core_private_lookup = not use_hosted).
         local = ctx.private or ctx.person_visibility or bool(getattr(ctx.memory, "allow_core_private_lookup", False))
-        core_ctx = getattr(ctx.memory, "allow_core_private", nullcontext)
+        others = bool(getattr(ctx.memory, "others_listening", False))
+        # What is found is read out, so with others listening it is looked up without the private records.
+        core_ctx = nullcontext if others else getattr(ctx.memory, "allow_core_private", nullcontext)
         try:
             with core_ctx():
                 found = ctx.memory.search(what, Viewer(ctx.user, local=local, guest=ctx.guest), scope="person", limit=50, strict=True)
@@ -144,11 +146,14 @@ class ForgetRequest:
             self.touched_private = True
         own = [e for e in found if e.said_by == ctx.user]
         texts = closest(what, own)
-        extra = self._find_extra(ctx.user, what) if self._find_extra is not None else []
+        # Recent turns and marks say again what was said alone, and nothing tells which of it is private.
+        extra = self._find_extra(ctx.user, what) if self._find_extra is not None and not others else []
         # Words only in a mark (its note) are a find of their own where memory has none, and are read out like one.
         # Not to an assumed voice: the copies do not say which of them are for this person alone.
         unsure = bool(getattr(ctx.memory, "unsure_whose", False))
         merged = texts or ([] if unsure else list(dict.fromkeys(extra)))
+        if not merged and others:  # always the same words, so they do not tell that there is something
+            return Untried(f"Nothing that others may hear matched {what!r}.", "I found nothing like that which others here may hear. Ask me again when we are alone")
         if not merged and unsure:
             # Said whether or not there is a private one: it must not tell.
             return Untried(f"Nothing matched {what!r}. Private notes were not searched, because it is not certain whose voice this is.",
@@ -198,6 +203,8 @@ class ForgetRequest:
             if no_voice_for:
                 return f"I don't know your voice yet. Please ask somebody I know to say: meet {no_voice_for}."
             return f"I need to hear a little more to be sure it's you. Please say: yes, please go ahead and forget {before.it}."
+        if before.private and getattr(ctx.memory, "others_listening", False):  # somebody joined since the question: it cannot be looked up now
+            return f"Others are listening now, so I kept {before.it}. Ask me again when we are alone."
         self.gone = (*before.texts, *before.read_out)  # from here on they may be gone, also when this turn is cut short
         core_ctx = getattr(ctx.memory, "allow_core_private", nullcontext)
         try:
