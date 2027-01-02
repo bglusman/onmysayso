@@ -21,6 +21,20 @@ from typing import Any, Literal
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from onmysayso_tools.alarm_time import now_in_zone
+from onmysayso_tools.form import (
+    Candidate,
+    Field,
+    FieldLimits,
+    FieldType,
+    Form,
+    FormContext,
+    FormTurnCall,
+    FormTurnOutcome,
+    HandOn,
+    Ready,
+    fill_form,
+    unaccounted,
+)
 from onmysayso_tools.logic import weather_say
 from onmysayso_tools.skill_spec import Skill, SkillLlm, SkillMaturity, speak_tool_result
 from onmysayso_voice.speakerid.access import Cap
@@ -364,6 +378,113 @@ def parse_weather_args(text: str) -> dict[str, str] | None:
     if question:
         out["question"] = question
     return out
+
+
+# What code does not read whole goes to a form: code reads the day, finds candidate places and the thing asked about,
+# and the decision model picks. It acts only when every other word is one of these, so nothing said is dropped.
+_FORM_WORDS = frozenset(
+    "please hey hi ok okay just thanks what what's how how's is it it's the a an any of about tell me us show give check get "
+    "let know i we you do does will would should could can be going gonna to look looks looking like there there's supposed "
+    "likely are see seeing getting expect expected expecting chance chances possibility weather wise forecast report outlook "
+    "temperature temp temps conditions update need bring take wear grab pack carry put use on some with my our for in at near around".split()
+)
+_WEATHER_CUE = re.compile(r"\b(?:weather|forecast|temperature|temps?|outlook)\b", re.I)
+_PLACE_AFTER = re.compile(r"\b(?:in|at|near|for)\s+", re.I)
+_HOW_GENERAL = re.compile(r"\bhow\s+(?:cold|warm|hot|chilly|cool|sunny|cloudy|bad|nice|wet|dry|rainy|snowy)\b", re.I)
+
+
+def _place_candidates(text: str, _ctx: FormContext | None = None) -> list[Candidate]:
+    """Up to three words after "in", "at", "near" or "for" that could name a place."""
+    out: list[Candidate] = []
+    for m in _PLACE_AFTER.finditer(text):
+        words: list[str] = []
+        for word in text[m.end():].split()[:3]:
+            low = word.lower()
+            if not re.fullmatch(r"[a-z][a-z.'-]*", low) or low in _NOT_PLACE or low in _FORM_WORDS:
+                break
+            words.append(word)
+        if words:
+            place = " ".join(words)
+            out.append(Candidate(place, place, f"in {place}"))
+    return out
+
+
+def _topic_candidates(text: str, _ctx: FormContext | None = None) -> list[Candidate]:
+    """The conditions and clothes named: each is a yes or no question the skill can answer."""
+    work = _HOW_GENERAL.sub(" ", text)
+    out: list[Candidate] = []
+    for phrase in sorted(_GEAR_MAP, key=len, reverse=True):
+        if (m := re.search(rf"(?<!\w){re.escape(phrase)}(?!\w)", work, re.I)) is not None:
+            out.append(Candidate(_GEAR_MAP[phrase], m.group(0), f"whether to take {m.group(0)}"))
+            work = work[: m.start()] + " " + work[m.end():]
+    for m in re.finditer(rf"(?<!\w)(?:{_COND_ALT})(?!\w)", work, re.I):
+        topic = _cond_question(m.group(0))
+        if topic in ("windy", "humid") and re.search(rf"\bhow\s+{m.group(0)}\b", text, re.I):
+            topic = f"how_{topic}"
+        out.append(Candidate(topic, m.group(0), f"about it being {m.group(0)}"))
+    return out
+
+
+_FILL_FORM = Form(
+    name="weather",
+    fields=(
+        Field(
+            "place", FieldType.NAME, "Which place?", required=False, limits=FieldLimits(max_length=60, max_words=4),
+            description="Which place is the weather question about? None if these words are not a place.",
+            candidates=_place_candidates,
+        ),
+        Field(
+            "question", FieldType.NAME, "What about the weather?", required=False,
+            description="What does the person want to know about? None if they ask nothing about it.",
+            candidates=_topic_candidates,
+        ),
+    ),
+)
+
+
+def _weather_turn(call: FormTurnCall) -> FormTurnOutcome | None:
+    if call.open_only:
+        return None
+    if (args := parse_weather_args(call.text)) is not None:
+        return Ready(args)
+    text = _strip_polite(call.text).replace(",", " ")
+    text = " ".join(text.split())
+    day, part, rest, one_day = _extract_single_day(text)
+    home = False
+    for pattern in _HOME_PATTERNS:
+        rest, found = pattern.subn(" ", rest)
+        home = home or bool(found)
+    places, topics = _place_candidates(rest), _topic_candidates(rest)
+    general = [m.group(0) for m in _HOW_GENERAL.finditer(rest)]
+    if (
+        not one_day
+        or not (topics or general or _WEATHER_CUE.search(rest))
+        or len(topics) > 1  # "rain or snow": the answer is about one thing
+        or (home and places)
+        or unaccounted(rest, [c.said for c in (*places, *topics)] + general, _FORM_WORDS)
+    ):
+        return HandOn("not_plain_weather", mine=False)
+    outcome = fill_form(
+        _FILL_FORM, text, ctx=call.ctx, store=call.store, decision_client=call.decision_client,
+        handons=call.handons, allow_ask=False,
+    )
+    if not isinstance(outcome, Ready):
+        return HandOn("unclear_weather", mine=False)
+    picked = dict(outcome.args)
+    if picked.get("place") not in (None, *(c.value for c in places)) or picked.get("question") not in (None, *(c.value for c in topics)):
+        return HandOn("unplaced_words", mine=False)  # read from the words that name the day or home
+    used = [c.said for c in (*places, *topics) if c.value in (picked.get("place"), picked.get("question"))]
+    # A place or a thing asked about that was said and not picked would be answered as if unsaid.
+    if unaccounted(rest, used + general, _FORM_WORDS) or (topics and "question" not in picked):
+        return HandOn("unplaced_words", mine=False)
+    ahead = bool(_FUTURE_RE.search(text) or re.search(r"\b(?:any|chances?|possibility|need|bring|take|wear)\b", text, re.I))
+    picked["day"] = day or ("coming_hours" if ahead else "now")
+    if part:
+        picked["part"] = part
+    return Ready(picked)
+
+
+WEATHER_FORM = Form(name="weather", fields=_FILL_FORM.fields, run_turn=_weather_turn, picked_only=True)
 
 
 def _cond_label(raw: Any) -> str:
@@ -1081,6 +1202,7 @@ WEATHER_SKILL = Skill(
     description="Check current weather, today, tonight, tomorrow, a named day, or the next few days, plus rain, freeze, and clothing questions.",
     examples=("what's the weather like tomorrow", "do I need an umbrella today", "will it freeze tonight"),
     read_args=parse_weather_args,
+    form=WEATHER_FORM,
     run=None,
     speak=speak_tool_result,
     cap=Cap.LOCAL_ANSWER,
