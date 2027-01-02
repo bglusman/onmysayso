@@ -245,7 +245,8 @@ async def test_what_goes_on_about_a_private_matter_once_somebody_joined_stays_pr
 
 @pytest.mark.parametrize("company", [False, True])
 async def test_a_hosted_model_gets_no_private_record_alone_or_in_company(tmp_path: Path, company: bool) -> None:
-    """A hosted model answers as before: the core does not look at private records for it, and keeps the words for the household."""
+    """A hosted model is given no private record. The core itself compares the words with them, and what names a private matter
+    is kept for the speaker alone."""
     hosted = FakeLLM()
     proc = CoreProcess(tmp_path, hosted={"url": hosted.url, "model": "stub-hosted", "prefer": True}, devices=[{
         "device_id": GW_DEVICE_ID, "token_sha256": sha256_hex(GW_TOKEN), "user": None, "ceiling": "unknown", "gateway": True,
@@ -259,7 +260,7 @@ async def test_a_hosted_model_gets_no_private_record_alone_or_in_company(tmp_pat
                 call.joins(BOB, microphone=False)
             await call.says(ALICE, "the clinic moved my visit to Tuesday")
             assert hosted.requests and not proc.llm.requests and SECRET not in json.dumps(hosted.requests)
-            assert await _stored(proc, "the clinic moved my visit to Tuesday") == {"household"}
+            assert await _stored(proc, "the clinic moved my visit to Tuesday") == {"person"}
     finally:
         proc.stop()
         hosted.stop()

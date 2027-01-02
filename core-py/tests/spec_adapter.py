@@ -179,6 +179,9 @@ def observe(d: TurnDecision, *, prefer_hosted: bool, monkeypatch: pytest.MonkeyP
         "guest": d.guest,
         "hosted_allowed": d.hosted_allowed,
         "may_use_hosted": may_use_hosted(decision=d, prefer_hosted=prefer_hosted),
+        # what HouseholdAgent.reply does for a device or client set to the mode: it sets set_home
+        "may_use_hosted_if_set": may_use_hosted(decision=dataclasses.replace(d, set_home=d.mode != "normal"),
+                                                prefer_hosted=prefer_hosted),
         "logs_text": d.logs_text,
         "own_private_reader": d.own_private_reader,
         "offered_tools": [t.name for t in offers],

@@ -47,10 +47,15 @@ BACKENDS = ("log", "none")
 KINDS = ("utterance", "assistant", "tool_call", "tool_result", "correction", "remember", "forget")
 MODES = ("normal", "private", "off_the_record")  # least to most restrictive
 DEFAULT_PHRASES: dict[str, tuple[str, ...]] = {
-    "private": ("keep this private", "keep that private", "keep it private", "private", "privately"),
+    # "Just for me": who in the household may hear it. "Keep this at home" is at least that, for every reader of these phrases.
+    "private": ("just for me", "keep this private", "keep that private", "keep it private", "private", "privately",
+                "keep this at home", "keep that at home",
+                "keep it at home"),
     "off_the_record": ("off the record",),
 }
 GUEST = "guest"
+# "Keep this at home": no hosted model may see the words. Not a mode: it says nothing about saving or about who may hear.
+KEEP_HOME_PHRASES = ("keep this at home", "keep that at home", "keep it at home")
 
 
 @dataclass
@@ -109,8 +114,8 @@ def mode_flags(mode: str) -> tuple[str, bool]:
     return ("household", False) if mode == "normal" else ("person", mode == "off_the_record")
 
 
-def _phrase_re(phrases: tuple[str, ...]) -> re.Pattern[str] | None:
-    alts = [r"\s+".join(map(re.escape, p.split())) for p in phrases if p.strip()]
+def _phrase_re(phrases: tuple[str, ...], between: str = r"[\s-]+") -> re.Pattern[str] | None:
+    alts = [between.join(map(re.escape, p.split())) for p in phrases if p.strip()]  # "off-the-record", as a speech model may write it
     return re.compile(r"\b(" + "|".join(alts) + r")\b", re.IGNORECASE) if alts else None
 
 
@@ -132,6 +137,11 @@ class Privacy:
     def resolve(self, text: str) -> str:
         """The mode for a turn: the most restrictive of device default, user default and utterance phrase."""
         return most_restrictive(self.device_mode, self.user_mode, self.phrase_mode(text))
+
+
+def keeps_at_home(text: str) -> bool:
+    rx = _phrase_re(KEEP_HOME_PHRASES, r"[\s,-]+")  # also "keep this, at home"
+    return rx is not None and rx.search(text or "") is not None
 
 
 def _section_phrases(sec: dict[str, Any], mode: str) -> tuple[str, ...]:

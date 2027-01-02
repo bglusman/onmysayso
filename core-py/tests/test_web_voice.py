@@ -21,10 +21,12 @@ from wyoming.info import AsrModel, AsrProgram, Attribution, Info, TtsProgram, Tt
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from household.brain import build_household_config
+from household.brain import SPEECH_ALREADY_SENT, build_household_config
 from household.config import parse_config
+from household.skill_router import SkillRouter
 from test_gateway_ws import _text_of, _WSSession
-from test_skill_router import FakeLLM
+from test_skill_router import FakeDecisionClient, FakeLLM
+from web_client.server import HELD_VOICE
 
 SOUND = (b"\x00\x20" * 1600) * 8  # 0.8 s, loud enough that a phrase heard in it is believed
 SAID = b"\x11\x22" * 480
@@ -180,6 +182,32 @@ def test_the_household_words_go_along_as_hints_as_they_do_from_a_satellite(tmp_p
                     await _hello(s, "web-rina")
                     await _talk(s)
                     assert "Quillfen" in str(servers.asked) and servers.asked["language"] == "en"
+            finally:
+                await cfg.brain.shutdown()
+
+    asyncio.run(go())
+
+
+@pytest.mark.parametrize("outside", [True, False])
+def test_what_is_kept_at_home_is_not_sent_to_a_voice_server_outside_the_house(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch, outside: bool) -> None:
+    # The fake servers are on loopback; "outside" is what the core is told about their address.
+    monkeypatch.setattr("household.brain.host_on_house_network", lambda _host: not outside)
+
+    async def go() -> None:
+        async with Speech(heard="keep this at home: my knee hurts") as servers:
+            app, cfg, _llm = _core(tmp_path, **_sections(servers))
+            cfg.brain._llm_private_capable = True
+            cfg.brain._skill_router = SkillRouter(client=None, local_client=FakeDecisionClient())
+            await cfg.brain.startup()
+            try:
+                async with _WSSession(app) as s:
+                    await _hello(s, "web-rina")
+                    msgs = await _talk(s)
+                    assert "my knee hurts" in _text_of(msgs)  # the answer is written either way
+                    assert (servers.said == []) is outside and bool(_of(msgs, "reply.audio")) is not outside
+                    assert (HELD_VOICE in str(_of(msgs, "error"))) is outside
+                    assert (SPEECH_ALREADY_SENT in _text_of(msgs)) is outside  # the sound had gone there first
             finally:
                 await cfg.brain.shutdown()
 

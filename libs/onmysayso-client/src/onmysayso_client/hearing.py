@@ -63,6 +63,7 @@ class Recorder:
     def __init__(self, directory: str, account: str, *, by_voice: bool = False, reply_rate: int = SAMPLE_RATE) -> None:
         self.account, self._by_voice, self._open, self._all = account, by_voice, True, account == EVERYONE
         self._directory, self._reply_rate = directory, reply_rate
+        self.silent: Callable[[], bool] = lambda: False  # true while the device is set off the record: nothing is written
         self._log, self._mic = self._start()
 
     def _start(self) -> tuple[CallAudioLog, RawAudioCapture]:
@@ -98,6 +99,8 @@ class Recorder:
         old[0].close()
 
     def _begin(self, account: str) -> None:
+        if self.silent():
+            return
         self._roll()
         self._log.event("run_start", identity=account, offset_bytes=self._mic.bytes_written)
 
@@ -106,7 +109,7 @@ class Recorder:
             self._begin(account)
 
     def write(self, account: str, pcm: bytes) -> None:
-        if self._all or (not self._by_voice and account == self.account):
+        if not self.silent() and (self._all or (not self._by_voice and account == self.account)):
             self._mic.write(pcm)
 
     # A reply that can be talked over: what it was, and where in the microphone's sound it began and ended.
@@ -125,17 +128,27 @@ class Recorder:
             self._log.event(event, offset_bytes=self._mic.bytes_written, **details)
 
     def keeps(self, *accounts: str) -> bool:
-        return self._open and (self._all or (not self._by_voice and all(a == self.account for a in accounts)))
+        return self._open and not self.silent() and (self._all or (not self._by_voice and all(a == self.account for a in accounts)))
 
     def recognized(self, account: str, pcm: bytes, known: KnownBy | None = None, *, certain: bool = False) -> None:
         """``certain``: by this turn alone. What is only taken for theirs may be somebody else's voice."""
-        if not self._open:
+        if not self._open or self.silent():
             return
         if self._all:
             self._log.event("recognized", identity=account, **({} if known is None else {"how": known.how, "why": known.why, "nearest": known.nearest}))
         elif self._by_voice and certain and account.lower() == self.account:
             self._begin(self.account)
             self._mic.write(pcm)
+
+    @property
+    def mark(self) -> int:
+        return self._log.reply.bytes_written
+
+    def forget(self, heard: bytes, reply_mark: int) -> None:
+        """Take a request said off the record, and what was played since, out again."""
+        self._mic.forget(heard)
+        self._log.reply.erase(reply_mark)
+        self._log.event("forgotten")
 
     def close(self) -> None:
         self._open = False

@@ -182,6 +182,8 @@ class Session:
                                         echo=SoftwareEcho() if cfg.echo == "software" else None, on_state=self._device,
                                         retry_s=retry_s)
         self.transport.recorder = self._recorder
+        if self._recorder is not None:
+            self._recorder.silent = lambda: bool(getattr(self._brain, "keeps_no_sound", False))
         gated.transport = self.transport
         self._tone = wake_tone() if cfg.tone else None
         # Speech over a reply is a candidate: it cuts only when the speech model calls it a voice and it holds that many words.

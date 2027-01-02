@@ -62,6 +62,7 @@ class InterimText(str):
 
 NO_HEARING = ('this core has no speech-to-text set up, so it cannot hear you: type instead '
               '(whoever runs it can add "stt" to the household settings)')
+HELD_VOICE = "this was kept at home and the voice server is outside the house, so the answer is only written"
 NO_VOICE = 'no voice is set up on this core, so the answer is only written (the "tts" setting)'
 
 
@@ -323,6 +324,7 @@ class Connection:
         self.watch = list(hello.watch or []) if dev.gateway else []
         self.version = hello.version
         self.satellite_kind = hello.satellite_kind
+        self.stt_host = hello.stt_host
         log.info("hello ok device=%s kind=%s", dev.device_id, hello.client_kind)  # client_kind is informational
         smoke_router = (
             [tag] if self.smoke and (tag := getattr(self.cfg.brain, "smoke_router_feature", lambda: None)()) else []
@@ -707,6 +709,8 @@ class Connection:
             if after != self.sent_mode:
                 await self.send_mode(turn_id, after)
             mode, guest, child = after
+            assert self.device is not None
+            self.standing_mode = m.tighten(self.device.default_mode, hint) != "normal"  # set, whatever was also said
             seq = 0
             extra: dict[str, Any] = {}
             if self.device.gateway:
@@ -719,6 +723,8 @@ class Connection:
                 mode=mode, guest=guest, child=child, **extra,
             )
             speech = self.cfg.speech if spoken else None  # typed turns are never read aloud
+            self.core_heard_host = speech.stt_host if speech is not None else None
+            self.hold_speech = False  # the brain says, before its first words, whether they may be spoken
             if speech is not None and speech.speaks and "pcm16le" in self.caps.get("audio_out", []):
                 aloud = _Aloud(self, turn_id, speech)
             try:
@@ -727,6 +733,10 @@ class Connection:
                         interim = True if isinstance(delta, InterimText) else None
                         await self.send_msg(m.ReplyText(turn_id, seq, str(delta), interim=interim))
                         seq += 1
+                        if aloud is not None and self.hold_speech:
+                            await aloud.stop()  # nothing has been given to it: these are the first words
+                            aloud = speech = None
+                            await self.error("internal", HELD_VOICE, turn_id=turn_id, count=False)
                         if aloud is not None:
                             aloud.add(str(delta))
             finally:

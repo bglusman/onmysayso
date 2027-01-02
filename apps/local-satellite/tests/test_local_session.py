@@ -334,6 +334,15 @@ async def test_the_recorder_is_off_by_default_and_when_on_holds_nothing_from_bef
     assert 1.0 < _seconds(mic) < 10
 
 
+async def test_a_device_set_off_the_record_writes_no_sound_at_all(tmp_path):
+    async with Running(FakeRoom(), stt=Stt("Librarian, hi"), environ=recorder_env(tmp_path)) as r:
+        r.brain.keeps_no_sound = True
+        r.room.speak(wake_and())
+        await until(lambda: r.brain.asked and not r.s.busy)
+        (mic,) = [f for f in glob.glob(f"{tmp_path}/raw/*/*.wav") if _is_mic(f, tmp_path)]
+        assert _seconds(mic) < 0.01
+
+
 async def test_everyone_may_be_recorded_and_the_state_line_says_when_nothing_is_while_the_core_debugs(tmp_path):
     async with Running(FakeRoom(), stt=Stt(), environ=recorder_env(tmp_path, "*")) as r:
         assert "[RECORDING]" in r.s.state_line()
