@@ -9,7 +9,7 @@ from pathlib import Path
 from typing import Any
 
 SNAPSHOT_DIR = Path(__file__).resolve().parent / "chat_snapshots"
-CURRENT_CHAT_SNAPSHOT = "core-chat-v3"
+CURRENT_CHAT_SNAPSHOT = "core-chat-v4"
 
 
 def snapshot_path(version: str = CURRENT_CHAT_SNAPSHOT) -> Path:
