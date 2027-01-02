@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import selectors
+import threading
 import time
 from collections.abc import AsyncIterator, Coroutine
 from typing import Any
@@ -50,11 +51,17 @@ class SimulatedTime(asyncio.SelectorEventLoop):
 
 
 def run_simulated(main: Coroutine[Any, Any, Any]) -> Any:
-    """``asyncio.run`` on a made-up clock, which ``time.monotonic`` and ``time.perf_counter`` read too. A clock that was taken
-    as a default argument before this keeps the real one: pass it ``time.monotonic`` while this runs."""
+    """``asyncio.run`` on a made-up clock, which ``time.monotonic`` and ``time.perf_counter`` read too, on this thread only:
+    any other thread keeps the real one, since the made-up clock stands still while it waits. A clock that was taken as a
+    default argument before this keeps the real one: pass it ``time.monotonic`` while this runs."""
     with asyncio.Runner(loop_factory=SimulatedTime) as runner:
         real = time.monotonic, time.perf_counter
-        time.monotonic = time.perf_counter = runner.get_loop().time
+        loop, here = runner.get_loop(), threading.get_ident()
+
+        def made_up(original: Any) -> Any:
+            return lambda: loop.time() if threading.get_ident() == here else original()
+
+        time.monotonic, time.perf_counter = made_up(real[0]), made_up(real[1])
         try:
             return runner.run(main)
         finally:
