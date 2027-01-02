@@ -1007,7 +1007,7 @@ def _prove_announcements_wait_voice(monkeypatch: pytest.MonkeyPatch, tmp_path: P
             await asyncio.sleep(0.3)
             assert "Dinner is ready." not in tts.spoken
             t.feed(sp.identity, bytes(16 * 2000 * 2))
-            await _wait_until(lambda: "Dinner is ready." in tts.spoken)
+            await _wait_until(lambda: "Dinner is ready." in tts.spoken and bool(brain.calls))  # in either order
 
         await _drive_core(core, t, script)
 
