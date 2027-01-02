@@ -361,9 +361,13 @@ jobs:
             # The planner (from the base commit) collects the base tests in a worktree of its own, which lacks the compiled module.
             # A planner that cannot build it (no _build_compiled) gets it from git's post-checkout hook, run in that new worktree.
             if ! grep -qs "def _build_compiled" "$RUNNER_TEMP/base/checks/flaky.py"; then
-              printf '%s\n' '#!/bin/sh' 'set -e' 'unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE' \
-                '[ -f libs/onmysayso-policy/pyproject.toml ] || exit 0' \
-                'UV_PROJECT_ENVIRONMENT="$RUNNER_TEMP/base-venv" uv sync --locked --quiet --package onmysayso-policy' > "$hook"
+              cat > "$hook" <<'HOOK'
+          #!/bin/sh
+          set -e
+          unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE
+          [ -f libs/onmysayso-policy/pyproject.toml ] || exit 0
+          UV_PROJECT_ENVIRONMENT="$RUNNER_TEMP/base-venv" uv sync --locked --quiet --package onmysayso-policy
+          HOOK
               chmod +x "$hook"
             fi
             if grep -qs -- "--github-output" "$RUNNER_TEMP/base/checks/flaky.py"; then
