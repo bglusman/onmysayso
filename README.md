@@ -227,6 +227,14 @@ The repository uses Python 3.12 (`>=3.12,<3.13`) and `uv` pinned to `0.14.0` (`s
 
 A security problem does not belong in a public issue: see [`SECURITY.md`](SECURITY.md).
 
+`uv run onmysayso report` writes one report in a fixed format to `onmysayso-report.md` and shows it to you. **It sends nothing.** Read it, then paste the same text into a [problem report](https://github.com/bglusman/onmysayso/issues/new?template=problem-report.yml) (public) or an email to hello@onmysayso.org. Run it on the machine the core runs on to include the service log; elsewhere give a saved log with `--log-file`.
+
+- `--level minimal` (the default): versions, hardware, the shape of the configuration with rounded counts, health checks, and log lines as their fixed text in the source. Lines it does not recognize are left out.
+- `--level detailed`: exact counts, timings, HTTP statuses, numbers from log lines, how long ago.
+- `--level household-words`: also your names for people, rooms, devices and hosts. Only at this level, `--moment last --include-spoken-words` adds what was said in one saved "that was wrong" moment; keys and addresses in it are masked by pattern only.
+
+No level reads audio or takes a private or off-the-record turn's words. It cannot promise that your setup is not recognizable: the hardware and counts together may be rare, and your account or email address says who sent it.
+
 Never paste household names, home addresses, real Matrix user/room IDs, LAN IPs or `.local`/`.ts.net` hostnames, API keys/tokens, `household.json` / `site.toml` / `.env` files, `request-log` entries, or voice clips/transcripts.
 
 Instead, share:
