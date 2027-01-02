@@ -93,6 +93,9 @@ class FakeTarget:
             del self.files[f]
         self.dirs.pop(path, None)
 
+    def prune_tree(self, path):
+        self._maybe(f"prune:{path}")
+
     def run(self, argv, timeout=30):
         self.calls.append("run:" + " ".join(argv[:2]))
         if argv[:2] == ["systemctl", "is-active"]:
@@ -992,3 +995,53 @@ def test_host_lock_blocks_same_site_and_host_only(tmp_path):
     # Released after exiting the context
     with host_lock(state, site_a, "h1@127.0.0.1"):
         pass
+
+
+def _tar(*names: str) -> bytes:
+    import io
+    import tarfile
+    out = io.BytesIO()
+    with tarfile.open(fileobj=out, mode="w") as tf:
+        for name in names:
+            info = tarfile.TarInfo(name)
+            info.size = 1
+            tf.addfile(info, io.BytesIO(b"x"))
+    return out.getvalue()
+
+
+@pytest.mark.parametrize("target", ["local", "ssh"])
+def test_a_tree_step_takes_out_what_the_new_commit_dropped_and_nothing_else(tmp_path, target):
+    """Going back to a commit without a library must not leave its directory behind, build outputs included; a file the
+    installer did not put there stays."""
+    import subprocess
+
+    from onmysayso_infra import engine, targets
+    old, new = "a" * 40, "b" * 40
+    sources = {old: _tar("keep.py", "gone.py", "libs/rules/pyproject.toml", "libs/rules/src/rules/__init__.py",
+                         "libs/other/notes.py"),
+               new: _tar("keep.py")}
+    local = targets.LocalTarget(tmp_path)
+    app = tmp_path / "opt" / "app"
+    engine.set_source_provider(sources.__getitem__)
+    try:
+        engine.tree_apply(local, {"dest": "/opt/app", "commit": old})
+        leftovers = ["libs/rules/target/release/x", "libs/rules/src/rules/_native.abi3.so",
+                     "libs/rules/src/rules/__pycache__/i.pyc"]
+        mine = ["settings.toml", "libs/other/my-data.db"]
+        for name in [*leftovers, *mine]:
+            (app / name).parent.mkdir(parents=True, exist_ok=True)
+            (app / name).write_text("y")
+        if target == "ssh":   # the same two verbs through the scripts an ssh host runs
+            def sh(script: str, *args: str, **_: object) -> engine.RunResult:
+                done = subprocess.run(["sh", "-c", script, "sh", *(str(tmp_path) + a for a in args)], check=False)
+                return engine.RunResult(done.returncode, "")
+
+            remote = targets.SshTarget.__new__(targets.SshTarget)
+            remote._sh = sh   # type: ignore[method-assign]
+            local.remove_file, local.prune_tree = remote.remove_file, remote.prune_tree   # type: ignore[method-assign]
+        engine.tree_apply(local, {"dest": "/opt/app", "commit": new})
+    finally:
+        engine.set_source_provider(None)
+    assert (app / "keep.py").exists() and not (app / "gone.py").exists()
+    assert not (app / "libs" / "rules").exists()
+    assert all((app / name).read_text() == "y" for name in mine)

@@ -163,6 +163,19 @@ class LocalTarget:
         if os.path.isdir(real):
             shutil.rmtree(real)
 
+    def prune_tree(self, path: str) -> None:
+        _check_tree_path(path)
+        real = self._p(path)
+        if os.path.islink(real):
+            raise OSError(errno.ELOOP, "refusing to prune a symlink as a tree")
+        for folder, dirs, files in os.walk(real, topdown=False):   # never follows a link
+            built = {"target", "__pycache__"} & set(os.path.relpath(folder, os.path.dirname(real)).split(os.sep))
+            for name in [*files, *(d for d in dirs if os.path.islink(os.path.join(folder, d)))]:
+                if built or name.endswith((".so", ".pyc")):
+                    os.unlink(os.path.join(folder, name))
+            if not os.listdir(folder):
+                os.rmdir(folder)
+
     def run(self, argv: Sequence[str], timeout: float = 30) -> RunResult:
         if not self._allow:
             raise OSError(errno.EPERM, "commands are not run with a staging root: they would act on the real machine, not the staging directory")
@@ -181,6 +194,9 @@ _SH_CHMOD = '[ -L "$1" ] && exit 3; [ -e "$1" ] || exit 4; chmod -- "$2" "$1"'
 _SH_SHA = '[ -L "$1" ] && exit 3; [ -e "$1" ] || exit 4; [ -f "$1" ] || exit 3; sha256sum -- "$1" | cut -d" " -f1'
 _SH_COPY = '[ -L "$1" ] && exit 3; [ -L "$2" ] && exit 3; [ -f "$1" ] || exit 4; umask 077; t=$(mktemp "$2.tmp.XXXXXX") || exit 1; cp -- "$1" "$t" && chmod "$3" "$t" && mv -f -- "$t" "$2" || { rm -f -- "$t"; exit 1; }'
 _SH_RM = '[ -d "$1" ] && [ ! -L "$1" ] && exit 3; rm -f -- "$1"'
+_SH_PRUNE = ('[ -L "$1" ] && exit 3; [ -d "$1" ] || exit 0; '
+             'find "$1" \\( -path "*/target/*" -o -path "*/__pycache__/*" -o -name "*.so" -o -name "*.pyc" \\) '
+             '\\( -type f -o -type l \\) -delete && find "$1" -depth -type d -empty -delete')
 _SH_NAMES = 'sed -n "s/^\\([A-Z_][A-Z0-9_]*\\)=.*/\\1/p" "$1"'
 _SH_SECRET = ('umask 077; f="$1"; m="$2"; shift 2; touch "$f" && chmod "$m" "$f" || exit 1; '
               'if [ -s "$f" ] && [ -n "$(tail -c1 "$f")" ]; then echo >> "$f"; fi; '
@@ -275,6 +291,11 @@ class SshTarget:
         _check_tree_path(path)
         if self._sh('[ -L "$1" ] && exit 3; [ -d "$1" ] || exit 0; rm -rf -- "$1"', path).code != 0:
             raise OSError(errno.EIO, "remove tree failed")
+
+    def prune_tree(self, path: str) -> None:
+        _check_tree_path(path)
+        if self._sh(_SH_PRUNE, path).code != 0:
+            raise OSError(errno.EIO, "prune tree failed")
 
     def run(self, argv: Sequence[str], timeout: float = 30) -> RunResult:
         return self._runner(ssh_argv(self._config, self._host.name, list(argv)), timeout)

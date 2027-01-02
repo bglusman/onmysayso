@@ -152,3 +152,7 @@ ignore = ["E731"]
 [tool.ruff.lint.per-file-ignores]
 # The unused-argument and boolean-trap rules guard the code that decides authority; everywhere else they are noise.
 "!{libs/onmysayso-voice/src/onmysayso_voice/speakerid/**,apps/ha-voice-shim/src/**,core-py/household/**}" = ["ARG001", "ARG002", "FBT001", "FBT002"]
+
+# Without Rust the policy library must fail to build, saying so: maturin would otherwise download a compiler of its own choosing.
+[tool.uv.extra-build-variables]
+onmysayso-policy = { MATURIN_NO_INSTALL_RUST = "1" }

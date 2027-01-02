@@ -92,7 +92,8 @@ def validate_caps_grant(grant: object) -> str | tuple[str, ...]:
 def caps_for(grant: str | Sequence[str], ceiling: str) -> Cap:
     """Resolve ``grant`` intersected with the account's configured ``ceiling`` profile (never exceeds ceiling)."""
     normalized = validate_caps_grant(grant)
-    preset, explicit = (normalized, []) if isinstance(normalized, str) else (None, list(normalized))
+    # "NONE" is a Cap name that grants nothing; the rules have no right of that name.
+    preset, explicit = (normalized, []) if isinstance(normalized, str) else (None, [n for n in normalized if n != "NONE"])
     mask = Cap.NONE
     for name in attested_caps(preset, explicit, parse_profile(ceiling).value):
         mask |= Cap.__members__[name]

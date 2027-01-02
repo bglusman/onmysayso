@@ -365,8 +365,15 @@ fn py_allows_reader(wildcard: bool, readers: Vec<u64>, person: Option<u64>, rost
     allows_reader(wildcard, &readers, person, &roster)
 }
 
+/// The checksums of what this module was compiled from: (rust/, generated/).
+#[pyfunction]
+fn sources() -> (&'static str, &'static str) {
+    (env!("POLICY_SOURCES"), policy_gen::SOURCES)
+}
+
 #[pymodule]
 fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    m.add_function(wrap_pyfunction!(sources, m)?)?;
     m.add_class::<Slot>()?;
     m.add_class::<Turn>()?;
     m.add_function(wrap_pyfunction!(py_tool_caps, m)?)?;

@@ -95,15 +95,33 @@ argv = ["useradd", "--system", "--no-create-home", "--shell", "/usr/sbin/nologin
 check = ["id", "-u", "${service_user}"]
 undo = ["userdel", "${service_user}"]
 timeout = 60
+# The new commit is built beside the code in use first, so that a host where it cannot be built keeps running what it has.
+[[install]]
+id = "prebuild-source"
+kind = "staging"
+dest = "${tools_dir}/next-household-admin"
+commit = "${commit}"
+after = ["user"]
+[[install]]
+id = "prebuild"
+kind = "run"
+argv = [["rm", "-rf", "--", "${tools_dir}/cargo-target", "${tools_dir}/next-household-admin-venv"], ["env", "UV_PROJECT_ENVIRONMENT=${tools_dir}/next-household-admin-venv", "UV_PYTHON_INSTALL_DIR=${tools_dir}/python", "RUSTUP_HOME=${tools_dir}/rustup", "CARGO_HOME=${tools_dir}/cargo", "CARGO_TARGET_DIR=${tools_dir}/cargo-target", "PATH=${tools_dir}/cargo/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin", "${tools_dir}/bin/uv", "sync", "--project", "${tools_dir}/next-household-admin", "--frozen", "--no-default-groups", "--reinstall-package", "onmysayso-policy", "--package", "household-admin"], ["${tools_dir}/next-household-admin-venv/bin/python", "-c", "import onmysayso_policy"], ["rm", "-rf", "--", "${tools_dir}/next-household-admin-venv"], ["sh", "-c", "printf '%s\\n' \"$1\" > \"$2\"", "sh", "${commit}", "${tools_dir}/next-household-admin.built"]]
+check = ["sh", "-c", "[ \"$(cat \"$1\" 2>/dev/null)\" = \"$2\" ]", "sh", "${tools_dir}/next-household-admin.built", "${commit}"]
+undo = "none"
+leaves_behind = "the staged copy in tools_dir and uv's download cache"
+timeout = 1800
+after = ["prebuild-source"]
 [[install]]
 id = "source"
 kind = "tree"
 dest = "${app_dir}"
 commit = "${commit}"
+after = ["prebuild"]
 [[install]]
 id = "venv"
 kind = "run"
-argv = [["rm", "-rf", "--", "${venv_dir}"], ["env", "UV_PROJECT_ENVIRONMENT=${venv_dir}", "UV_PYTHON_INSTALL_DIR=${tools_dir}/python", "RUSTUP_HOME=${tools_dir}/rustup", "CARGO_HOME=${tools_dir}/cargo", "CARGO_TARGET_DIR=${tools_dir}/cargo-target", "PATH=${tools_dir}/cargo/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin", "${tools_dir}/bin/uv", "sync", "--project", "${app_dir}", "--frozen", "--no-default-groups", "--package", "household-admin"], ["sh", "-c", "printf '%s\\n' \"$1\" > \"$2\"", "sh", "${commit}", "${venv_dir}/.synced-commit"]]
+# The old environment stays until the new one is built: uv builds every package before it takes any out.
+argv = [["rm", "-rf", "--", "${tools_dir}/cargo-target"], ["sh", "-c", "if [ -e \"$1\" ] && ! readlink -f \"$1/bin/python\" | grep -q \"^$2/\"; then rm -rf -- \"$1\"; fi", "sh", "${venv_dir}", "${tools_dir}/python"], ["env", "UV_PROJECT_ENVIRONMENT=${venv_dir}", "UV_PYTHON_INSTALL_DIR=${tools_dir}/python", "RUSTUP_HOME=${tools_dir}/rustup", "CARGO_HOME=${tools_dir}/cargo", "CARGO_TARGET_DIR=${tools_dir}/cargo-target", "PATH=${tools_dir}/cargo/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin", "${tools_dir}/bin/uv", "sync", "--project", "${app_dir}", "--frozen", "--no-default-groups", "--reinstall-package", "onmysayso-policy", "--package", "household-admin"], ["${venv_dir}/bin/python", "-c", "import onmysayso_policy"], ["sh", "-c", "printf '%s\\n' \"$1\" > \"$2\"", "sh", "${commit}", "${venv_dir}/.synced-commit"]]
 check = ["sh", "-c", "test -x \"$1\" && [ \"$(cat \"$2\" 2>/dev/null)\" = \"$3\" ]", "sh", "${venv_dir}/bin/household-admin", "${venv_dir}/.synced-commit", "${commit}"]
 undo = ["rm", "-rf", "--", "${venv_dir}"]
 creates = ["${venv_dir}"]

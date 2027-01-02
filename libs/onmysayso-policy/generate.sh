@@ -18,6 +18,17 @@ cp -R "$tmp/gen-rust/runtime" "$new/runtime"
 rm -rf "$new/runtime/Makefile" "$new/runtime/Cargo.lock" "$new/runtime/target"
 src="$(ls "$tmp"/gen-rust/src/*.rs)"
 cp "$src" "$new/policy/src/lib.rs"
+printf '\n/// A checksum of this crate and the runtime as they were compiled (../../sums.rs).\npub const SOURCES: &str = env!("POLICY_SOURCES");\n' >>"$new/policy/src/lib.rs"
+cat >"$new/policy/build.rs" <<'BUILD'
+// Written by ../../generate.sh.
+#[path = "../../sums.rs"]
+mod sums;
+
+fn main() {
+    let generated = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).parent().expect("generated/");
+    sums::emit(generated, &["policy/src", "runtime/src"]);
+}
+BUILD
 cat >"$new/policy/Cargo.toml" <<'TOML'
 # Written by ../../generate.sh. The code is `dafny translate rs` of spec/dafny/Compiled.dfy; edit the model, not this.
 [package]

@@ -1,8 +1,11 @@
 """What only the bindings do: turning Python's values into the model's, and refusing those it has no value for. The rules
 themselves are held to ``spec/vectors`` (``tests/vectors.rs``, and core-py's own vector tests)."""
 
+import shutil
+from pathlib import Path
+
 import pytest
-from onmysayso_policy import Slot, device_access, gateway_access, reauth_accepted, tool_caps
+from onmysayso_policy import Slot, _built, device_access, gateway_access, reauth_accepted, tool_caps
 
 
 def test_a_name_the_model_does_not_know_is_refused() -> None:
@@ -42,3 +45,19 @@ def test_evidence_that_is_not_a_score_brings_nobody_back() -> None:
 
 def test_the_tool_table_is_the_models() -> None:
     assert dict(tool_caps())["set_timer"] == "TIMERS"
+
+
+def test_a_module_built_from_other_sources_is_refused(tmp_path: Path) -> None:
+    _built.check()  # this build is of these sources
+    for part in ("rust", "generated"):
+        shutil.copytree(_built.LIBRARY / part, tmp_path / part)
+    _built.check(tmp_path)  # a copy of them is the same rules
+    generated = tmp_path / "generated" / "policy" / "src" / "lib.rs"
+    text = generated.read_text()
+    generated.write_text(text + "// another commit's rules\n")
+    with pytest.raises(ImportError):
+        _built.check(tmp_path)
+    generated.write_text(text)
+    (tmp_path / "rust" / "lib.rs").write_text("// another front\n")
+    with pytest.raises(ImportError):
+        _built.check(tmp_path)

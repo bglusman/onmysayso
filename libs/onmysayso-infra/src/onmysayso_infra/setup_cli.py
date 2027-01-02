@@ -75,7 +75,7 @@ def describe(step: Step) -> str:
     if step.kind in ("file", "unit"):
         body = str(p.get("content", ""))
         return f"{step.kind}: {p.get('path') or p.get('name')} mode {p.get('mode', '0644')} content sha256 {hashlib.sha256(body.encode()).hexdigest()[:12]} ({len(body)} bytes)"
-    if step.kind == "tree":
+    if step.kind in ("tree", "staging"):
         return f"tree: {p['dest']} from commit {p['commit'][:12]} of the controller's checkout"
     if step.kind == "secret-file":
         return f"secret-file: {p['path']} mode {p['mode']} generates {', '.join(p['names'])} on the host (values never shown)"
@@ -96,7 +96,7 @@ def describe_undo(kind: str, p: Mapping[str, Any]) -> str:
         return f"remove {p['path']} if empty and created by the run, else restore its previous mode"
     if kind == "secret-file":
         return f"remove {p['path']} if the run created it (an existing secret file is never removed)"
-    if kind == "tree":
+    if kind in ("tree", "staging"):
         return f"remove {p['dest']} if the run created it"
     if kind == "mode":
         return f"restore the previous mode of {p['path']}"

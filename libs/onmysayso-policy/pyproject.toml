@@ -19,4 +19,4 @@ locked = true
 
 # uv rebuilds the installed module when any of these change, not only this file.
 [tool.uv]
-cache-keys = [{ file = "pyproject.toml" }, { file = "Cargo.toml" }, { file = "Cargo.lock" }, { file = "rust/**/*.rs" }, { file = "generated/**/*.rs" }]
+cache-keys = [{ file = "pyproject.toml" }, { file = "Cargo.toml" }, { file = "Cargo.lock" }, { file = "build.rs" }, { file = "sums.rs" }, { file = "rust/**/*.rs" }, { file = "generated/**/*.rs" }]

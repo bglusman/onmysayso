@@ -47,7 +47,8 @@ def test_the_core_install_plan_builds_from_the_committed_manifest(tmp_path):
     manifests = load_manifests(PATHS)
     steps = steps_for_host(load_site(site_file), manifests, "h", ["core"])
     ids = [s.id for s in steps]
-    assert ids == ["core/apt", "core/tools-venv", "core/uv", "core/rust", "core/source", "core/venv", "core/etc-dir", "core/device-token",
+    assert ids == ["core/apt", "core/tools-venv", "core/uv", "core/rust", "core/prebuild-source", "core/prebuild",
+                   "core/source", "core/venv", "core/etc-dir", "core/device-token",
                    "core/household-inputs", "core/household", "core/timezone", "core/unit"]
     unit = next(s for s in steps if s.kind == "unit")
     assert "--port 8765 --config %d/household.json" in unit.params["content"] and "LoadCredential=household.json:/etc/onmysayso/household.json" in unit.params["content"] and "${" not in unit.params["content"]
@@ -427,6 +428,102 @@ def test_the_core_uv_and_venv_checks_are_done_only_for_the_pinned_version_and_co
     assert subprocess.run(check).returncode != 0                                                 # another commit's marker: rebuild
     (app / ".venv" / ".synced-commit").write_text("a" * 40 + "\n")
     assert subprocess.run(check).returncode == 0                                                 # this commit: done
+
+
+def _venv_host(tmp_path, component, uv_body):
+    """The real manifest's steps for one component, with a fake uv that writes down what it was asked and then runs ``uv_body``."""
+    from onmysayso_infra.setup import steps_for_host
+    from onmysayso_infra.site import load_site
+
+    tools, app = tmp_path / "tools", tmp_path / "app"
+    venv = tmp_path / "venv" if component != "core" else app / ".venv"
+    extra = {"core": {"llm_url": "http://192.0.2.20:8080", "llm_model": "m"}}.get(component, {"venv_dir": str(venv)})
+    config = {"tools_dir": str(tools), "app_dir": str(app), **({"commit": "a" * 40} if component != "nightly-replay" else {}), **extra}
+    text = f'schema = 1\nsite = "t"\n[hosts.h]\ntransport = "local"\n[components.{component}]\nhost = "h"\n[components.{component}.config]\n'
+    (tmp_path / "site.toml").write_text(text + "".join(f'{k} = "{v}"\n' for k, v in config.items()))
+    manifests = load_manifests(PATHS)
+    steps = [s for s in manifests[component].install if s.id in ("prebuild-source", "prebuild", "source", "venv")]
+    filled = {s.id.split("/")[1]: s for s in steps_for_host(load_site(tmp_path / "site.toml"), manifests, "h", [component])}
+    (tools / "bin").mkdir(parents=True)
+    (tools / "python").mkdir()
+    (tools / "bin" / "uv").write_text(f'#!/bin/sh\necho "$CARGO_TARGET_DIR $*" >> "{tmp_path}/asked"\n{uv_body}\n')
+    (tools / "bin" / "uv").chmod(0o755)
+    python = tools / "python" / "py"
+    python.write_text("#!/bin/sh\nexit 0\n")
+    python.chmod(0o755)
+    (venv / "bin").mkdir(parents=True)
+    (venv / "bin" / "python").symlink_to(python)
+    (venv / "old-environment").write_text("in use")
+    return filled, [s.id for s in steps], venv
+
+
+def _run_argvs(step):
+    import subprocess
+
+    for argv in step.params["argv"]:
+        if subprocess.run(argv, capture_output=True).returncode:
+            return False
+    return True
+
+
+@pytest.mark.parametrize("component", ["core", "household-admin", "nightly-replay"])
+def test_a_build_that_fails_leaves_the_environment_in_use(tmp_path, component):
+    steps, _, venv = _venv_host(tmp_path, component, "exit 1")
+    assert not _run_argvs(steps["venv"])
+    assert (venv / "old-environment").read_text() == "in use"
+
+
+@pytest.mark.parametrize("component", ["core", "household-admin"])
+def test_the_new_commit_is_built_beside_the_code_in_use_before_it_replaces_it(tmp_path, component):
+    steps, order, venv = _venv_host(tmp_path, component, "exit 1")
+    assert order.index("prebuild-source") < order.index("prebuild") < order.index("source") < order.index("venv")
+    assert f"{component}/prebuild" in steps["source"].after
+    staged = steps["prebuild-source"].params["dest"]
+    assert steps["prebuild-source"].kind == "staging" and staged != steps["source"].params["dest"]
+    assert not _run_argvs(steps["prebuild"])
+    asked = (tmp_path / "asked").read_text()
+    assert f"--project {staged} " in asked and str(venv) not in asked
+    assert (venv / "old-environment").read_text() == "in use"
+
+
+@pytest.mark.parametrize("component", ["core", "household-admin", "nightly-replay"])
+def test_the_rules_are_rebuilt_from_clean_and_imported_before_an_environment_counts(tmp_path, component):
+    """Commit times are what git archive stamps, so going back to an older commit must not let cargo or uv keep a build."""
+    # the fake "sync" leaves a python that cannot import the rules, as a stale module would
+    steps, _, venv = _venv_host(tmp_path, component, 'printf "#!/bin/sh\\nexit 1\\n" > "$(dirname "$0")/../python/py"')
+    target = tmp_path / "tools" / "cargo-target"
+    (target / "release").mkdir(parents=True)
+    assert not _run_argvs(steps["venv"])
+    assert not target.exists()
+    assert "--reinstall-package onmysayso-policy" in (tmp_path / "asked").read_text()
+
+
+def test_the_replay_environment_is_rebuilt_for_a_new_commit_with_the_same_lock(tmp_path):
+    import subprocess
+
+    steps, _, venv = _venv_host(tmp_path, "nightly-replay", "exit 0")
+    app = tmp_path / "app"
+    app.mkdir()
+    (app / "uv.lock").write_text("lock")
+    (app / ".onmysayso-commit").write_text("a" * 40)
+    assert _run_argvs(steps["venv"])
+    assert subprocess.run(steps["venv"].params["check"]).returncode == 0
+    (app / ".onmysayso-commit").write_text("b" * 40)
+    assert subprocess.run(steps["venv"].params["check"]).returncode != 0
+
+
+def test_a_host_without_rust_is_not_given_a_compiler_nobody_pinned():
+    settings = tomllib.loads((ROOT / "pyproject.toml").read_text())["tool"]["uv"]["extra-build-variables"]
+    assert settings["onmysayso-policy"] == {"MATURIN_NO_INSTALL_RUST": "1"}
+
+
+def test_the_readme_prepares_a_fresh_debian_for_compiling_the_rules():
+    readme = (ROOT / "README.md").read_text()
+    commands = readme.split("## Before anything else")[1].split("```")[1]
+    apt = next(line for line in commands.splitlines() if line.startswith("sudo apt install"))
+    assert {"gcc", "libc6-dev"} <= set(apt.split("#")[0].split())
+    assert "sh.rustup.rs" in commands
+    assert "\n  - **Intel Macs are not supported**" in readme   # a note under Hardware, not a need of its own
 
 
 def test_the_wizard_installs_the_uv_that_wrote_the_lock():

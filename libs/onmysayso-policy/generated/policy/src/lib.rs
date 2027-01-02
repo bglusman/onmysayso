@@ -11782,3 +11782,5 @@ pub mod ZoneIsolation {
         }
     }
 }
+/// A checksum of this crate and the runtime as they were compiled (../../sums.rs).
+pub const SOURCES: &str = env!("POLICY_SOURCES");
