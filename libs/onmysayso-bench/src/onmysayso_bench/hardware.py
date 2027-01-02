@@ -93,7 +93,7 @@ SPEAKER_SYNTHETIC_F0S: tuple[float, ...] = (115.0, 185.0, 260.0)
 SPEAKER_SYNTHETIC_DURS: tuple[float, ...] = (2.0, 3.0)
 
 CASE_SET_VERSIONS: dict[str, str] = {
-    "chat_core": "chat-core-v2",
+    "chat_core": "chat-core-v3",
     "chat_base": "chat-base-v1",
     "chat_extended": "chat-extended-v1",
     "decision": "decision-intents-v1",

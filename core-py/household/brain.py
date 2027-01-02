@@ -134,10 +134,8 @@ def _prompt_room_line(raw_room: object) -> str:
     if raw_room.startswith(("!", "#")):  # a chat's id, never shown: it says where the words came from, not where somebody is
         return ("\n\nThis turn is from a chat, not from a room of the home: the person may be anywhere. "
                 "If where they are matters, ask.")
-    if any(ord(c) < 32 or ord(c) == 127 or c in "\u0085\u2028\u2029" for c in raw_room):
-        return ""
-    room_name = " ".join(raw_room.replace("_", " ").split())
-    if not room_name or len(room_name.split()) > 5 or not _PROMPT_ROOM_RE.fullmatch(room_name):  # a name, not a sentence
+    room_name = m.spoken_room_name(raw_room)
+    if not room_name or m.room_name_problem(raw_room):  # a name, not a sentence
         return ""
     return f"\n\nThis turn is from the {room_name}."
 
@@ -356,6 +354,7 @@ class _AssistantAdapter:
         self.mcp, self.skills, self.skill_router = mcp, skills, skill_router
         self.skill_settings, self.policy = skill_settings or {}, policy
         self.core_private_reply = False
+        self.thinking_first = False
         self.turn_profile, self.turn_lowered = turn_profile, turn_lowered
         self.turn_perhaps_the_tv, self.shared_room = turn_perhaps_the_tv, shared_room
         self.listener = listener
@@ -1321,6 +1320,11 @@ class HouseholdAgent(Agent):
                     turn_log.route["tools"] = []
                     yield reply
                     return
+            # Decided before any skill may answer: on a turn where they are asked to think first, none gives it away.
+            ask_first_line, asked_first = ask_first_prompt(
+                socratic, command, starting=socratic_starting, in_play=game is not None and game.active(),
+                dispatcher=decision.dispatcher)
+            self.assistant.thinking_first = bool(ask_first_line)
             if not busy and not route_blocked and not switch_out and not (review_notice and asked_review):
                 routed = run_routed_skill(
                     command,
@@ -1581,9 +1585,7 @@ class HouseholdAgent(Agent):
             now = home.read(about)
             turn_log.ms["home_read"] = (time.perf_counter() - read_started) * 1000
             turn_log.about = tuple(d.entity_id for d in about)
-        ask_first_line, turn_log.asked_first = ask_first_prompt(
-            socratic, command, starting=socratic_starting, in_play=game is not None and game.active(),
-            dispatcher=decision.dispatcher)
+        turn_log.asked_first = asked_first
         # Only replay same-endpoint person-visible turns after the addressed router (which may be a different endpoint).
         if isinstance(self.memory, TurnMemoryView):
             self.memory.prompt_endpoint = endpoint
@@ -1711,6 +1713,8 @@ class HouseholdAgent(Agent):
                     x.schema() for x in offered_tools(decision=decision, home=home, programs=program_limits, questions=questions, listening=listening, media=media, recipes=recipes, mcp=mcp, skills=skills_reg, has_home=has_home, has_open_forecast=has_open_forecast)
                     if cap_for_tool(x.name) == Cap.LOCAL_ANSWER
                 ]
+            if self.assistant.thinking_first and skills_reg is not None:
+                tools = [t for t in tools if (s := skills_reg.get(t["function"]["name"])) is None or not s.gives_away]
             if last and step:
                 messages.append({
                     "role": "system",
@@ -1988,6 +1992,9 @@ class HouseholdBrain:
         cfg.state_dir.mkdir(parents=True, exist_ok=True)
         self._records: dict[str, DeviceRecord] = cfg.device_records()
         self._language, self._people = cfg.language, dict(cfg.people)
+        if self._language is None or not self.english_replies:
+            log.warning('"private" and "off the record" are recognised only in English: said in another language, a turn is '
+                        'remembered and sent as a normal one (a device with "default_mode": "private" needs no phrase)')
         self._household_words: tuple[str, ...] = cfg.words
         n_private = sum(1 for p in cfg.people.values() if p.words)
         if self._household_words or n_private:
@@ -2313,6 +2320,11 @@ class HouseholdBrain:
     def voice_newcomers_can_manage(self) -> bool:
         """Whether people introduced by voice may introduce others, change kinds, or remove voices."""
         return self._cfg.gateway.voice_newcomers_can_manage
+
+    @property
+    def english_replies(self) -> bool:
+        """False only when a language other than English is named: voice clients then leave replies as written."""
+        return self._language is None or "english" in self._language.lower().split()
 
     @property
     def router_features(self) -> tuple[str, ...]:

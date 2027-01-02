@@ -22,6 +22,6 @@ export function view(data) {
       toggle("Write down what is said and answered", data.record.on, (on) => change("privacy.set_record", { on }), { tone: "some", key: "record" }),
       data.record.on && toggle("Also guests and voices it does not know", data.record.everyone, (everyone) => change("privacy.set_record", { everyone }), { tone: "some", key: "everyone" }),
       data.record.on && form([field("Days it is kept", days)], () => change("privacy.set_record", { days: Number(days.value) }))),
-    part("Recordings of sound", {}, h("ul.plain-list", {}, data.recording.map((r) => h("li", {}, chip(r.on ? "some" : "yes", r.on ? "Records" : "Does not record"), h("p", {}, r.name), goto("Open", `/rooms/${r.satellite}`)))), h("p.small", {}, "Recording is switched on and off in the satellite’s own settings file, because everybody in the room has to agree first.")),
+    part("Recordings of sound", {}, h("ul.plain-list", {}, data.recording.map((r) => h("li", {}, chip(r.on ? "some" : "yes", r.on ? "Records" : "Does not record"), h("p", {}, r.name), goto("Open", `/rooms/${r.satellite}`, "quiet", r.name)))), h("p.small", {}, "Recording is switched on and off in the satellite’s own settings file, because everybody in the room has to agree first.")),
   ];
 }

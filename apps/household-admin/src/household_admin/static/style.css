@@ -277,7 +277,7 @@ thead th { font-size: 15px; color: var(--soft); border-bottom-color: var(--rule)
 
 /* ---- scripts */
 .shape { display: grid; gap: 18px 40px; }
-.shape h4 { margin-bottom: 8px; }
+.shape h2 { font-size: 1em; margin-bottom: 8px; }
 .shape dl { display: grid; grid-template-columns: auto 1fr; gap: 6px 16px; font-size: 15px; }
 .shape dd { color: var(--soft); }
 .tries pre { margin-top: 5px; max-width: 32em; }

@@ -35,7 +35,8 @@ account = "kitchen-voice"             # the account in this device's own entry i
 # # While the voices are not well known at this microphone yet: "Hi, it's Alex" is believed when the voice is nearer to Alex's than to
 # # anybody else's, and everyone's voice goes on being learned from what they say. Easier to fool: turn it off once all are recognized.
 # still_learning = true
-# private_phrases = ["between us"]     # what your core takes for private besides "private" and "off the record": not learned from
+# private_phrases = ["between us"]     # more words after which speech is not learned from
+# # The core knows only the English "private" and "off the record"; these words do not make it keep anything private.
 # sensitivity = "balanced"              # how easily a voice is accepted at this device: "relaxed", "balanced" or "strict". See the table in
 #                                       # README.md. It sets all the limits below; one that is set here itself counts instead
 # threshold = 0.4                       # how alike a voice must be. A model has its own scale: look with `esphome-satellite who`

@@ -334,7 +334,10 @@ def is_child(device_profile: str) -> bool:
 
 
 def is_own_private_reader(*, profile: str, reason: str, own_memory: bool) -> bool:
-    """A teen reads their own private memory; an adult account lowered to teen for one turn does not."""
+    """A teen reads their own private memory; an adult account lowered to teen for one turn does not.
+
+    This is the account's right. A turn whose voice is only assumed does not get to use it: see ``unsure_whose`` in
+    ``decide_model_route`` and ``TurnMemoryView``."""
     if own_memory:
         return True
     return profile == ProfileName.TEEN.value and not is_lowered_adult(reason)
@@ -587,7 +590,7 @@ def decide_model_route(
     viewer_local = (
         not use_hosted
         and private_model_available
-        and (Cap.READ_PRIVATE_MEMORY in cap_set or facts.own_private_reader)
+        and (Cap.READ_PRIVATE_MEMORY in cap_set or (facts.own_private_reader and not facts.unsure_whose))
     )
     if facts.private_turn and not private_model_available:
         storable = (

@@ -79,7 +79,7 @@ COVERAGE: tuple[CoverageRow, ...] = (
     CoverageRow("qa_currency", "qa", "chat_tool", "web_search", "No currency converter tool; chat model can only search the web (needs web egress).", NOT_MEASURED),
     CoverageRow("qa_definition", "qa", "chat_only", "", "No dictionary tool; chat model answers definitions directly."),
     CoverageRow("qa_factoid", "qa", "chat_tool", "web_search", "No factoid tool; chat model answers or runs web search (needs web egress).", NOT_MEASURED),
-    CoverageRow("qa_maths", "qa", "chat_only", "", "No calculator tool; arithmetic is answered directly by the chat model."),
+    CoverageRow("qa_maths", "qa", "own_skill", "calculator", "Calculator skill does plain sums, percentages and unit conversions; other maths goes to the chat model.", NOT_MEASURED),
     CoverageRow("qa_stock", "qa", "chat_tool", "web_search", "No stock quote tool; chat model can only search the web (needs web egress).", NOT_MEASURED),
     CoverageRow("recommendation_events", "recommendation", "chat_tool", "web_search", "No events tool; chat model can only search the web (needs web egress).", NOT_MEASURED),
     CoverageRow("recommendation_locations", "recommendation", "chat_tool", "web_search", "No places or maps tool; chat model can only search the web (needs web egress).", NOT_MEASURED),

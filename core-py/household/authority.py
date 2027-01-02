@@ -26,7 +26,6 @@ from onmysayso_tools.media import MEDIA_TOOL, BookOffer, MediaTool
 from onmysayso_tools.media import changes as media_changes
 from onmysayso_tools.outcome import Changed, Failed, Looked, LookupFailed, Malformed, Outcome, went_wrong
 from onmysayso_tools.recipes import RECIPE_TOOL, RecipeTool
-from onmysayso_tools.skill_spec import SkillLlm
 from onmysayso_tools.tools import BY_NAME, RESULT_MAX_CHARS, Tool, ToolContext, dispatch, offered
 from onmysayso_voice.speakerid.access import HIGH_HARM, Cap, TurnAccess
 
@@ -415,8 +414,8 @@ def target_context(
 
 
 def is_chat_tool(skill: Skill) -> bool:
-    """Whether a chat model may be offered ``skill`` and call it. One declared to use no chat model never is."""
-    return skill.tool is None and skill.llm is not SkillLlm.NEVER
+    """Whether a chat model may be offered ``skill`` and call it."""
+    return skill.tool is None and skill.chat_tool
 
 
 def skill_refusal(
@@ -492,6 +491,8 @@ def dispatch_skill(
     mcp: TurnMcp | None = getattr(ctx.assistant, "mcp", None)
     if (refusal := skill_refusal(skill, decision=decision, mcp=mcp, has_home=has_home_control(ctx.assistant), has_open_forecast=has_forecast(ctx.assistant))) is not None:
         return SkillResult(SkillStatus.REFUSED, reason=refusal)
+    if skill.gives_away and getattr(ctx.assistant, "thinking_first", False):
+        return SkillResult(SkillStatus.REFUSED, reason="refused: ask them what they think first, and do not say the answer")
     if not still_valid():
         return SkillResult(SkillStatus.REFUSED, reason="refused: speaker identity was withdrawn")
     if skill.tool is not None:

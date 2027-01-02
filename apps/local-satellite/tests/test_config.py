@@ -151,6 +151,16 @@ async def test_without_portaudio_check_still_looks_at_everything_else(monkeypatc
     assert "recording is off" in out and "Wyoming TTS 127.0.0.1:1 failed" in out
 
 
+@pytest.mark.parametrize(("name", "said"), [("the small room upstairs on left", True), ("the small room upstairs left", False)])
+async def test_check_says_when_the_assistant_will_not_be_told_the_room_name(monkeypatch, capsys, name, said):
+    _without_portaudio(monkeypatch)
+    monkeypatch.delenv("SAT_TOKEN", raising=False)
+    cfg = config(room={"name": name, "kind": "shared", "account": "den-voice"}, tts={"port": 1}, stt={"port": 1})
+    await cli.check(cfg)
+    out = capsys.readouterr().out
+    assert (f"[room] name of {cfg.core.device_id}: the assistant is not told the room name: use at most 5 words" in out) is said
+
+
 def test_turn_silence_s_is_accepted_within_bounds():
     assert config().turn_detector.turn_silence_s == 0.6
     assert config(listening={"turn_silence_s": 1.2}).turn_detector.hang_ms == 1200

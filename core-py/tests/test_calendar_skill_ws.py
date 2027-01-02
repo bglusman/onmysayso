@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import datetime as dt
 import sys
 import urllib.parse
@@ -511,3 +512,11 @@ def test_startup_warns_when_the_routes_leave_a_listed_calendar_out(tmp_path: Pat
         raw["decisions"]["routes"] = routes
         build_household_config(parse_config(raw), decision_client=PicksCalendar())
         assert ("decisions.routes does not name it" in caplog.text) is warned, name
+
+
+@pytest.mark.parametrize("how", ["name", "short_reply"])
+def test_an_assumed_voice_gets_nothing_read_from_a_calendar_back_at_the_shared_microphone(tmp_path: Path, how: str) -> None:
+    turns = [_by("theo", "what's on today"), _by("theo", "tell me more about that", how)]
+    replies, llm, _ha, _p, _c = _converse(tmp_path, turns)
+    assert "Chess club" in replies[0] and llm.requests
+    assert "Chess club" not in json.dumps(llm.requests, default=str)

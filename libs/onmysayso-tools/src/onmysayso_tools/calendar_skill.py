@@ -394,7 +394,7 @@ CALENDAR_SKILL = Skill(
     direct_reply=True,
     limits=(PolicyLimit(lambda who: decide_calendar_access(CalendarAccessFacts(
         who.profile, False, who.guest, False, False, True, personal=False, own=False, private=False)).allowed),),
-    llm=SkillLlm.NEVER,
+    llm=SkillLlm.NEVER, chat_tool=False,
     decision_model=True,
 )
 
