@@ -111,6 +111,42 @@ that app lets go. A call that was joined without a microphone is not noticed, an
 macOS's own background listener (`historicalaudiod`) does not count. To leave out another app, put the name from the state line in
 `[listening] ignore_apps`. `yield_to_calls = false` turns all of this off.
 
+## A hosted voice
+
+Off unless chosen. With a `[hosted_voice]` section, replies are spoken by ElevenLabs, OpenAI or Gemini; the text of the
+reply is sent to that provider (never the microphone's sound), and each reply costs what the provider charges. The same
+section works in `esphome-satellite` and in `livekit-agent` (with `engine = "core"` and `brain = "core"`).
+
+```toml
+[hosted_voice]
+provider = "elevenlabs"        # or "openai", "gemini"
+# voice = "rachel"             # the provider's voice name or id (default: rachel, cedar, Kore)
+# model = "eleven_flash_v2_5"
+# style = "warm"               # "warm", "narration", "none" or your own instruction (OpenAI and Gemini only; default narration)
+# key_env = "ELEVENLABS_API_KEY"   # the NAME of the variable holding the key (default: the provider's usual one)
+# timeout_s = 5.0              # longest wait for audio before the local voice says it instead
+```
+
+**With a local `[tts]` voice too**, the hosted voice says everything except what stays home: what you asked to keep at
+home ("keep this at home") and the rest of that conversation, replies made from private context, and timers, alarms and
+reminders set that way. The local voice says those. It also takes over when the service fails or is slow, for a minute
+before the service is tried again; if that happens partway through a sentence, the local voice says that part again from
+its start.
+
+**Without `[tts]`** (leave the section out) the hosted voice says everything, and no speech server is needed at home. What
+was to stay home is still answered, by the hosted voice, which says once that this reply could not be kept at home. When
+the service fails there is then no voice.
+
+**What goes out** is therefore most of what the assistant says, including what it remembers about the household, lists,
+reminders, what other people said, and replies on "just for me" and off-the-record turns, for guests and for children.
+
+**The household decides** with the policy `hosted_voice` on the core, which can mark more to stay home. Built in, it
+says yes; on the admin page it is "May an online voice say this", where it can be set to never, or to conversation only.
+
+**The speaking style** is `narration` unless set. Change it with `style` in this section, on each program that speaks:
+`style = "warm"`, `style = "none"` (no instruction), or your own words, such as `style = "calm and brief"`. ElevenLabs
+takes its manner from the `voice` you choose and ignores `style`.
+
 ## Echo
 
 | `[echo] mode` | Use it for | Interrupt by voice |

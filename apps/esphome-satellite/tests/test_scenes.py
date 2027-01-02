@@ -1184,7 +1184,7 @@ async def test_scene_c_an_announcement_does_not_swallow_the_answer_to_a_question
         await wait_listening(rig, within_s=2.0)
         timers = rig.hh_brain.timers
         conn = rig.bridge._conns[MAYA]
-        began = timers.queue_room_announcement(SAT_ID, conn, ROOM, "Robin says: dinner is ready.", asker_device_id="office", asker_owner="robin")
+        began = timers.queue_room_announcement(SAT_ID, conn, ROOM, "Robin says: dinner is ready.", asker_device_id="office", asker_owner="robin", stays_home=False)
         if waits:
             await asyncio.sleep(0.3)
             assert len(rig.tts.said) == 1

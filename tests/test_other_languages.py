@@ -70,7 +70,7 @@ def test_only_an_english_answer_is_respelled_for_the_voice(english: bool, spoken
     async def go() -> list[str]:
         tts = StubSynthesizer()
         core = VoiceCore(transcriber=StubTranscriber("x"), synthesizer=tts, brain=_Brain("11:47, 5 km", english), guard_s=0)
-        await core._speak(FakeTransport(), "11:47, 5 km")
+        await core._speak(FakeTransport(), "11:47, 5 km", stays_home=lambda: None)
         return tts.said
 
     assert asyncio.run(go()) == [spoken]

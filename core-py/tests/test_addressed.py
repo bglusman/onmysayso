@@ -563,7 +563,7 @@ def test_voice_core_uses_gate_decision_kind_and_exempts_engaged_and_held_go_on()
         assert "turn_source" not in seen[-1]
         # Held "go on" falling through because of caps check omits turn_source too.
         from onmysayso_voice.speakerid.access import Cap
-        core._rest[a.identity] = ("rest of reply", time.monotonic() + 60.0, False, Cap.LOCKS, True)
+        core._rest[a.identity] = ("rest of reply", time.monotonic() + 60.0, False, Cap.LOCKS, True, False)
         await core._turn_body(t, a, b"\x00\x00", None, 0.0, {}, (), [], heard_text="go on")
         assert "turn_source" not in seen[-1]
 
@@ -734,7 +734,7 @@ def test_an_answer_to_the_assistants_question_needs_near_certainty_to_be_dropped
 
 def test_an_alert_announced_through_home_assistant_counts_as_ringing(tmp_path: Path) -> None:
     rang: list[str] = []
-    hub = PersistentTimerScheduler(db_path=tmp_path / "t.sqlite", announcer=lambda _text: True, on_alert=rang.append)
+    hub = PersistentTimerScheduler(db_path=tmp_path / "t.sqlite", announcer=lambda _text: True, on_alert=rang.append, may_say_hosted=lambda: False)
     assert asyncio.run(hub._deliver_ha(1, "sat-1", "tea", quiet=False, late=False)) is True
     assert rang == ["sat-1"]
 

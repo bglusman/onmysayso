@@ -77,7 +77,7 @@ client                                   server
   authorisation, identity or mode**.
 - `capabilities`: lists of short strings; unknown keys ignored. `audio_in`: upload formats the client can send
   (`pcm16le_16k`). `audio_out`: reply audio it can play (`pcm16le`); empty or absent means text-only replies.
-  `notify`: kinds it can show.
+  `notify`: kinds it can show. `speech`: `["hosted"]` when it speaks with a hosted voice.
 - `room`: optional printable string of 1-128 chars (no control characters) naming the room this connection serves.
   Honoured only for gateway devices (ignored otherwise) and fixed for the connection's life.
 - `in_house`: optional; `true` when `room` is a room of the house and this device speaks in it (a satellite). Household
@@ -333,6 +333,9 @@ connection both are false.
   the most a voice-introduced person counts as. It ends in `_manage` (`"voice_newcomers_teen_manage"`) when
   `gateway.voice_newcomers_can_manage` is on. A satellite counts a newcomer as no more than that when it decides and speaks. From a
   server that sends neither it limits nothing itself, and lets nobody introduced by voice introduce, change or forget others.
+  `"stays_home"` is added for a client that declares a hosted voice (`capabilities.speech`): this server marks every piece and line
+  that is to stay home. Until a server says it, that client speaks everything with its voice at home, where it has one, since an
+  older server marks nothing.
   Until a first `hello.ok` has arrived, a satellite counts a newcomer as a child. Update satellites together with the core: an
   older one accepts at most 16 features and does not read these two-in-one names.
 - `version`: optional `{"commit": "<7-40 lowercase hex sha or 'unknown'>", "date": "<YYYY-MM-DD>"}` (`date` optional).
@@ -393,6 +396,13 @@ and again if the final transcript tightens it ("off the record" spoken). The pag
   privacy rules ran on). Text turns get a `transcript.final` equal to the text (no partials).
 - `reply.text`: `delta`s in order (`seq` from 0); concatenate to show a streaming reply. The guest marker is part
   of the text the server sends.
+- `reply.text.stays_home` (optional, additive): `true` when this piece is not for a hosted voice, one that sends the text
+  to an outside service. Only a client that said `capabilities.speech: ["hosted"]` in `hello` is sent it. The core marks
+  what it keeps from hosted models: everything from a "keep this at home" turn to the end of that conversation, a reply
+  made from private context, and a reply that read a timer, alarm or reminder set while keeping things at home. The policy
+  `hosted_voice` can mark more. Everything else may be spoken by a hosted voice. A client says marked pieces with its
+  local voice; with none, it says them with the hosted voice and says once per reply that it could not keep it at home.
+  `notify.stays_home` is the same mark for a line outside a turn (below).
 - `reply.text.interim` (optional, additive): `true` on one short line the core says itself while a tool runs and nothing
   has been said yet ("Just a moment."). Sent only in a voice call (a gateway turn with `listening_mode` or
   `reply_max_words`), at most once per turn, before any other `reply.text`. It is no part of the reply: a voice client
@@ -438,6 +448,10 @@ where it should be heard (a registry decision, not the client's); text only in v
 An `announcement` is also how the server says that something it was doing after a turn has stopped before its end, or what it found out.
 An alarm rings every minute until it is stopped, each time with a new `notify_id`. When somebody who is not an adult would hear
 it too, a voice client says only that a timer is done, an alarm is ringing or there is a reminder, and nothing of `text`.
+`stays_home` (optional, additive): `true` when `text` is not for a hosted voice. The core sets it on a ring of something
+set while keeping things at home, on a notice or a household announcement from such a turn, and wherever the policy
+`hosted_voice` says no.
+
 `household: true` (optional) marks a room-wide household announcement already cleared for that room by the core's
 `announce` policy: a voice client speaks its `text` as written (even if a child is in the room), treats any question
 in it as data rather than a prompt it asked, and opens no wake-free follow-up window afterward.

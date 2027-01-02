@@ -1042,10 +1042,10 @@ def test_stop_uses_picked_speakers_flags_not_room_account(flags, picked, forward
         t.add_speaker(GUEST)
         await all_joined(core, 3)
         gate.open_window(ADULT.identity, 30.0)
-        core._rest[ADULT.identity] = ("rest of long reply", float("inf"), False, Cap.NONE, True)
+        core._rest[ADULT.identity] = ("rest of long reply", float("inf"), False, Cap.NONE, True, False)
         if picked.identity != ADULT.identity:
             gate.open_window(picked.identity, 30.0)
-            core._rest[picked.identity] = ("picked rest", float("inf"), False, Cap.NONE, True)
+            core._rest[picked.identity] = ("picked rest", float("inf"), False, Cap.NONE, True, False)
         await speak_to_end(core, t, ADULT)
         assert picker.calls == 1
         if forwards:
@@ -1089,7 +1089,7 @@ def test_stop_drops_unrecognised_voice_when_picker_drops(flags):
         t.add_speaker(GUEST)
         await all_joined(core, 3)
         gate.open_window(ADULT.identity, 30.0)
-        core._rest[ADULT.identity] = ("rest of long reply", float("inf"), False, Cap.NONE, True)
+        core._rest[ADULT.identity] = ("rest of long reply", float("inf"), False, Cap.NONE, True, False)
         await speak_to_end(core, t, ADULT)
         assert picker.calls == 1
         assert brain.calls == []
@@ -1252,7 +1252,7 @@ def test_stop_forwards_known_by_and_picker_ceiling_when_early_pick_passes(
         t.add_speaker(GUEST)
         await all_joined(core, 3)
         gate.open_window(ADULT.identity, 30.0)
-        core._rest[ADULT.identity] = ("room held rest", float("inf"), False, Cap.NONE, True)
+        core._rest[ADULT.identity] = ("room held rest", float("inf"), False, Cap.NONE, True, False)
         await speak_to_end(core, t, ADULT)
         assert picker.calls == 1
         assert picker.saw_defer == [True]
@@ -1289,7 +1289,7 @@ def test_unsure_stop_for_unflagged_room_speaker_closes_window_and_reports_still_
         t.add_speaker(GUEST)
         await all_joined(core, 3)
         gate.open_window(ADULT.identity, 30.0)
-        core._rest[ADULT.identity] = ("room held rest", float("inf"), False, Cap.NONE, True)
+        core._rest[ADULT.identity] = ("room held rest", float("inf"), False, Cap.NONE, True, False)
         await speak_to_end(core, t, ADULT)
         assert picker.calls == 1
         assert picker.saw_defer == [True]
@@ -1358,7 +1358,7 @@ def test_short_stop_with_real_voice_picker_counts_as_single_program_owner_only()
         t_two.add_speaker(GUEST)
         await all_joined(core_two, 3)
         gate_two.open_window(GUEST.identity, 30.0)
-        core_two._rest[GUEST.identity] = ("guest rest", float("inf"), False, Cap.NONE, True)
+        core_two._rest[GUEST.identity] = ("guest rest", float("inf"), False, Cap.NONE, True, False)
         await speak_to_end(core_two, t_two, GUEST, ms=500)
         assert brain_two.calls == []
         assert tts_two.said == ["I stopped listening, but programs are still running."]
@@ -1534,7 +1534,7 @@ def test_picker_without_known_by_fails_closed_on_stop(flags, picked):
         t.add_speaker(GUEST)
         await all_joined(core, 3)
         gate.open_window(ADULT.identity, 30.0)
-        core._rest[ADULT.identity] = ("room held rest", float("inf"), False, Cap.NONE, True)
+        core._rest[ADULT.identity] = ("room held rest", float("inf"), False, Cap.NONE, True, False)
         await speak_to_end(core, t, ADULT)
         assert brain.calls == []
         assert tts.said == ["I stopped listening, but a program is still running."]
@@ -1559,7 +1559,7 @@ def test_unsure_pick_for_unflagged_speaker_while_room_flagged_reports_still_runn
         t.add_speaker(GUEST)
         await all_joined(core, 3)
         gate.open_window(ADULT.identity, 30.0)
-        core._rest[ADULT.identity] = ("room held rest", float("inf"), False, Cap.NONE, True)
+        core._rest[ADULT.identity] = ("room held rest", float("inf"), False, Cap.NONE, True, False)
         await speak_to_end(core, t, ADULT)
         assert picker.saw_defer == [True]
         assert picker.commits == 0 and picker.discards == 1
@@ -1620,7 +1620,7 @@ def test_drop_on_stop_or_normal_turn_does_not_hand_over_or_steal_bare_wake(utter
         t.add_speaker(GUEST)
         await all_joined(core, 3)
         gate.open_window(ADULT.identity, 30.0, woke=True)
-        core._rest[ADULT.identity] = ("held rest", float("inf"), False, Cap.NONE, True)
+        core._rest[ADULT.identity] = ("held rest", float("inf"), False, Cap.NONE, True, False)
         await speak_to_end(core, t, ADULT)
         assert picker.calls == 1
         assert picker.saw_defer == [expect_defer]
@@ -1795,7 +1795,7 @@ def test_short_stop_while_playing_still_ends_single_running_program(here, known_
             t.add_speaker(s)
         await all_joined(core, 3)
         gate.open_window(ADULT.identity, 30.0)
-        core._rest[ADULT.identity] = ("held rest", float("inf"), False, Cap.NONE, True)
+        core._rest[ADULT.identity] = ("held rest", float("inf"), False, Cap.NONE, True, False)
         await speak_to_end(core, t, ADULT)
         assert brain.calls == [(ADULT.identity, "stop")]
         assert brain.seen[0][1] == "unknown"
@@ -1821,7 +1821,7 @@ def test_short_stop_while_playing_with_two_programs_does_not_guess():
             t.add_speaker(s)
         await all_joined(core, 3)
         gate.open_window(ADULT.identity, 30.0)
-        core._rest[ADULT.identity] = ("held rest", float("inf"), False, Cap.NONE, True)
+        core._rest[ADULT.identity] = ("held rest", float("inf"), False, Cap.NONE, True, False)
         await speak_to_end(core, t, ADULT)
         assert brain.calls == []
         assert ADULT.identity not in core._rest

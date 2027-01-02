@@ -55,6 +55,7 @@ from onmysayso_voice.speakerid.policy import (
     with_article,
 )
 from onmysayso_voice.speakerid.windows import MODEL_RATE
+from onmysayso_voice.transport.types import KeptHomeLine
 
 log = logging.getLogger("onmysayso_voice.speakerid.introduce")
 ENOUGH_S, LEAST_S = 30.0, 14.0  # speech to learn from; with less than the second nothing is saved
@@ -1062,10 +1063,16 @@ class Introductions:
                         p_kw["others_listening"] = True
                     if kwargs.get("company"):
                         p_kw["company"] = kwargs["company"]
-                    inner = (await self._brain.reply(p_text, p_hist, p_access, **p_kw)).strip()
+                    # Where this reply may be spoken is noted for this turn, not for the one that asked.
+                    p_kw.pop("voice_permit", None)
+                    if "voice_permit" in kwargs:
+                        p_kw["voice_permit"] = kwargs["voice_permit"]
+                    raw = await self._brain.reply(p_text, p_hist, p_access, **p_kw)
+                    inner = raw.strip()
                     if not inner:
                         return f"Got it, {word.title()}. I couldn't do that with the rights you share."
-                    return f"Got it, {word.title()}. {inner}"
+                    line = f"Got it, {word.title()}. {inner}"
+                    return KeptHomeLine(line) if isinstance(raw, KeptHomeLine) else line
                 return f"Got it, {word.title()}. I'll keep that in mind for this conversation."
             if _CANCEL.fullmatch(text):
                 self._asked_pair = None

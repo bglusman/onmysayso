@@ -2632,3 +2632,38 @@ async def test_the_answer_to_who_is_this_goes_by_who_listens_now(asked_in_compan
     answer = await intro._pair_answer("Theo.", [], None, {} if asked_in_company else dict(flag))
     assert answer == "Got it, Theo. from the core"
     assert intro._brain.others == [not asked_in_company]
+
+
+@sync
+async def test_the_answer_to_which_of_two_keeps_where_it_may_be_spoken(tmp_path):
+    from onmysayso_voice.speakerid.access import ALL, DeviceProfile, TurnAccess
+    from onmysayso_voice.transport.types import KeptHomeLine, VoicePermit
+
+    mom_v = np.array([1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0])
+    jr_v = np.array([0.85, 0.527, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0])
+    emb = _vec_embed({0: np.array([0.96, 0.28, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]), 1: mom_v})
+    store = ProfileStore()
+    store.enroll("mom", Role.ADULT, [mom_v, mom_v])
+    store.enroll("junior", Role.CHILD, [jr_v, jr_v])
+    path = tmp_path / "voices.npz"
+    store.save(path)
+
+    class Marking:
+        permit: Any = None
+
+        async def reply(self, text, history, access, **kw):
+            self.permit = kw.get("voice_permit")
+            return KeptHomeLine("Saved.")
+
+    brain = Marking()
+    intro = Introductions(brain, emb, path, {"mom": "k-mom", "junior": "k-junior"}, {}, "k-someone",
+                          lambda s, acc: VoicePicker(emb, s, acc, "k-someone", policy=Policy(threshold=0.4, margin=0.05)),
+                          children=("junior",), clock=lambda: 0.0)
+    access = TurnAccess("adult", ALL, DeviceProfile.SHARED, "voice_raise", "k-someone")
+    asked, answering = VoicePermit(), VoicePermit()
+    await intro.pick(sound(0, 4.0), "Remember my pills at nine.")
+    assert await intro.reply("Remember my pills at nine.", [], access, voice_permit=asked) == "Is this Junior or Mom?"
+    await intro.pick(sound(1, 4.0), "Mom.")
+    out = await intro.reply("Mom.", [], access, voice_permit=answering)
+    assert brain.permit is answering  # what is noted reaches the turn that is being spoken
+    assert out == "Got it, Mom. Saved." and isinstance(out, KeptHomeLine)

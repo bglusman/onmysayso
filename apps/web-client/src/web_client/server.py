@@ -60,6 +60,10 @@ class InterimText(str):
     """A piece from ``brain.reply`` that is said while a tool runs and is no part of the reply (``reply.text.interim``)."""
 
 
+class KeptHomeText(str):
+    """A piece from ``brain.reply`` that a hosted voice is not to speak (``reply.text.stays_home``)."""
+
+
 NO_HEARING = ('this core has no speech-to-text set up, so it cannot hear you: type instead '
               '(whoever runs it can add "stt" to the household settings)')
 HELD_VOICE = "this was kept at home and the voice server is outside the house, so the answer is only written"
@@ -350,6 +354,9 @@ class Connection:
                       *(["debug_log"] if getattr(self.cfg.brain, "saves_requests", False) else []),
                       *(["announce_ha_only"] if getattr(self.cfg.brain, "announce_ha_only", False) else []),
                       *newcomers,
+                      # Only to a client with a hosted voice, which keeps to the voice at home without it.
+                      *(["stays_home"] if getattr(self.cfg.brain, "marks_stays_home", False)
+                        and m.HOSTED_SPEECH in ((hello.capabilities or {}).get(m.SPEECH) or ()) else []),
                       *getattr(self.cfg.brain, "router_features", ()),
                       *smoke_router]
             if dev.gateway else None,
@@ -672,7 +679,7 @@ class Connection:
                 guest=state[1], child=state[2], speaker=speaker, privacy_hint=hint,
             )
             if result:
-                await self.send_msg(m.ReplyText(turn_id, 0, result))
+                await self.send_msg(m.ReplyText(turn_id, 0, result, stays_home=True if isinstance(result, KeptHomeText) else None))
             self.reply_turn = None
             tf = getattr(self.cfg.brain, "take_turn_flags", None)
             ga, pr = tf(speaker.account, turn_id) if tf else (False, False)
@@ -731,7 +738,8 @@ class Connection:
                 async for delta in stream:
                     if delta:
                         interim = True if isinstance(delta, InterimText) else None
-                        await self.send_msg(m.ReplyText(turn_id, seq, str(delta), interim=interim))
+                        await self.send_msg(m.ReplyText(turn_id, seq, str(delta), interim=interim,
+                                                        stays_home=True if isinstance(delta, KeptHomeText) else None))
                         seq += 1
                         if aloud is not None and self.hold_speech:
                             await aloud.stop()  # nothing has been given to it: these are the first words

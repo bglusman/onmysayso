@@ -12,7 +12,7 @@ from typing import Any
 import pytest
 from admin_rig import Home, Page
 from examples import SILENT
-from household_admin.destinations import destinations, origin
+from household_admin.destinations import SERVICES, destinations, origin
 from household_admin.engine import Caller
 from household_admin.files import read_env
 from household_admin.live import RealLive
@@ -21,6 +21,7 @@ from household_admin.registry import Registry, Right
 from household_admin.rules import RULES, Rule
 from household_admin.store import Refused, Workspace
 from onmysayso_infra.probes import HttpOutcome, LocalProbes, TcpOutcome
+from onmysayso_voice.hosted_tts import HOSTED_TTS, hosted_tts_request
 
 CAL = {"name": "calendar", "url": "https://mcp.example.com/mcp/?searchApiKey=MADEUP-SECRET-123", "outside": True, "tools": {"look": {}}}
 
@@ -257,3 +258,19 @@ def test_the_speech_servers_of_the_web_page_are_among_the_ways_out() -> None:
     there = destinations({"stt": {"host": "ears.invalid", "port": 10300}, "tts": {"host": "voice.invalid", "port": 10200}})
     assert {(d.service, d.to) for d in there if d.service in ("hearing", "speaking")} == {
         ("hearing", "tcp://ears.invalid:10300"), ("speaking", "tcp://voice.invalid:10200")}
+
+
+@pytest.mark.parametrize("provider", HOSTED_TTS)
+def test_a_rented_voice_is_listed_with_the_address_it_is_asked_at_and_its_key(provider: str) -> None:
+    there = destinations({}, {"kitchen": {"hosted_voice": {"provider": provider}}})
+    voice = next(d for d in there if d.service == "voice:kitchen")
+    assert voice.to == origin(hosted_tts_request(provider, "hello", None, None, None, "made-up").full_url)
+    assert voice.kind in SERVICES and "What kitchen says aloud" in voice.what and "stays home" in voice.what
+    assert voice.keys == ({"elevenlabs": "ELEVENLABS_API_KEY", "openai": "OPENAI_API_KEY", "gemini": "GEMINI_API_KEY"}[provider],)
+    named = destinations({}, {"kitchen": {"hosted_voice": {"provider": provider, "key_env": "VOICE_KEY"}}})
+    assert [d.keys for d in named if d.kind == "voice"] == [("VOICE_KEY",)]
+
+
+def test_no_rented_voice_is_listed_where_none_is_set_up() -> None:
+    there = destinations({}, {"kitchen": {"tts": {"host": "127.0.0.1", "port": 10200}}})
+    assert "speaking:kitchen" in {d.service for d in there} and not any(d.kind == "voice" for d in there)

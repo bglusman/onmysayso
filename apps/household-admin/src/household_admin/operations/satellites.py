@@ -253,7 +253,8 @@ def _speech(draft: Draft) -> dict[str, Any]:
             cfg = satellite_config(tomllib.loads(source))
         except ValueError:
             continue
-        return {"stt": (cfg.stt.host, cfg.stt.port), "tts": (cfg.tts.host, cfg.tts.port)}
+        if cfg.tts is not None:
+            return {"stt": (cfg.stt.host, cfg.stt.port), "tts": (cfg.tts.host, cfg.tts.port)}
     return {"stt": ("127.0.0.1", 10300), "tts": ("127.0.0.1", 10210)}
 
 

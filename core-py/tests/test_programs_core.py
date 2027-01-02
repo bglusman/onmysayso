@@ -358,7 +358,7 @@ def test_nested_home_assistant_lock_gating_for_attested_adult_guest_and_all_gran
 
 
 def test_private_turn_refuses_program_before_running_and_refuses_nested_set_timer(tmp_path: Path) -> None:
-    sched = PersistentTimerScheduler(tmp_path / "timers.sqlite")
+    sched = PersistentTimerScheduler(tmp_path / "timers.sqlite", may_say_hosted=lambda: False)
     timers = DeviceTimers(sched, "hh-alice", owner="alice", quiet=False)
     reg = ActiveProgramRegistry()
     prog = TurnPrograms(ProgramLimits(max_runtime_s=5.0, max_tool_calls=5), registry=reg, key="s1:t1")

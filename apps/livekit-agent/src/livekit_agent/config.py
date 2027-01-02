@@ -19,8 +19,8 @@ from typing import Any
 
 from onmysayso_client.people import PEOPLE_KEYS, People, people_section, unknown_ceiling_setting
 from onmysayso_client.settings import (
-    ConfigError, CoreConfig, Endpoint, core_section, flag, number, on_house_network, secret, url_setting,
-    stt_settings, tts_settings,
+    ConfigError, CoreConfig, Endpoint, HostedVoiceConfig, core_section, flag, hosted_voice_section, local_voice, number,
+    on_house_network, secret, url_setting, stt_settings,
 )
 from onmysayso_voice.speakerid.livekit import ParticipantDirectory
 from onmysayso_voice.speakerid.policy import Role, Tier
@@ -42,7 +42,7 @@ class Config:
     e2ee_key_env: str                # environment variable holding the shared E2EE key
     stt: Endpoint                    # Wyoming speech-to-text server
     stt_language: str
-    tts: Endpoint                    # Wyoming text-to-speech server
+    tts: Endpoint | None             # Wyoming text-to-speech server; None: only the hosted voice
     tts_voice: str | None
     tts_sample_rate: int
     llm_base_url: str                # OpenAI-compatible endpoint (the voice shim's /v1)
@@ -78,6 +78,7 @@ class Config:
     people: People | None = None
     unknown_ceiling: Tier = Tier.RESTRICTED
     extras: dict[str, Any] = field(default_factory=dict)
+    hosted_voice: HostedVoiceConfig | None = None  # core engine: a hosted voice, for what need not stay home
     announce_wait_s: float = 30.0   # core engine: an announcement waits this long at most while something is said to the assistant
 
     def wake_mode_for(self, room: str) -> str:
@@ -111,7 +112,7 @@ def wake_word_status_line(cfg: Config, room: str | None = None) -> str:
     suffix = f"; room overrides: {overrides}" if overrides else ""
     return (f"wake word for calls: {cfg.wake_word}{suffix} "
             '(set [agent] wake_word = "off" or "required", or [agent.wake_word_rooms] to change)')
-SECTIONS = {"livekit", "rooms", "e2ee", "stt", "tts", "llm", "remote", "agent", "participants", "core", "people"}
+SECTIONS = {"livekit", "rooms", "e2ee", "stt", "tts", "llm", "remote", "agent", "participants", "core", "people", "hosted_voice"}
 ENGINES = ("session", "core")
 BRAINS = ("shim", "core")
 ROLE_KEYS = {"adults": Role.ADULT, "teens": Role.TEEN, "children": Role.CHILD}
@@ -177,7 +178,9 @@ def parse_config(raw: dict[str, Any], environ: Mapping[str, str] | None = None) 
     e2ee_env = str(e2ee.get("key_env") or "LIVEKIT_E2EE_KEY")
     if any(e2ee_default and r not in plain for r in names) and not secret(e2ee_env, environ):
         errors.append(f"E2EE is on for at least one room but the environment variable {e2ee_env} (shared key) is not set")
-    hearing, speaking = stt_settings(raw, errors), tts_settings(raw, errors)
+    hosted_voice = hosted_voice_section(raw, errors)
+    hearing = stt_settings(raw, errors)
+    tts_ep, tts_voice, sample_rate = local_voice(raw, hosted_voice, errors)
     base = (url_setting(llm.get("base_url"), "[llm] base_url", ("http", "https"), errors)
             if llm or brain == "shim" else "")
     allow_hosted = flag(llm, "allow_hosted_llm", "[llm] allow_hosted_llm", False, errors)
@@ -245,6 +248,8 @@ def parse_config(raw: dict[str, Any], environ: Mapping[str, str] | None = None) 
     if brain not in BRAINS:
         errors.append(f"[agent] brain must be one of {', '.join(BRAINS)}, got {brain!r}")
     core_cfg = core_section(raw, errors)
+    if raw.get("hosted_voice") is not None and (brain != "core" or engine != "core"):
+        errors.append("[hosted_voice] needs [agent] engine = 'core' and brain = 'core': only the household core says which replies stay home")
     if brain == "core":
         if engine != "core":
             errors.append("[agent] brain = 'core' requires [agent] engine = 'core'")
@@ -276,7 +281,7 @@ def parse_config(raw: dict[str, Any], environ: Mapping[str, str] | None = None) 
         e2ee_default=e2ee_default, plaintext_rooms=plain,
         plaintext_identities=frozenset(str(i) for i in e2ee.get("plaintext_identities") or []),
         e2ee_key_env=e2ee_env, stt=hearing.endpoint, stt_language=hearing.language,
-        tts=speaking.endpoint, tts_voice=speaking.voice, tts_sample_rate=speaking.sample_rate,
+        tts=tts_ep, tts_voice=tts_voice, tts_sample_rate=sample_rate,
         llm_base_url=base, allow_hosted_llm=allow_hosted, llm_model=str(llm.get("model") or ""),
         llm_api_key_env=str(llm.get("api_key_env") or "") or None,
         agent_name=str(agent.get("name") or "onmysayso-agent"),
@@ -288,7 +293,7 @@ def parse_config(raw: dict[str, Any], environ: Mapping[str, str] | None = None) 
         wake_word_rooms=wake_rooms, reply_target_max_words=target_words, reply_absolute_max_words=absolute_words,
         reply_detail_max_words=detail_words, stream_first_sentence=stream_first,
         turn_detector=turn_detector,
-        people=people, unknown_ceiling=unknown_ceiling)
+        people=people, unknown_ceiling=unknown_ceiling, hosted_voice=hosted_voice)
 
 
 def load_config(path: str | Path | None = None, environ: Mapping[str, str] | None = None) -> Config:

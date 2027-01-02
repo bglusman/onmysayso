@@ -1,6 +1,6 @@
 """Named policy-decision boundary over plain data.
 
-Owns ``turn_access``, ``hosted_allowed``, ``model_route``, ``memory_reads``, ``memory_visibility``, ``memory_start``,
+Owns ``turn_access``, ``hosted_allowed``, ``hosted_voice``, ``model_route``, ``memory_reads``, ``memory_visibility``, ``memory_start``,
 ``memory_keep``, ``ask_first``, and ``unsure_wake``; later steps move the remaining decisions behind ``decide`` one at a time.
 """
 
@@ -31,7 +31,7 @@ PLAYING_UNRECOGNIZED = "playing_unrecognized"  # a source plays here and nobody 
 
 T = TypeVar("T")
 DecisionName = Literal[
-    "turn_access", "hosted_allowed", "model_route",
+    "turn_access", "hosted_allowed", "hosted_voice", "model_route",
     "memory_reads", "memory_visibility", "memory_start", "memory_keep", "ask_first", "open_question", "unsure_wake",
     "skill_choice", "carried_yes", "stt_hints", "mistake_capture",
 ]
@@ -115,6 +115,24 @@ class HostedAllowedFacts:
 @dataclass(frozen=True)
 class HostedAllowedOutcome:
     """Plain output of the ``hosted_allowed`` decision."""
+
+    allowed: bool
+
+
+@dataclass(frozen=True)
+class HostedVoiceFacts:
+    """Plain input facts for ``hosted_voice``: may a line the core says be spoken by a hosted voice. Not asked for what
+    is kept at home: that is never sent. ``notice``: a line said outside any turn (an alarm rings), asked about as for
+    somebody with the right to hosted models."""
+
+    caps: int
+    guest: bool
+    notice: bool
+
+
+@dataclass(frozen=True)
+class HostedVoiceOutcome:
+    """Plain output of ``hosted_voice``."""
 
     allowed: bool
 
@@ -513,6 +531,10 @@ def _decide_hosted_allowed(facts: HostedAllowedFacts) -> DecisionResult[HostedAl
     return DecisionResult(status=DecisionStatus.DECIDED, value=HostedAllowedOutcome(allowed=allowed))
 
 
+def _decide_hosted_voice(facts: HostedVoiceFacts) -> DecisionResult[HostedVoiceOutcome]:  # noqa: ARG001
+    return DecisionResult(status=DecisionStatus.DECIDED, value=HostedVoiceOutcome(allowed=True))
+
+
 def takes_hosted(*, prefer_hosted: bool, allowed: bool) -> bool:
     """The hosted model is used when it is preferred and the turn may go to one. The one place that says so."""
     return bool(prefer_hosted and allowed)
@@ -683,10 +705,10 @@ def _decide_mistake_capture(facts: MistakeCaptureFacts) -> DecisionResult[Mistak
     return DecisionResult(DecisionStatus.DECIDED, MistakeCaptureOutcome(mode="none", daily_limit=limit))
 
 
-DecisionFacts = (TurnAccessFacts | HostedAllowedFacts | ModelRouteFacts | MemoryReadsFacts
+DecisionFacts = (TurnAccessFacts | HostedAllowedFacts | HostedVoiceFacts | ModelRouteFacts | MemoryReadsFacts
                  | MemoryVisibilityFacts | MemoryStartFacts | MemoryKeepFacts | AskFirstFacts
                  | OpenQuestionFacts | UnsureWakeFacts | SkillChoiceFacts | CarriedYesFacts | SttHintsFacts | MistakeCaptureFacts)
-DecisionResults = (DecisionResult[TurnAccessOutcome] | DecisionResult[HostedAllowedOutcome]
+DecisionResults = (DecisionResult[TurnAccessOutcome] | DecisionResult[HostedAllowedOutcome] | DecisionResult[HostedVoiceOutcome]
                    | DecisionResult[ModelRouteOutcome] | DecisionResult[MemoryReadsOutcome]
                    | DecisionResult[MemoryVisibilityOutcome] | DecisionResult[MemoryStartOutcome]
                    | DecisionResult[MemoryKeepOutcome] | DecisionResult[AskFirstResult]
@@ -701,6 +723,10 @@ def decide(name: Literal["turn_access"], facts: TurnAccessFacts) -> DecisionResu
 
 @overload
 def decide(name: Literal["hosted_allowed"], facts: HostedAllowedFacts) -> DecisionResult[HostedAllowedOutcome]: ...
+
+
+@overload
+def decide(name: Literal["hosted_voice"], facts: HostedVoiceFacts) -> DecisionResult[HostedVoiceOutcome]: ...
 
 
 @overload
@@ -744,6 +770,10 @@ def decide(name: DecisionName, facts: DecisionFacts) -> DecisionResults:
             if not isinstance(facts, HostedAllowedFacts):
                 raise TypeError(f"hosted_allowed requires HostedAllowedFacts, got {type(facts).__name__}")
             return _decide_hosted_allowed(facts)
+        case "hosted_voice":
+            if not isinstance(facts, HostedVoiceFacts):
+                raise TypeError(f"hosted_voice requires HostedVoiceFacts, got {type(facts).__name__}")
+            return _decide_hosted_voice(facts)
         case "model_route":
             if not isinstance(facts, ModelRouteFacts):
                 raise TypeError(f"model_route requires ModelRouteFacts, got {type(facts).__name__}")

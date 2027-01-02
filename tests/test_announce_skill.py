@@ -394,7 +394,7 @@ class _FakeConn:
 def test_scene_three_rooms_busy_gone_child_and_two_at_once(tmp_path: Path) -> None:
     async def scenario() -> None:
         now = [1000.0]
-        sched = PersistentTimerScheduler(tmp_path / "timers.sqlite", clock=lambda: now[0])
+        sched = PersistentTimerScheduler(tmp_path / "timers.sqlite", clock=lambda: now[0], may_say_hosted=lambda: False)
         sched.start(asyncio.get_running_loop())
         try:
             kitchen, office, study, child_room, smoke = _FakeConn(), _FakeConn(), _FakeConn(busy=True), _FakeConn(), _FakeConn()
@@ -415,7 +415,7 @@ def test_scene_three_rooms_busy_gone_child_and_two_at_once(tmp_path: Path) -> No
                 known_connected=sched.known_rooms(),
             )
             host.queue_to = lambda dev_id, conn, room, text: sched.queue_room_announcement(
-                dev_id, conn, room, text, asker_device_id="d-k", asker_owner="rina",
+                dev_id, conn, room, text, asker_device_id="d-k", asker_owner="rina", stays_home=False,
             )
             # Two announcements at once.
             r1 = await asyncio.to_thread(run_announce, {"target_scope": "all", "message": "dinner is ready"}, host)
@@ -448,7 +448,7 @@ def test_scene_three_rooms_busy_gone_child_and_two_at_once(tmp_path: Path) -> No
 def test_announcement_expires_after_two_minutes_and_tells_asker(tmp_path: Path) -> None:
     async def scenario() -> None:
         now = [2000.0]
-        sched = PersistentTimerScheduler(tmp_path / "timers.sqlite", clock=lambda: now[0])
+        sched = PersistentTimerScheduler(tmp_path / "timers.sqlite", clock=lambda: now[0], may_say_hosted=lambda: False)
         sched.start(asyncio.get_running_loop())
         try:
             kitchen, office, study = _FakeConn(), _FakeConn(busy=True), _FakeConn(busy=True)
@@ -456,8 +456,8 @@ def test_announcement_expires_after_two_minutes_and_tells_asker(tmp_path: Path) 
             await sched.register_connection("d-o", office, owner=lambda: "kael", room="office")
             await sched.register_connection("d-s", study, owner=lambda: "bram", room="study")
 
-            sched.queue_room_announcement("d-o", office, "office", "Rina says: one.", asker_device_id="d-k", asker_owner="rina", expires_after_s=ANNOUNCE_TTL_S)
-            sched.queue_room_announcement("d-s", study, "study", "Rina says: two.", asker_device_id="d-k", asker_owner="rina", expires_after_s=ANNOUNCE_TTL_S)
+            sched.queue_room_announcement("d-o", office, "office", "Rina says: one.", asker_device_id="d-k", asker_owner="rina", stays_home=False, expires_after_s=ANNOUNCE_TTL_S)
+            sched.queue_room_announcement("d-s", study, "study", "Rina says: two.", asker_device_id="d-k", asker_owner="rina", stays_home=False, expires_after_s=ANNOUNCE_TTL_S)
             await asyncio.sleep(0.05)
 
             # Just under 2 minutes (120.0s): office still receives it.

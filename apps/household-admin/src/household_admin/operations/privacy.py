@@ -39,18 +39,25 @@ def show(ctx: Context, args: dict[str, Any]) -> dict[str, Any]:
         """A row about an address: at home or outside follows from it, and from nothing else."""
         way(what, _at(url), outside=not at_home(url), why=why)
 
-    recording, hearing, speaking = [], dict[str, None](), dict[str, None]()
+    recording, hearing, speaking, hosted = [], dict[str, None](), dict[str, None](), dict[str, None]()
     for device_id, source in draft.satellites.items():
         try:
             sat = satellite_config(tomllib.loads(source))
         except ValueError:
             continue
-        hearing[f"tcp://{sat.stt.host}"] = speaking[f"tcp://{sat.tts.host}"] = None
+        hearing[f"tcp://{sat.stt.host}"] = None
+        if sat.tts is not None:
+            speaking[f"tcp://{sat.tts.host}"] = None
+        if sat.hosted_voice is not None:
+            hosted[sat.hosted_voice.provider] = None
         recording.append({"satellite": device_id, "name": satellite_name(draft.labels, device_id), "on": sat.recording.enabled})
     for url in hearing:
         to("The sound of your voice", url, "It is turned into text there.")
     for url in speaking:
         to("What it says aloud, as text", url, "It is turned into a voice there.")
+    for provider in hosted:
+        way("What it says aloud, as text", f"{provider}, online", outside=True,
+            why="A rented voice says it. What was to be kept at home is said by the voice at home, where there is one.")
     to("What everybody says, as text", cfg.llm.url, f"The chat model {cfg.llm.model} writes the answers.")
     if cfg.hosted is not None and cfg.hosted.prefer:
         to("What known adults say, as text", cfg.hosted.url, f"The second chat model {cfg.hosted.model} answers them in ordinary conversations.")

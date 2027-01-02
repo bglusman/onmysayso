@@ -314,7 +314,7 @@ def test_private_guest_and_child_rules_unchanged_for_timer_routes(tmp_path: Path
     from onmysayso_tools.timer_routes import CANCEL_TIMER_ROUTE, SET_TIMER_ROUTE, TIMER_ROUTES
 
     registry = SkillRegistry(TIMER_ROUTES)
-    scheduler = PersistentTimerScheduler(tmp_path / "timers.sqlite")
+    scheduler = PersistentTimerScheduler(tmp_path / "timers.sqlite", may_say_hosted=lambda: False)
     try:
         # Private & off-the-record turns: refused by skill_refusal and dispatch_skill, and never reach hosted router.
         for mode in ("private", "off_the_record"):
@@ -398,7 +398,7 @@ def test_routed_timer_set_and_cancel_roll_back_on_cancel(tmp_path: Path) -> None
     from onmysayso_tools.timer_routes import CANCEL_TIMER_ROUTE, SET_TIMER_ROUTE, TIMER_ROUTES
 
     registry = SkillRegistry(TIMER_ROUTES)
-    scheduler = PersistentTimerScheduler(tmp_path / "timers.sqlite")
+    scheduler = PersistentTimerScheduler(tmp_path / "timers.sqlite", may_say_hosted=lambda: False)
     try:
         dec = decide_turn(ceiling="adult", user="Alice", mode="normal", guest_hint=False)
         existing_id = scheduler.set_timer("hh-alice", 600, "existing", owner="alice", quiet=False)
@@ -494,7 +494,7 @@ def test_routed_timer_set_and_cancel_roll_back_on_cancel(tmp_path: Path) -> None
 def test_routed_timer_calls_record_turn_facts_when_not_cancelled(tmp_path: Path) -> None:
     from onmysayso_tools.timer_routes import CANCEL_TIMER_ROUTE, SET_TIMER_ROUTE
 
-    scheduler = PersistentTimerScheduler(tmp_path / "timers.sqlite")
+    scheduler = PersistentTimerScheduler(tmp_path / "timers.sqlite", may_say_hosted=lambda: False)
     try:
         dec = decide_turn(ceiling="adult", user="Alice", mode="normal", guest_hint=False)
 

@@ -1314,7 +1314,7 @@ def test_p2_5_copy_once_keeps_place_timezone(tmp_path: Path) -> None:
     from onmysayso_tools.alarm_pick import say_entry
 
     now = datetime.datetime(2026, 12, 31, 20, 0, tzinfo=datetime.UTC).timestamp()  # Thu 15:00 NY, Fri 05:00 Tokyo
-    sched = PersistentTimerScheduler(tmp_path / "timers.sqlite", clock=lambda: now, tz_name="America/New_York")
+    sched = PersistentTimerScheduler(tmp_path / "timers.sqlite", clock=lambda: now, tz_name="America/New_York", may_say_hosted=lambda: False)
     try:
         flat = DeviceTimers(sched, "apt-gw", "person one", tz_name="Asia/Tokyo")
         tomorrow_tokyo_8am = datetime.datetime(2027, 1, 2, 8, 0, tzinfo=ZoneInfo("Asia/Tokyo")).timestamp()
@@ -1581,7 +1581,7 @@ def test_mutants_policy_place_fact_and_announce_isolation_and_quiet_hours(tmp_pa
                     speaker_profile="adult", speaker_guest=False, speaker_lowered=False, speaker_voice_known=True,
                     sender_name="Person One", rate_key="person one", perhaps_the_tv=False, private_turn=False,
                     room_aliases={}, child_people=frozenset(), _heard_in=brain._heard_in, _accounts_on=accounts_on,
-                    _same_place=lambda did, p=pn: brain._place_for(did).name == p, _tz_name=brain._places[pn].timezone,
+                    _same_place=lambda did, p=pn: brain._place_for(did).name == p, _tz_name=brain._places[pn].timezone, _stays_home=lambda: False,
                 )
             home_host = mk_host("home-gw", "home")
             cabin_host = mk_host("cabin-gw", "cabin")

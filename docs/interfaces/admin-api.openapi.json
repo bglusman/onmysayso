@@ -1249,6 +1249,7 @@
            "open_question",
            "turn_access",
            "hosted_allowed",
+           "hosted_voice",
            "model_route",
            "memory_reads",
            "memory_visibility",
@@ -1437,6 +1438,7 @@
            "open_question",
            "turn_access",
            "hosted_allowed",
+           "hosted_voice",
            "model_route",
            "memory_reads",
            "memory_visibility",
@@ -1571,6 +1573,7 @@
            "open_question",
            "turn_access",
            "hosted_allowed",
+           "hosted_voice",
            "model_route",
            "memory_reads",
            "memory_visibility",
@@ -3328,6 +3331,7 @@
            "books",
            "shadow",
            "music",
+           "voice",
            "addon"
           ],
           "description": "what the key opens; may be left out for a key that is known"

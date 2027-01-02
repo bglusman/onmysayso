@@ -3588,7 +3588,7 @@ def test_an_answer_is_held_for_somebody_who_joined_while_it_was_worked_on(before
         voice._brain = _ListenerBrain("Fine.")
         await voice._turn(call, ADULT, LOUD(600))  # the newcomer is still there
         assert _played(call)[-1] == f"{UNTOLD_RESULT} Fine."
-        voice._hold(ADULT.identity, "It is on Friday.", Cap.NONE)
+        voice._hold(ADULT.identity, "It is on Friday.", Cap.NONE, stays_home=False)
         call.roster_of = [ADULT]
         await voice._turn(call, ADULT, LOUD(600))
         assert _played(call)[-1] == "It is on Friday. Fine."

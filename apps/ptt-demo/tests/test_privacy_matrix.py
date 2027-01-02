@@ -7,6 +7,7 @@ For every combination, one tool-agent turn whose (scripted) model tries a web se
 * private turns never run network tools.
 """
 
+import io
 import itertools
 from dataclasses import replace
 
@@ -16,6 +17,7 @@ import pytest
 from onmysayso_tools import tools
 from onmysayso_memory.memory import LogMemory, MemoryPolicy, Privacy
 from onmysayso_router.hedged import HedgedRouter
+from onmysayso_voice.hosted_tts import make_hosted_tts
 from test_agent import AUDIO, FakeLLM, Rules, SpyRouter, call, make
 
 MODES = ("normal", "private", "off_the_record")
@@ -41,7 +43,14 @@ def test_privacy_matrix(tmp_path, monkeypatch, phrase, guest, child, device_mode
              **({"user": "guest", "guest": True} if guest else {}))
     spy = SpyRouter()
     a.c.router = HedgedRouter("hedged", spy, Rules(), 1.0)
-    a.c.tts = (24000, lambda s: tts.append("hosted") or iter([np.zeros(1)]))
+    left_the_house = []  # the real hosted-voice code, with the network replaced: what it would have sent
+
+    def service(req, timeout):
+        left_the_house.append(req.data)
+        return io.BytesIO(b"\x00\x00" * 8)
+
+    rate, speak = make_hosted_tts("openai", opener=service, key="not-a-key")
+    a.c.tts = (rate, lambda s: tts.append("hosted") or speak(s))
     a.c.tts_local = (24000, lambda s: tts.append("local") or iter([np.zeros(1)]))
     a.c.tts_hosted = True
 
@@ -50,7 +59,9 @@ def test_privacy_matrix(tmp_path, monkeypatch, phrase, guest, child, device_mode
     mode = strictest(phrase, device_mode, user_mode)
     assert t.mode == mode
     if guest or mode != "normal":
-        assert spy.calls == [] and hosted.calls == [] and "hosted" not in tts
+        assert spy.calls == [] and hosted.calls == [] and "hosted" not in tts and left_the_house == []
+    else:
+        assert any(b"Ok." in sent for sent in left_the_house)  # positive control
     mem.flush()
     vis = [v for (v,) in mem.backend.db.execute("SELECT visibility FROM events").fetchall()]
     if guest or mode == "off_the_record":

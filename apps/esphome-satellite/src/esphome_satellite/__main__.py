@@ -141,8 +141,11 @@ async def check(cfg: Config) -> int:
         else:
             print(f"note     playback mode (button) turns wake words off while {src} plays")
     try:
-        tts = WyomingSynthesizer(cfg.tts.host, cfg.tts.port, voice=cfg.tts_voice, sample_rate=cfg.tts_sample_rate)
-        report(bool(b"".join([c async for c in tts.synthesize_pcm("Ready.")])), "text to speech answers")
+        if cfg.tts is None:
+            print("note     no speech server at home: only the hosted voice speaks, and it is not tried here")
+        else:
+            tts = WyomingSynthesizer(cfg.tts.host, cfg.tts.port, voice=cfg.tts_voice, sample_rate=cfg.tts_sample_rate)
+            report(bool(b"".join([c async for c in tts.synthesize_pcm("Ready.")])), "text to speech answers")
         await WyomingTranscriber(cfg.stt.host, cfg.stt.port, language=cfg.stt_language).transcribe(bytes(32000))
         report(True, "speech to text answers")
     except WyomingError as e:

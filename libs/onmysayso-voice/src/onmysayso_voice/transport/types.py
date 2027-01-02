@@ -8,6 +8,7 @@ learns anything else about the platform, so an adapter owns joining, encryption 
 
 from __future__ import annotations
 
+import contextlib
 from abc import ABC, abstractmethod
 from collections.abc import AsyncIterator, Callable
 from dataclasses import dataclass
@@ -39,6 +40,45 @@ class SpeakerStream:
 
     speaker: Speaker
     frames: AsyncIterator[bytes]
+
+
+@contextlib.asynccontextmanager
+async def closing_stream(chunks: AsyncIterator[bytes]) -> AsyncIterator[AsyncIterator[bytes]]:
+    """``chunks``, closed on the way out (a cut reply must not keep its connection open), if it is something that closes."""
+    try:
+        yield chunks
+    finally:
+        if (aclose := getattr(chunks, "aclose", None)) is not None:
+            await aclose()
+
+
+class KeptHomeLine(str):
+    """Words from the household core that stay home (``stays_home``): a voice at home says them where there is one. Any
+    other text is an ordinary string and is said by whatever voice the household chose."""
+
+
+class VoicePermit:
+    """Where one reply may be spoken. Anywhere, until a piece comes marked by the household core as staying home; then
+    at home for the rest of the reply."""
+
+    def __init__(self, *, stays_home: bool = False, told: set[str] | None = None, who: str = "") -> None:
+        """``told``: who has heard in their conversation that it could not be kept at home; ``who``: whose reply this is."""
+        self.stays_home = stays_home
+        self._told = False
+        self._told_before, self._who = told, who
+
+    def note(self, stays_home: bool) -> None:
+        self.stays_home = self.stays_home or stays_home
+
+    def claim_notice(self) -> bool:
+        """True once per reply, and once in a conversation where ``told`` is kept: for saying that it could not be kept
+        at home."""
+        told, self._told = self._told, True
+        if told or (self._told_before is not None and self._who in self._told_before):
+            return False
+        if self._told_before is not None:
+            self._told_before.add(self._who)
+        return True
 
 
 @dataclass(frozen=True)

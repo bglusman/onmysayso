@@ -16,7 +16,7 @@ from onmysayso_client.core_brain import CoreBrain
 from onmysayso_client.hearing import TurnSource, check_recorder_account, make_recorder
 from onmysayso_client.people import build_people_wiring, saved_speakers_args
 from onmysayso_client.recording import check_recording_creatable, check_recording_env, ready_recording_dir, records_everyone
-from onmysayso_client.settings import ConfigError, secret
+from onmysayso_client.settings import ConfigError, secret, spoken_voice
 from onmysayso_client.wyoming_client import WyomingSynthesizer, WyomingTranscriber
 from onmysayso_voice.transport import (
     BargeIn, Brain, MuteWhilePlaying, Synthesizer, Transcriber, TranscriptWakeDetector, VoiceActivity, VoiceCore, WakeGate, WakeMatch, is_closer,
@@ -194,7 +194,9 @@ class Session:
             segmenter_factory = build_segmenter_factory(cfg.turn_detector, preload=True, voices_apart=voices_apart)
         except TurnDetectorError as exc:
             raise ConfigError(str(exc)) from exc
-        voice = tts or WyomingSynthesizer(cfg.tts.host, cfg.tts.port, voice=cfg.tts_voice, sample_rate=cfg.tts_sample_rate)
+        if tts is None and cfg.tts is not None:
+            tts = WyomingSynthesizer(cfg.tts.host, cfg.tts.port, voice=cfg.tts_voice, sample_rate=cfg.tts_sample_rate)
+        voice = spoken_voice(tts, cfg.hosted_voice, env, sample_rate=cfg.tts_sample_rate)
         self.core = VoiceCore(
             transcriber=transcriber,
             synthesizer=voice, brain=self._brain, policy=gated, vad_factory=vad_factory, segmenter_factory=segmenter_factory, keep_history=False, guard_s=cfg.guard_s,

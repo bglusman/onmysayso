@@ -151,7 +151,7 @@ async def test_p1_meeting_blocks_held_rest_and_listening_mode_in_voice_core(tmp_
     await intro.reply("Meet Theo.", [], Access("k-kael"))
     # Seed a held adult reply for Kael; newcomer at 0.55 saying "go on" must NOT hear it.
     import time
-    core._rest["k-kael"] = ("Secret adult continuation.", time.monotonic() + 60.0, False, ALL, True)
+    core._rest["k-kael"] = ("Secret adult continuation.", time.monotonic() + 60.0, False, ALL, True, False)
     await core._turn(t, Speaker("k-kael", Tier.ADULT), sound(1, 4.0), text="go on")
     assert all("Secret adult continuation." not in s for s in tts.said)
     assert "k-kael" in core._rest

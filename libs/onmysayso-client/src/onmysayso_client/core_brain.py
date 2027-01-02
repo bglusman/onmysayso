@@ -29,11 +29,13 @@ from onmysayso_voice.speakerid.picker import KnownBy
 from onmysayso_voice.transport.access import access_for
 from onmysayso_voice.transport.raw_audio import ACCOUNT_ENV, DIR_ENV, EVERYONE
 from onmysayso_voice.transport.types import (
+    KeptHomeLine,
     StreamSinkAdapter,
     StreamUrlAdapter,
     Transport,
     TransportCapabilities,
     TurnCheck,
+    VoicePermit,
 )
 
 from onmysayso_client.settings import CoreConfig, ip_on_house_network
@@ -203,6 +205,8 @@ class _CoreClient:
         self._version = version if version is not None else read_version()
         self._stt_host = stt_host.strip() if isinstance(stt_host, str) and stt_host.strip() else None
         self._on_stt_hints = on_stt_hints
+        self.speaks_hosted = False  # this client says what it is given with a hosted voice
+        self.on_marks: Callable[[bool], None] = lambda _marks: None  # told by each hello.ok whether the core marks
         self.english_replies = True  # the core's answer language, from hello.ok
         self.stt_names: tuple[str, ...] = ()
         self.stt_terms: tuple[str, ...] = ()
@@ -335,6 +339,8 @@ class _CoreClient:
             if not self._cfg.url.lower().startswith("wss:"):  # with wss the certificate has said who this is
                 _require_local_peer(response)
             caps = {k: list(v) for k, v in self._hello_caps.items()}
+            if self.speaks_hosted:
+                caps[m.SPEECH] = [m.HOSTED_SPEECH]
             hello = m.Hello(protocol=1, device_id=self._cfg.device_id, token=self._token,
                             client_kind="satellite", capabilities=caps, room=self._room or None, watch=list(self._watch) or None,
                             smoke=True if self._smoke else None, in_house=True if self._in_house else None,
@@ -381,6 +387,7 @@ class _CoreClient:
                             "a problem heard here cannot be replayed (%s and %s=%s turn it on)", DIR_ENV, ACCOUNT_ENV, EVERYONE)
             self.core_saves_requests = saves
             self.knows_voice_sessions = "voice_session" in features
+            self.on_marks("stays_home" in features)
             self.keeps_no_sound = data.get("mode") == "off_the_record"
             self.knows_smoke_check = "smoke_check" in features
             self.announce_ha_only = "announce_ha_only" in features
@@ -763,6 +770,8 @@ class _CoreClient:
                 or not (keep_s is None or (isinstance(keep_s, int) and not isinstance(keep_s, bool)))
                 or not (household is None or isinstance(household, bool))):
             return False
+        if data.get("stays_home") is True:
+            text = KeptHomeLine(text)
         if nid in self._seen_notify:
             return True
         self._seen_notify = [*self._seen_notify, nid][-32:]
@@ -794,7 +803,7 @@ class _CoreClient:
                    turn_source: str | None = None, spoken_question: str | None = None,
                    known_by: KnownBy | None = None, others_listening: bool = False, company: str | None = None,
                    limit: str | None = "keep", on_delta: Callable[[str], None] | None = None,
-                   on_interim: Callable[[str], None] | None = None) -> str:
+                   on_interim: Callable[[str], None] | None = None, voice_permit: VoicePermit | None = None) -> str:
         """``limit`` lowers the speaker's ceiling in the core (None: no limit); "keep" repeats the last spoken turn's."""
         async with self._turn_lock:
             if limit != "keep":  # under the lock: a queued turn must not change the one being sent
@@ -873,6 +882,7 @@ class _CoreClient:
             self._active_turn_id = turn_id
             self._turn_q = turn_q
             parts: list[str] = []
+            stays_home = False
             try:
                 await asyncio.wait_for(
                     ws.send_str(m.encode(start_frame)),
@@ -895,6 +905,9 @@ class _CoreClient:
                             except Exception as exc:  # noqa: BLE001 - a failing early-speech hook must not end the turn
                                 log.warning("core turn=%s on_interim failed: %s", turn_id, type(exc).__name__)
                     elif mtype == "reply.text":
+                        if voice_permit is not None:  # before on_delta, which may begin to speak it
+                            voice_permit.note(item.get("stays_home") is True)
+                        stays_home = stays_home or item.get("stays_home") is True
                         parts.append(item["delta"])
                         if on_delta is not None:
                             try:
@@ -920,7 +933,8 @@ class _CoreClient:
                                 self.listening_request = self._listening_frame[1]
                             # A completed game turn can deliberately contain no reply.text:
                             # the umpire stays silent after a valid question.
-                            return "".join(parts).strip()
+                            out = "".join(parts).strip()
+                            return KeptHomeLine(out) if stays_home else out
                         return SPOKEN_ERRORS["core_error"]
                     elif mtype == "error":
                         if item.get("fatal"):
@@ -1059,6 +1073,7 @@ class CoreBrain:
     accepts_spoken_question = True  # reply() takes ``spoken_question``: last question spoken to the end on a follow-up
     accepts_stream = True  # reply() takes ``on_delta``: called with each piece of the reply as the core streams it
     accepts_interim = True  # reply() takes ``on_interim``: called with a line to say while a tool runs, not in the reply
+    accepts_voice_permit = True  # reply() takes ``voice_permit``: told which pieces stay home
 
     def __init__(
         self,
@@ -1090,6 +1105,7 @@ class CoreBrain:
         self._version = version if version is not None else read_version()
         self._stt_host = stt_host.strip() if isinstance(stt_host, str) and stt_host.strip() else None
         self._on_stt_hints = on_stt_hints
+        self.speaks_hosted = False
         self.english_replies = True  # the core's answer language, from hello.ok
         self.stt_names: tuple[str, ...] = ()
         self.stt_terms: tuple[str, ...] = ()
@@ -1166,6 +1182,16 @@ class CoreBrain:
         """The device that was given a stream's address (``set_stream_url_handlers``) says ``playing``, ``paused`` or ``ended``."""
         for client in self._clients.values():
             client.url_playing(state)
+
+    # Whether the core marks what is to stay home. Until its hello.ok says so, a hosted voice says nothing that one at
+    # home can say.
+    core_marks_pieces = False
+
+    def declare_hosted_voice(self) -> None:
+        """Said to the core on each connection made from now on: without it nothing is marked as staying home."""
+        self.speaks_hosted = True
+        for client in self._clients.values():
+            client.speaks_hosted = True
 
     def _sync_hello_caps(self) -> None:
         self._hello_caps = _stream_hello_caps(
@@ -1276,6 +1302,8 @@ class CoreBrain:
                     self._introduced_role_source(acct) if self._introduced_role_source is not None else None
                 ),
             )
+            client.speaks_hosted = self.speaks_hosted
+            client.on_marks = lambda marks: setattr(self, "core_marks_pieces", marks)
             self._clients[account_key] = client
 
             def connected(client: _CoreClient = client) -> None:
@@ -1393,6 +1421,7 @@ class CoreBrain:
         company: str | None = None,
         on_delta: Callable[[str], None] | None = None,
         on_interim: Callable[[str], None] | None = None,
+        voice_permit: VoicePermit | None = None,
     ) -> str:
         """``listening_mode`` and ``reply_max_words`` are what the voice call is doing now and how long a reply may run:
         they go to the core as they are, so it can state the mode truthfully and keep the answer short."""
@@ -1408,7 +1437,8 @@ class CoreBrain:
         try:
             out = await client.turn(text, check, listening_mode=listening_mode, reply_max_words=reply_max_words,
                                     turn_source=turn_source, spoken_question=spoken_question, known_by=known_by,
-                                    others_listening=others_listening, company=company, limit=_limit_for(access), on_delta=on_delta, on_interim=on_interim)
+                                    others_listening=others_listening, company=company, limit=_limit_for(access),
+                                    on_delta=on_delta, on_interim=on_interim, voice_permit=voice_permit)
         except CoreProtocolError as exc:
             self.last_protocol_error = str(exc)
             log.error("core protocol error at %s: %s", self._cfg.url, exc)

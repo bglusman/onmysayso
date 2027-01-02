@@ -27,6 +27,8 @@ from typing import Any
 
 import numpy as np
 
+from onmysayso_voice.hosted_tts import HOSTED_TTS
+
 log = logging.getLogger(__name__)
 
 HERE = Path(__file__).resolve().parent
@@ -35,7 +37,7 @@ DEFAULT_PACKS = HERE / "voices"  # built-in voice packs ship with this lib (prof
 # These are the user-facing local voices; ElevenLabs/OpenAI/Gemini are supported
 # but never the default. Kokoro is NOT user-facing (hidden emergency fallback only, see backends.py).
 LOCAL_CHOICES = ("chatterbox-turbo", "chatterbox", "qwen3-tts-1.7b", "qwen3-tts", "ming", "breeze-tts-2")
-HOSTED_CHOICES = ("elevenlabs", "openai", "gemini")
+HOSTED_CHOICES = HOSTED_TTS
 USER_CHOICES = LOCAL_CHOICES + HOSTED_CHOICES
 PERSONAL_USE_ONLY = frozenset({"breeze-tts-2"})  # BreezeBlue research / non-commercial licence
 

@@ -24,8 +24,8 @@ from onmysayso_client.people import (
     voice_ceiling,
 )
 from onmysayso_voice.transport.raw_audio import RECORDING_KEYS, RecordingSettings, recording_settings
-from onmysayso_client.settings import ConfigError, CoreConfig, Endpoint, core_section, flag, number
-from onmysayso_client.settings import STT_KEYS, TTS_KEYS, stt_settings, tts_settings
+from onmysayso_client.settings import ConfigError, CoreConfig, Endpoint, HostedVoiceConfig, core_section, flag, hosted_voice_section, local_voice, number
+from onmysayso_client.settings import STT_KEYS, TTS_KEYS, stt_settings
 from onmysayso_voice.speakerid.policy import Role, Tier
 from onmysayso_voice.transport import Speaker
 from onmysayso_voice.turn_config import TurnDetectorSettings, parse_turn_detector_settings
@@ -41,6 +41,7 @@ _KEYS = {
     "people": set(PEOPLE_KEYS),
     "recording": set(RECORDING_KEYS),
     "core": None,  # checked by ``core_section``
+    "hosted_voice": None,  # checked by ``hosted_voice_section``
     "stt": set(STT_KEYS),
     "tts": set(TTS_KEYS),
     "listening": {"wake", "trust_wake_model", "allow_pre_wake_transcription", "phrases", "idle_s", "conversation_max_s", "unfinished_wait_s", "announce_wait_s", "tone", "score", "threshold", "models_dir",
@@ -70,7 +71,7 @@ class Config:
     core: CoreConfig
     stt: Endpoint
     stt_language: str
-    tts: Endpoint
+    tts: Endpoint | None  # None: no speech server at home, only the hosted voice
     tts_voice: str | None
     tts_sample_rate: int
     wake: str
@@ -99,6 +100,7 @@ class Config:
     trust_wake: bool = False  # what follows a wake the model heard is taken, however the phrase is transcribed
     people: People | None = None
     unknown_ceiling: Tier = Tier.RESTRICTED  # with [people]: what an unclear or unknown voice may do
+    hosted_voice: HostedVoiceConfig | None = None  # a hosted voice, for what need not stay home; None: never
     talk_key: str = " "  # the key that does what a room speaker's button does
     announce_wait_s: float = 30.0  # an announcement waits this long at most while something is said to the assistant (0: not at all)
 
@@ -176,7 +178,9 @@ def parse_config(raw: dict[str, Any]) -> Config:
     core = core_section(raw, errors)
     if core is None and "core" not in raw:
         errors.append("[core] is required")
-    hearing, speaking = stt_settings({"stt": stt}, errors), tts_settings({"tts": tts}, errors)
+    hosted_voice = hosted_voice_section(raw, errors)
+    hearing = stt_settings({"stt": stt}, errors)
+    tts_ep, tts_voice, rate = local_voice({"tts": tts}, hosted_voice, errors)
     wake = _choice(listening, "wake", "[listening] wake", WAKE_MODES, "acoustic", errors)
     if wake == "transcript" and not flag(listening, "allow_pre_wake_transcription", "[listening] allow_pre_wake_transcription",
                                          False, errors):
@@ -226,8 +230,9 @@ def parse_config(raw: dict[str, Any]) -> Config:
         raise ConfigError("invalid satellite configuration:\n  - " + "\n  - ".join(errors))
     return Config(
         input=names["input"], output=names["output"], room=name, kind=kind, account=account, core=core, stt=hearing.endpoint,
-        stt_language=hearing.language, tts=speaking.endpoint, tts_voice=speaking.voice,
-        tts_sample_rate=speaking.sample_rate, wake=wake, phrases=phrases, idle_s=idle, conversation_max_s=longest, unfinished_wait_s=unfinished, announce_wait_s=announce_wait, tone=tone, wake_score=score, wake_threshold=threshold,
+        hosted_voice=hosted_voice,
+        stt_language=hearing.language, tts=tts_ep, tts_voice=tts_voice,
+        tts_sample_rate=rate, wake=wake, phrases=phrases, idle_s=idle, conversation_max_s=longest, unfinished_wait_s=unfinished, announce_wait_s=announce_wait, tone=tone, wake_score=score, wake_threshold=threshold,
         models_dir=Path(str(listening.get("models_dir") or DEFAULT_MODELS)).expanduser(), echo=echo_mode, barge_in_ms=barge,
         barge_in_min_words=barge_words, barge_in_verify_ms=barge_verify, barge_in_voice_ms=barge_voice, barge_in_pause=barge_pause,
         guard_s=guard / 1000, target_words=target, detail_words=detail, stream_first_sentence=stream, yield_to_calls=calls,

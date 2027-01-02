@@ -331,7 +331,7 @@ def test_persistent_timers_survive_restart_and_fire_once(tmp_path: Path) -> None
 
     async def case() -> None:
         loop = asyncio.get_running_loop()
-        s1 = PersistentTimerScheduler(db, time_scale=0.05)
+        s1 = PersistentTimerScheduler(db, time_scale=0.05, may_say_hosted=lambda: False)
         s1.start(loop)
         alice_timers = DeviceTimers(s1, "hh-alice")
         bob_timers = DeviceTimers(s1, "hh-bob")
@@ -343,7 +343,7 @@ def test_persistent_timers_survive_restart_and_fire_once(tmp_path: Path) -> None
 
         # Wait until Alice's timer is overdue, then restart on the same SQLite file.
         await asyncio.sleep(0.15)
-        s2 = PersistentTimerScheduler(db, time_scale=0.05)
+        s2 = PersistentTimerScheduler(db, time_scale=0.05, may_say_hosted=lambda: False)
         s2.start(loop)
         try:
             # While nobody is connected, timer stays unfired.

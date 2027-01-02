@@ -349,7 +349,7 @@ def test_normal_timer_label_stays_household_visible(env: Env) -> None:
 
 
 def test_timer_visibility_is_scoped_to_owner_and_device(tmp_path: Path) -> None:
-    s = PersistentTimerScheduler(tmp_path / "t.sqlite")
+    s = PersistentTimerScheduler(tmp_path / "t.sqlite", may_say_hosted=lambda: False)
     try:
         s.set_timer("d", 60, "alice timer", owner="alice")
         s.set_timer("d", 60, "bob timer", owner="bob")
@@ -378,7 +378,7 @@ def test_timer_whose_delivery_failed_everywhere_is_not_lost(tmp_path: Path) -> N
     clock = [1000.0]
 
     async def case() -> None:
-        s = PersistentTimerScheduler(tmp_path / "t.sqlite", clock=lambda: clock[0])
+        s = PersistentTimerScheduler(tmp_path / "t.sqlite", clock=lambda: clock[0], may_say_hosted=lambda: False)
         s.start(asyncio.get_running_loop())
         try:
             s.set_timer("d", 5, "tea", owner="alice")
@@ -404,7 +404,7 @@ def test_timer_whose_delivery_failed_everywhere_is_not_lost(tmp_path: Path) -> N
 
 def test_cancelled_turn_cannot_set_a_timer_and_loses_the_ones_it_made(tmp_path: Path) -> None:
     async def case() -> None:
-        s = PersistentTimerScheduler(tmp_path / "t.sqlite")
+        s = PersistentTimerScheduler(tmp_path / "t.sqlite", may_say_hosted=lambda: False)
         s.start(asyncio.get_running_loop())
         try:
             cancel = CancelHandle()
@@ -642,7 +642,7 @@ def test_a_timer_whose_delivery_task_is_cancelled_mid_send_is_not_lost(tmp_path:
     clock = [1000.0]
 
     async def case() -> None:
-        s = PersistentTimerScheduler(tmp_path / "t.sqlite", clock=lambda: clock[0])
+        s = PersistentTimerScheduler(tmp_path / "t.sqlite", clock=lambda: clock[0], may_say_hosted=lambda: False)
         s.start(asyncio.get_running_loop())
         try:
             s.set_timer("d", 5, "tea", owner="alice")
@@ -839,7 +839,7 @@ def test_a_tool_the_model_calls_without_being_offered_it_is_refused_at_dispatch(
 
 
 def test_timer_cancellation_commits_only_on_success(tmp_path):
-    scheduler = PersistentTimerScheduler(tmp_path / "timers.sqlite")
+    scheduler = PersistentTimerScheduler(tmp_path / "timers.sqlite", may_say_hosted=lambda: False)
     try:
         original = DeviceTimers(scheduler, "device", owner="alice")
         original.set(300, "pasta")

@@ -358,6 +358,11 @@ def _speaker(v: Any) -> TurnSpeaker:
 # ------------------------------------------------------------------------------------------------ messages
 
 
+# ``hello.capabilities[SPEECH] = [HOSTED_SPEECH]``: this client speaks with a hosted voice. Only such a client is sent
+# ``stays_home`` marks.
+SPEECH, HOSTED_SPEECH = "speech", "hosted"
+
+
 @dataclass(frozen=True)
 class Hello:
     """First message from the client. The token is a paired-device token and never appears in a URL or a log."""
@@ -538,6 +543,7 @@ class ReplyText:
     seq: int
     delta: str
     interim: bool | None = None  # True: said while a tool runs, no part of the reply (not kept, not counted in its length)
+    stays_home: bool | None = None  # True: this piece stays home, so a voice at home speaks it where there is one
     type: str = "reply.text"
 
 
@@ -573,6 +579,7 @@ class Notify:
     duration_s: int | None = None
     household: bool | None = None  # True: room-wide household announcement (keep text intact; open no follow-up window)
     expires_in_s: int | None = None  # do not begin to speak it later than this after it arrived; then it is dropped
+    stays_home: bool | None = None  # True: the words stay home, so a voice at home speaks them where there is one
     type: str = "notify"
 
 
@@ -729,7 +736,8 @@ _SERVER: dict[str, tuple[type, dict[str, Check]]] = {
     "transcript.partial": (TranscriptPartial, {"turn_id": _ident_check("turn_id"), "text": _text("text", 8000)}),
     "transcript.final": (TranscriptFinal, {"turn_id": _ident_check("turn_id"), "text": _text("text", 8000)}),
     "reply.text": (ReplyText, {"turn_id": _ident_check("turn_id"), "seq": _int("seq", 0, 10**9),
-                               "delta": _text("delta", 8000), "interim": _opt(_bool("interim"))}),
+                               "delta": _text("delta", 8000), "interim": _opt(_bool("interim")),
+                               "stays_home": _opt(_bool("stays_home"))}),
     "reply.audio": (ReplyAudio, {"turn_id": _ident_check("turn_id"), "format": _enum("format", AUDIO_FORMATS),
                                  "sample_rate": _int("sample_rate", 8000, 96000), "channels": _int("channels", 1, 1)}),
     "reply.done": (ReplyDone, {"turn_id": _ident_check("turn_id"), "reason": _enum("reason", DONE_REASONS),
@@ -739,7 +747,8 @@ _SERVER: dict[str, tuple[type, dict[str, Check]]] = {
     "notify": (Notify, {"kind": _enum("kind", NOTIFY_KINDS), "notify_id": _ident_check("notify_id"),
                         "text": _text("text", 2000), "label": _opt(_text("label", 100)),
                         "duration_s": _opt(_int("duration_s", 0, 10**7)), "household": _opt(_bool("household")),
-                        "expires_in_s": _opt(_int("expires_in_s", 0, 3600))}),
+                        "expires_in_s": _opt(_int("expires_in_s", 0, 3600)),
+                        "stays_home": _opt(_bool("stays_home"))}),
     "speaker.state": (SpeakerState, {"account": _account, "state": _enum("state", SPEAKER_STATES),
                                      "reason": _enum("reason", SPEAKER_REASONS)}),
     "speaker.removed": (SpeakerRemoved, {"account": _account, "removed": _bool("removed"),

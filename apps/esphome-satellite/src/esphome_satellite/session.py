@@ -16,7 +16,7 @@ import numpy as np
 from onmysayso_client.core_brain import CoreBrain
 from onmysayso_client.playback import PlaybackMode
 from onmysayso_client.recording import records_everyone
-from onmysayso_client.settings import ConfigError, secret
+from onmysayso_client.settings import ConfigError, secret, spoken_voice
 from onmysayso_client.wyoming_client import WyomingSynthesizer, WyomingTranscriber
 from onmysayso_voice.transport.core import PersonPicker
 from onmysayso_voice.transport.raw_audio import expire_at_startup, recording_banner, recording_dirs, recording_env
@@ -127,7 +127,8 @@ class Session:
             raise ConfigError(str(exc)) from exc
         self.core = VoiceCore(
             transcriber=transcriber,
-            synthesizer=tts or WyomingSynthesizer(cfg.tts.host, cfg.tts.port, voice=cfg.tts_voice, sample_rate=cfg.tts_sample_rate),
+            synthesizer=spoken_voice(tts or (None if cfg.tts is None else WyomingSynthesizer(cfg.tts.host, cfg.tts.port, voice=cfg.tts_voice, sample_rate=cfg.tts_sample_rate)),
+                                     cfg.hosted_voice, env, sample_rate=cfg.tts_sample_rate),
             brain=self._brain, policy=policy, vad_factory=vad_factory, segmenter_factory=segmenter_factory, keep_history=False, guard_s=0.0, wake_gate=gate,
             person_picker=picker, open_room=True, barge_words=cfg.barge_in_min_words if cfg.barge_in else 0,
             barge_pause=False,  # the firmware cannot pause a reply: it plays on until there are words

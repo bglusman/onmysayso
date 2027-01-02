@@ -32,7 +32,7 @@ class Talk:
 
     def __init__(self, tmp_path: Path, now: float = NOW, *, quiet: bool = False, owner: str = "alice") -> None:
         self.tmp, self.clock = tmp_path, _FakeClock(now)
-        self.sched = PersistentTimerScheduler(tmp_path / "t.sqlite", clock=self.clock, tz_name="America/New_York")
+        self.sched = PersistentTimerScheduler(tmp_path / "t.sqlite", clock=self.clock, tz_name="America/New_York", may_say_hosted=lambda: False)
         self.mine = DeviceTimers(self.sched, "dev", owner, quiet=quiet, known_people={"theo": "Theo"}, remind_others_fn=lambda: True)
         self.store, self.key = FormStore(), FormKey("dev", owner)
 
@@ -489,7 +489,7 @@ def test_the_core_says_which_zone_it_counts_with(tmp_path: Path, caplog: pytest.
 
 
 def _alarm(tmp_path: Path, clock: _FakeClock, *, recur: str = "", kind: str = "alarm", **kw: Any) -> tuple[PersistentTimerScheduler, int, _FakeConn]:
-    sched = PersistentTimerScheduler(tmp_path / "t.sqlite", clock=clock, mode=AnnounceMode.WS_ONLY, tz_name="America/New_York", **kw)
+    sched = PersistentTimerScheduler(tmp_path / "t.sqlite", clock=clock, mode=AnnounceMode.WS_ONLY, tz_name="America/New_York", **kw, may_say_hosted=lambda: False)
     return sched, sched.set_entry("dev", kind=kind, due_epoch=_ep(2026, 6, 10, 15, 0), owner="alice", wall_time="15:00", recur=recur, label="water the plants" if kind == "reminder" else ""), _FakeConn()
 
 
@@ -532,7 +532,7 @@ def test_it_tries_again_while_nobody_is_reached(tmp_path: Path) -> None:
         works = False
         clock = _FakeClock(_ep(2026, 6, 10, 15, 0))
         sched = PersistentTimerScheduler(tmp_path / "t.sqlite", clock=clock, mode=AnnounceMode.WS_THEN_HA, announcer=lambda t: works and not spoken.append(t),
-                                         backoff_fn=lambda _n: 0.03, tz_name="America/New_York")
+                                         backoff_fn=lambda _n: 0.03, tz_name="America/New_York", may_say_hosted=lambda: False)
         sched.set_entry("dev", kind="alarm", due_epoch=clock.now, owner="alice", wall_time="15:00")
         sched.set_entry("dev", kind="reminder", due_epoch=clock.now, owner="alice", wall_time="15:00", label="x")
         sched.start(asyncio.get_running_loop())
@@ -548,12 +548,12 @@ def test_it_tries_again_while_nobody_is_reached(tmp_path: Path) -> None:
 def test_a_ringing_alarm_goes_on_after_a_restart_and_anybody_there_can_stop_it(tmp_path: Path) -> None:
     async def run() -> None:
         clock = _FakeClock(NOW)
-        sched = PersistentTimerScheduler(tmp_path / "t.sqlite", clock=clock, tz_name="America/New_York")
+        sched = PersistentTimerScheduler(tmp_path / "t.sqlite", clock=clock, tz_name="America/New_York", may_say_hosted=lambda: False)
         eid = sched.set_entry("dev", kind="alarm", due_epoch=NOW - 1, owner="alice", wall_time="13:59", room="kitchen")
         sched._db.execute("UPDATE timers SET fired = ?, ring_count = 2 WHERE id = ?", (ENTRY_RINGING, eid))
         sched._db.commit()
         await sched.shutdown()
-        again = PersistentTimerScheduler(tmp_path / "t.sqlite", clock=clock, mode=AnnounceMode.WS_ONLY, tz_name="America/New_York")
+        again = PersistentTimerScheduler(tmp_path / "t.sqlite", clock=clock, mode=AnnounceMode.WS_ONLY, tz_name="America/New_York", may_say_hosted=lambda: False)
         conn = _FakeConn()
         again.start(asyncio.get_running_loop())
         assert eid in again._tasks
@@ -678,7 +678,7 @@ def test_one_damaged_row_does_not_stop_the_others(tmp_path: Path, caplog: pytest
             db.execute(f"UPDATE timers SET {column} = ? WHERE id = ?", (value, bad))
         logging.getLogger("core_py.timers").disabled = False
         with caplog.at_level("WARNING"):
-            sched = PersistentTimerScheduler(tmp_path / "t.sqlite", clock=clock, mode=AnnounceMode.WS_ONLY, tz_name="America/New_York")
+            sched = PersistentTimerScheduler(tmp_path / "t.sqlite", clock=clock, mode=AnnounceMode.WS_ONLY, tz_name="America/New_York", may_say_hosted=lambda: False)
         assert any(f"damaged entry id={bad}" in r.message for r in caplog.records)
         conn = _FakeConn()
         await sched.register_connection("dev", conn, owner=lambda: "alice")
@@ -891,7 +891,7 @@ def test_after_a_voice_that_is_not_sure_no_words_are_said(tmp_path: Path) -> Non
 def test_a_visitors_alarm_that_never_rang_is_told_and_so_is_an_unheard_reminder_for_a_day(tmp_path: Path) -> None:
     async def run() -> None:
         clock = _FakeClock(NOW)
-        sched = PersistentTimerScheduler(tmp_path / "t.sqlite", clock=clock, mode=AnnounceMode.WS_ONLY, tz_name="America/New_York")
+        sched = PersistentTimerScheduler(tmp_path / "t.sqlite", clock=clock, mode=AnnounceMode.WS_ONLY, tz_name="America/New_York", may_say_hosted=lambda: False)
         sched.start(asyncio.get_running_loop())
         DeviceTimers(sched, "dev", "~unknown:s1", quiet=True, room="k").set_alarm(NOW + 3600, wall_time="15:00")
         sched.set_entry("dev", kind="reminder", due_epoch=NOW + 60, owner="alice", label="hide it", wall_time="14:01", target_owner="bob", room="k")

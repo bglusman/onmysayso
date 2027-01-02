@@ -20,8 +20,8 @@ from onmysayso_client.people import (
     voice_ceiling,
 )
 from onmysayso_voice.transport.raw_audio import RECORDING_KEYS, RecordingSettings, recording_settings
-from onmysayso_client.settings import ConfigError, CoreConfig, Endpoint, core_section, flag, number, on_house_network
-from onmysayso_client.settings import STT_KEYS, TTS_KEYS, stt_settings, tts_settings
+from onmysayso_client.settings import ConfigError, CoreConfig, Endpoint, HostedVoiceConfig, core_section, flag, hosted_voice_section, local_voice, number, on_house_network
+from onmysayso_client.settings import STT_KEYS, TTS_KEYS, stt_settings
 from onmysayso_voice.speakerid.embedders import vendor_dir
 from onmysayso_voice.speakerid.policy import Role, Tier
 from onmysayso_client.playback import PlaybackSettings, playback_settings
@@ -38,6 +38,7 @@ _KEYS = {
     "room": {"name", "kind", "account"},
     "recording": set(RECORDING_KEYS),
     "core": None,  # checked by ``core_section``
+    "hosted_voice": None,  # checked by ``hosted_voice_section``
     "stt": set(STT_KEYS),
     "tts": set(TTS_KEYS),
     "listening": {"listen_s", "conversation_max_s", "unfinished_wait_s", "announce_wait_s", "vad_gain_db", "models_dir",
@@ -61,7 +62,7 @@ class Config:
     core: CoreConfig
     stt: Endpoint
     stt_language: str
-    tts: Endpoint
+    tts: Endpoint | None  # None: no speech server at home, only the hosted voice
     tts_voice: str | None
     tts_sample_rate: int
     listen_s: float
@@ -82,6 +83,7 @@ class Config:
     playback: PlaybackSettings = field(default_factory=PlaybackSettings)
     unknown_ceiling: Tier = Tier.RESTRICTED  # with [people]: what an unclear or unknown voice may do
     phrases: tuple[str, ...] = DEFAULT_PHRASES
+    hosted_voice: HostedVoiceConfig | None = None  # a hosted voice, for what need not stay home; None: never
     announce_wait_s: float = 30.0  # an announcement waits this long at most while something is said to the assistant (0: not at all)
 
     def speakers(self, roles: Mapping[str, Role] | None = None,
@@ -156,7 +158,9 @@ def parse_config(raw: dict[str, Any]) -> Config:
     core = core_section(raw, errors)
     if core is None and "core" not in raw:
         errors.append("[core] is required")
-    hearing, speaking = stt_settings(t, errors), tts_settings(t, errors)
+    hosted_voice = hosted_voice_section(raw, errors)
+    hearing = stt_settings(t, errors)
+    tts, tts_voice, rate = local_voice(t, hosted_voice, errors)
     port = number(dev, "port", "[device] port", 6053, int, errors, positive=True)
     audio_port = number(dev, "audio_port", "[device] audio_port", 0, int, errors, minimum=0)
     raw_phrases = listening.get("phrases", list(DEFAULT_PHRASES))
@@ -189,14 +193,14 @@ def parse_config(raw: dict[str, Any]) -> Config:
     return Config(
         host=host, port=port, key_env=str(dev.get("key_env") or "") or None, wake_words=wake_words,
         audio_port=audio_port, room=name, private=kind == "private", account=account, core=core, stt=hearing.endpoint,
-        stt_language=hearing.language, tts=speaking.endpoint, tts_voice=speaking.voice,
-        tts_sample_rate=speaking.sample_rate, listen_s=listen, conversation_max_s=longest, unfinished_wait_s=unfinished, announce_wait_s=announce_wait, vad_gain_db=gain,
+        stt_language=hearing.language, tts=tts, tts_voice=tts_voice,
+        tts_sample_rate=rate, listen_s=listen, conversation_max_s=longest, unfinished_wait_s=unfinished, announce_wait_s=announce_wait, vad_gain_db=gain,
         vad_model=Path(str(listening.get("models_dir") or vendor_dir())).expanduser() / "silero-vad" / "silero_vad.onnx",
         barge_in=barge, barge_in_ms=barge_ms, barge_in_min_words=barge_words,
         turn_detector=turn_detector,
         target_words=words["target_max_words"], detail_words=words["detail_max_words"], stream_first_sentence=stream, people=people,
         speaker=str(reply.get("speaker") or "").strip() or None, recording=recording,
-        unknown_ceiling=unknown_ceiling, playback=playback, phrases=phrases)
+        unknown_ceiling=unknown_ceiling, playback=playback, phrases=phrases, hosted_voice=hosted_voice)
 
 
 def load_config(path: str | None = None, environ: Mapping[str, str] | None = None) -> Config:
