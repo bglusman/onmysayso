@@ -68,7 +68,7 @@ KEEP = "keep this at home: "
 
 
 @pytest.mark.parametrize("text,hint", [
-    ("hello there", None), ("hello there", "private"), ("hello there", "off_the_record"), ("hello there", "guest"),
+    ("hello there", None), ("just for me, hello there", None), ("off the record, hello there", None), ("hello there", "guest"),
 ])
 def test_what_need_not_stay_home_is_not_marked(tmp_path: Path, text: str, hint: str | None) -> None:
     house = House(tmp_path)
@@ -134,6 +134,18 @@ def test_a_reply_made_from_something_kept_out_of_hosted_models_is_marked(tmp_pat
             await say(s, SECRET, "private")
             assert all(await marks(s, "what did I just say"))
             assert SECRET in house.local.turns[-1][0], "positive control: this turn's prompt carries the private one"
+
+    house.run(case)
+
+
+@pytest.mark.parametrize("hint", ["private", "off_the_record"])
+def test_a_client_set_to_private_or_off_the_record_is_marked(tmp_path: Path, hint: str) -> None:
+    house = House(tmp_path)
+
+    async def case() -> None:
+        async with _WSSession(house.app) as s:
+            await s.hello("hh-alice", "tok")
+            assert all(await marks(s, "hello there", hint))
 
     house.run(case)
 

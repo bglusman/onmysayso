@@ -3577,7 +3577,8 @@ class HouseholdBrain:
             known_people=self._known_people, remind_others_fn=_may_remind_others, room=mic_room, ids=self._people_ids,
             stop_rule=_stop_rule, tz_name=place.timezone, kept=turn_kept,
         )
-        turn_kept.stays_home = decision.kept_home or decision.after_kept_home
+        keeps_home = decision.kept_home or decision.after_kept_home or decision.set_home
+        turn_kept.stays_home = keeps_home
         gw_slot = state.gateway.view_for(acct) if state.gateway is not None else None
         asking_room = conn_room if rec is not None and rec.gateway and isinstance(conn_room, str) else None
         voice_known = (
@@ -3642,9 +3643,9 @@ class HouseholdBrain:
         turn_log = _TurnLog(started=request_started)
 
         def stays_home() -> bool:
-            """What this reply is made from is kept from hosted models: kept at home now or earlier in the conversation, read
+            """What this reply is made from is kept from hosted models: kept at home (asked now or earlier, or a setting), read
             from what stays home, or heard of something left behind so."""
-            return (decision.kept_home or decision.after_kept_home or decision.context_private or turn_log.private_context
+            return (keeps_home or decision.context_private or turn_log.private_context
                     or turn_log.core_private_reply or assistant.core_private_reply or turn_kept.heard)
 
         def not_for_hosted() -> bool:
@@ -3781,7 +3782,7 @@ class HouseholdBrain:
                 )
 
             turn_programs.goes_on = GoesOn(self._background, owner=timer_owner, session=state.session_id, device=device.device_id,
-                                           stays_home=decision.kept_home or decision.after_kept_home,
+                                           stays_home=keeps_home,
                                            asked=text, assistant=assistant_later, decide=decide_now)
         agent = HouseholdAgent(
             hosted=self._hosted_llm,
