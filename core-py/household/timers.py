@@ -1201,7 +1201,8 @@ class PersistentTimerScheduler:
             with self._db:
                 self._db.execute(f"UPDATE {_TABLE} SET attempts = 1 WHERE id = ?", (tid,))
         hm = hour_minute(wall_time)
-        self.tell(device_id, owner, f"{self.name_of(target)} hasn't heard the {format_clock(*hm) + ' ' if hm else ''}reminder yet. I'll say it when I can reach them.", kept_s=UNHEARD_KEPT_S)
+        self.tell(device_id, owner, f"{self.name_of(target)} hasn't heard the {format_clock(*hm) + ' ' if hm else ''}reminder yet. I'll say it when I can reach them.", kept_s=UNHEARD_KEPT_S,
+                  stays_home=self.kept_home(tid))
 
     def _finish_entry(self, tid: int, *, now: float, wall_time: str, recur: str, tz: str, unsaid: bool = False) -> None:
         next_due: float | None = None
@@ -1343,6 +1344,9 @@ class DeviceTimers:
         self._pending: list[tuple[int, str]] = []
         self._cancelled: set[int] = set()
         self._turn_kept = kept if kept is not None else TurnKept()
+        # The prompt names what counts down, so such words are in front of the model without any tool having read them.
+        if not quiet and scheduler.holds_kept_home(device_id, owner):
+            self._turn_kept.heard = True
 
     def alarm_env(self) -> dict[str, object]:
         return {"now_epoch": self._scheduler._clock(), "tz_name": self.tz_name or "",
@@ -1395,7 +1399,7 @@ class DeviceTimers:
 
     @property
     def stays_home(self) -> bool:
-        return bool(self._turn_kept.stays_home or self._turn_kept.read_private())
+        return bool(self._turn_kept.stays_home or self._turn_kept.heard or self._turn_kept.read_private())
 
     @stays_home.setter
     def stays_home(self, value: bool) -> None:

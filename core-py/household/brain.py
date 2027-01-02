@@ -556,6 +556,7 @@ class _OpenQuestion:
     history_key: _HistoryKey | None
     slot: str | None
     asked_by_profile: str
+    voice_kept: bool = False  # its words are not for a hosted voice
 
 
 @dataclass(frozen=True)
@@ -3382,6 +3383,7 @@ class HouseholdBrain:
             while len(self._turn_flags) > 64:
                 self._turn_flags.pop(next(iter(self._turn_flags)))
         keep = (speaker.account in state.kept_home or rec.default_mode != "normal" or privacy_hint in MODES[1:]
+                or any(h.voice_stays_home() for k, h in state.histories.items() if k.slot == speaker.account)
                 or getattr(conn, "standing_mode", False) is True
                 or not self._hosted_voice(caps=decision.access.caps.value, guest=decision.guest, notice=False))
         return KeptHomeText(result) if result and keep and speaks_hosted(conn) else result
@@ -3572,6 +3574,8 @@ class HouseholdBrain:
                     same_account=acct is not None and acct == oq.slot, room=mic_room, within_window=True,
                 ))).allow):
                 open_question = oq
+                if oq.voice_kept:
+                    history.keep_voice_home()
         # Who hears the reply besides the speaker: what is said aloud to them stays in this conversation for them.
         company = speaker.company if speaker is not None and speaker.others_listening else None
         memory_view = memory_for_turn(
@@ -3723,7 +3727,7 @@ class HouseholdBrain:
             stop_rule=_stop_rule, tz_name=place.timezone, kept=turn_kept,
         )
         keeps_home = decision.kept_home or decision.after_kept_home or decision.set_home
-        turn_kept.stays_home = keeps_home
+        turn_kept.stays_home = keeps_home or history.voice_stays_home()
         gw_slot = state.gateway.view_for(acct) if state.gateway is not None else None
         asking_room = conn_room if rec is not None and rec.gateway and isinstance(conn_room, str) else None
         voice_known = (
@@ -3791,7 +3795,8 @@ class HouseholdBrain:
             """What this reply is made from is kept from hosted models: kept at home (asked now or earlier, or a setting), read
             from what stays home, or heard of something left behind so."""
             return (keeps_home or decision.context_private or turn_log.private_context
-                    or turn_log.core_private_reply or assistant.core_private_reply or turn_kept.heard)
+                    or turn_log.core_private_reply or assistant.core_private_reply or turn_kept.heard
+                    or history.voice_stays_home())
 
         def not_for_hosted() -> bool:
             """What stays home, and what a household keeps there besides (policy ``hosted_voice``)."""
@@ -4169,6 +4174,9 @@ class HouseholdBrain:
             outcome = "timeout"
             raise
         finally:
+            # What was said or read is in the history from here on, also of a turn that failed or was cut short.
+            if not_for_hosted():
+                history.keep_voice_home()
             # Keep this record free of utterances, identities, tool arguments and memory content.
             with turn_log.addr_lock:
                 turn_log.addr_logged = True
@@ -4396,7 +4404,7 @@ class HouseholdBrain:
                     and not play_open and turn_log.route.get("via") != "unsure_wake"):  # "Was that for me?" is for whoever it was asked
                 self._open_question[mic_key] = _OpenQuestion(
                     oq_text, completed.at, turn_log.seen_by, decision.hosted_allowed and (agent._open_q is None or agent._open_q.hosted_ok),
-                    state.session_id, history_key, acct, decision.access.profile)
+                    state.session_id, history_key, acct, decision.access.profile, voice_kept=not_for_hosted())
             else:
                 self._open_question.pop(mic_key, None)
         if mem_keep.append_memory and still_valid() and not forgetting.quiet and not turn_log.mark_turn and not (turn_mcp is not None and turn_mcp.quiet):

@@ -27,13 +27,16 @@ from household.config import parse_config
 from household.decisions import HostedVoiceFacts, decide, unwrap_decision
 from household.programs import STARTED
 from household.skill_spec import Skill, SkillRegistry, SkillResult, SkillStatus
-from household.timers import DeviceTimers, PersistentTimerScheduler
+from household.timers import UNHEARD_S, DeviceTimers, PersistentTimerScheduler
 from test_context_private import SECRET, House, ScriptedModel, say
 from test_everyday_skills_together import KAEL, _Conn
 from test_gateway_ws import _WSSession as _GatewaySession
 from test_privacy_split import Decider
 from test_privacy_split import House as PrivacyHouse
 from test_background_programs import prog, run
+from test_open_question import ACCT_ADULT, HAMMETT_ASK, HAMMETT_Q
+from test_open_question import _Conn as _OpenConn
+from test_open_question import _house as _open_house
 from web_client.server import KeptHomeText
 
 
@@ -471,3 +474,129 @@ def test_what_reaches_a_device_set_to_private_is_marked(tmp_path: Path, how: str
         assert [n.stays_home is True for n in conn.sent] == [how != "not at all"] * 3, conn.sent
 
     asyncio.run(case())
+
+
+# ------------------------------------------------------------------ once it has been in a conversation
+
+def _owner(brain: Any) -> str:
+    return brain.timers._db.execute("SELECT owner FROM timers WHERE label != '' ORDER BY id LIMIT 1").fetchone()[0]
+
+
+@pytest.mark.parametrize("kept", [False, True])
+def test_a_kept_name_in_the_prompt_of_a_new_conversation_marks_it(tmp_path: Path, kept: bool) -> None:
+    house = _AtHome(tmp_path)
+    house.local.script["start the countdown"] = ("set_timer", {"seconds": 600, "label": "zqlabel"})
+
+    async def case(s: _WSSession) -> None:
+        await say(s, "start the countdown")
+        house.house.brain.timers._db.execute("UPDATE timers SET stays_home = ?", (int(kept),))
+        async with _WSSession(house.house.app) as again:  # no conversation, and no tool reads the timer
+            await again.hello("hh-alice", "alice-secret-token")
+            assert await marks(again, "hello there") == [kept]
+            assert "zqlabel" in house.local.turns[-1][0], "positive control: the prompt names it"
+
+    house.run(case)
+
+
+@pytest.mark.parametrize("kept", [False, True])
+def test_what_follows_a_listing_of_something_kept_is_marked(tmp_path: Path, kept: bool) -> None:
+    house = _AtHome(tmp_path)
+    house.local.script["start the countdown"] = ("set_timer", {"seconds": 600, "label": "zqlabel"})
+    house.local.script["what is running"] = ("list_timers", {})
+
+    async def case(s: _WSSession) -> None:
+        await say(s, "start the countdown")
+        db = house.house.brain.timers._db
+        db.execute("UPDATE timers SET stays_home = ?", (int(kept),))
+        async with _WSSession(house.house.app) as again:
+            await again.hello("hh-alice", "alice-secret-token")
+            assert all(m is kept for m in await marks(again, "what is running"))
+            db.execute("DELETE FROM timers")  # from here on only the conversation still holds it
+            assert await marks(again, "say that again") == [kept]
+
+    house.run(case)
+
+
+@pytest.mark.parametrize("kept", [False, True])
+def test_that_a_kept_reminder_was_not_heard_is_marked_like_the_reminder(tmp_path: Path, kept: bool) -> None:
+    async def case() -> None:
+        conn = _Conn2()
+        sched = PersistentTimerScheduler(tmp_path / "t.sqlite", may_say_hosted=lambda: True)
+        sched.start(asyncio.get_running_loop())
+        await sched.register_connection("d1", conn, owner=lambda: "alice")
+        due = time.time() + 3600
+        tid = sched.set_entry("d1", kind="reminder", due_epoch=due, label="call the clinic", owner="alice",
+                              target_owner="bea", stays_home=kept)
+        sched._tell_unheard(tid, "d1", "alice", "bea", due=due, wall_time="", now=due + UNHEARD_S + 1, told=False)
+        for _ in range(200):
+            if conn.sent:
+                break
+            await asyncio.sleep(0.01)
+        await sched.shutdown()
+        assert [n.stays_home is True for n in conn.sent] == [kept], conn.sent
+
+    asyncio.run(case())
+
+
+@pytest.mark.parametrize("kept", [False, True])
+def test_a_marked_question_brought_to_another_connection_marks_its_answer(tmp_path: Path, kept: bool) -> None:
+    app, brain, _, _ = _open_house(tmp_path)
+
+    class Speaks(_OpenConn):
+        async def send(self, obj: dict[str, Any]) -> None:
+            if obj.get("type") == "hello":
+                obj = obj | {"capabilities": obj["capabilities"] | DECLARED}
+            await super().send(obj)
+
+        async def marked(self, text: str, **kw: Any) -> list[bool]:
+            got: list[bool] = []
+            recv = self.recv
+
+            async def noting() -> dict[str, Any]:
+                ev = await recv()
+                if ev.get("type") == "reply.text":
+                    got.append(ev.get("stays_home") is True)
+                return ev
+
+            self.recv = noting  # type: ignore[method-assign]
+            await self.say(text, account=ACCT_ADULT, **kw)
+            self.recv = recv  # type: ignore[method-assign]
+            return got
+
+    async def case() -> None:
+        await brain.startup()
+        try:
+            first, second = Speaks(app), Speaks(app)
+            await first.open(identify=ACCT_ADULT)
+            await second.open(identify=ACCT_ADULT)
+            brain._hosted_voice = lambda **_: not kept  # the household's choice for the question alone
+            assert await first.marked(HAMMETT_ASK, turn_source="wake") == [kept]
+            brain._hosted_voice = lambda **_: True
+            assert await second.marked("Yes.", turn_source="followup", spoken_question=HAMMETT_Q) == [kept]
+            await first.close()
+            await second.close()
+        finally:
+            await brain.shutdown()
+
+    asyncio.run(case())
+
+
+@pytest.mark.parametrize("kept", [False, True])
+def test_what_is_set_later_in_such_a_conversation_rings_at_home(tmp_path: Path, kept: bool) -> None:
+    house = _AtHome(tmp_path)
+    house.local.script["start the countdown"] = ("set_timer", {"seconds": 600, "label": "zqlabel"})
+    house.local.script["what is running"] = ("list_timers", {})
+    house.local.script["start another"] = ("set_timer", {"seconds": 1, "label": "pasta"})
+
+    async def case(s: _WSSession) -> None:
+        await say(s, "start the countdown")
+        db = house.house.brain.timers._db
+        db.execute("UPDATE timers SET stays_home = ?", (int(kept),))
+        async with _WSSession(house.house.app) as again:
+            await again.hello("hh-alice", "alice-secret-token")
+            await say(again, "what is running")
+            db.execute("DELETE FROM timers")
+            note = await _rung(again, "start another")
+            assert (note.get("stays_home") is True) is kept, note
+
+    house.run(case)
