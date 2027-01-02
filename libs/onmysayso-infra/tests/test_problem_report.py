@@ -97,7 +97,7 @@ def house(tmp_path):
     (state / "request-log" / "requests-2027-01-01.jsonl").write_text("".join(json.dumps(r) + "\n" for r in records))
     spoken = f"{SPOKEN}, tell {TYPED_NAME}; my key is {KEY} and {BEARER} at {LAN} {HOSTED} {LOCAL_HOST} {HOME} {MATRIX}"
     moment = {"ts": "2027-01-01T00:00:00+00:00", "person": PERSON, "room": ROOM, "device_id": DEVICE,
-              "satellite": "room_speaker", "note": "I said heron", "turns": [
+              "satellite": "room_speaker", "note": "I said heron", "may_leave_house": True, "role": "adult", "turns": [
                   _turn(heard=spoken), _turn("private", PRIVATE), _turn("off_the_record", OFF)]}
     (state / "marked-moments" / "0123456789ab.json").write_text(json.dumps(moment))
 
@@ -231,6 +231,46 @@ def test_it_writes_a_private_file_shows_it_and_says_how_to_send(house, capsys):
     assert text in printed and "NOTHING HAS BEEN SENT" in printed and "hello@onmysayso.org" in printed
     link = next(w for w in printed.split() if w.startswith("https://github.com/"))
     assert "template=problem-report.yml" in link and "body=" not in link and "report=" not in link
+
+
+@pytest.mark.parametrize("change", [{"may_leave_house": False}, {"may_leave_house": None}, {"may_leave_house": "yes"},
+                                    {"role": "teen"}, {"role": "child"}, {"role": None}])
+@pytest.mark.parametrize("level", ["minimal", "detailed", "household-words"])
+def test_a_moment_that_may_not_go_gives_nothing(house, change, level):
+    path = house["out"].parent / "state" / "marked-moments" / "0123456789ab.json"
+    path.write_text(json.dumps({**json.loads(path.read_text()), **change}))
+    spoken = ["--include-spoken-words"] if level == "household-words" else []
+    text = _report(house, "--level", level, "--moment", "last", *spoken)
+    section = text.split('## Saved "that was wrong" moments')[1].split("##")[0]
+    assert section.split() == ["-", "saved:", "0", "-", "chosen", "moment:", "withheld", "(it", "may", "not", "leave", "the",
+                               "house,", "or", "is", "not", "an", "adult's)"]
+    assert _leaked(text, (SPOKEN, TYPED_NAME, "heron")) == []
+
+
+@pytest.mark.parametrize("said, secret", [
+    ("the door code is 4 8 1 5", "8 1 5"), ("my PIN: 4815", "4815"), ("the wifi password, it's Tr0ub4dor", "Tr0ub4dor"),
+    ("the api key abcd1234efgh", "abcd1234"), ("it is 4 8 1 5", "8 1 5"), ("call 555.123.4567", "4567"),
+    ("reach fe80::1 now", "fe80"), ("10 dot 0 dot 0 dot 7", "0 dot 7"), ("look in /home", "/home"),
+    ("open ~/notes", "notes"), ("ask nas.fritz.box", "fritz"), ("come to 12 Maple Street", "Maple"),
+    ("use AA:BB:CC:DD:EE:FF", "BB:CC"), ("see C:\\Users\\zed", "zed"), ("the PIN is blue horse", "blue horse"), ("go to http://vaultbox:81/?u=zed", "u=zed"),
+    ("mail zed@vaultbox", "zed@"), ("join !abc:vaultbox", "vaultbox"), ("say sk-abcdef", "abcdef"),
+    ("read eyJhbGc.eyJzdWI.sig9", "sig9"), ("type Zk3Zk3Zk3Zk3Zk3Zk3 now", "Zk3")])
+def test_masking_covers_the_usual_written_forms(said, secret):
+    assert secret not in problem_report.mask(said)
+    assert problem_report.mask("turn on the lamp and/or the fan at 9") == "turn on the lamp and/or the fan at 9"
+
+
+@pytest.mark.parametrize("shape", ["sk-proj-abc123DEF456", "sk-abcdef", "ghp_abcdef123456", "555 123 4567", "aa-bb-cc-dd-ee-ff",
+                                   "aabbccddeeff", "192-168-1-7", "ip 10 0 0 1", "Zk3" * 8])
+def test_a_key_phone_or_device_address_is_not_a_household_word(shape):
+    words = problem_report.household_words({"places": {shape: {}}, "devices": [{"device_id": shape, "user": shape}],
+                                            "people": {"Quimby": {}}}, None)
+    assert words == {"people": ["Quimby"], "rooms": [], "devices": [], "places": [], "hosts": []}
+
+
+def test_ordinary_device_names_are_household_words():
+    words = problem_report.household_words({"devices": [{"device_id": n} for n in ("attic-puck-7", "esp32-s3-box-3")]}, None)
+    assert words["devices"] == ["attic-puck-7", "esp32-s3-box-3"]
 
 
 def test_a_host_label_that_is_an_address_is_not_a_name(house):

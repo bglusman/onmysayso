@@ -237,7 +237,7 @@ A security problem does not belong in a public issue: see [`SECURITY.md`](SECURI
 
 - `--level minimal` (the default): versions, hardware, the shape of the configuration with rounded counts, health checks, and log lines as their fixed text in the source. Lines it does not recognize are left out.
 - `--level detailed`: exact counts, timings, HTTP statuses, numbers from log lines, how long ago.
-- `--level household-words`: also your names for people, rooms, devices and hosts. Only at this level, `--moment last --include-spoken-words` adds what was said in one saved "that was wrong" moment; keys and addresses in it are masked by pattern only.
+- `--level household-words`: also your names for people, rooms, devices and hosts. Only at this level, `--moment last --include-spoken-words` adds what was said in one saved "that was wrong" moment, and only an adult's moment that may leave the house. Some keys, numbers and addresses in it are masked by pattern; do not rely on that, read it.
 
 No level reads audio or takes a private or off-the-record turn's words. It cannot promise that your setup is not recognizable: the hardware and counts together may be rare, and your account or email address says who sent it.
 

@@ -56,21 +56,32 @@ CHIP = re.compile(r"(?:Apple|Intel|AMD|ARM|NVIDIA|Qualcomm|Raspberry|QEMU|Common
 SHA = re.compile(r"[0-9a-f]{40}")
 SHA256_FILE = re.compile(r"([0-9a-f]{12})\.json")
 
-# What masking does to words that were said, if the household chose to include them. Patterns, so not a promise.
+# What masking does to words that were said, if the household chose to include them. Patterns over free speech: they
+# catch the written forms a transcript usually has and miss others (a number said as words, a name, a street in prose).
 _MASKS = tuple(re.compile(p, re.I) for p in (
+    # from the word that announces a secret to the end: what follows can be worded in any way
+    r"\b\w*(?:key|secret|token|password|passwd|passcode|passphrase|bearer|code|combination)s?\b.*",
+    r"\bpins?\b.*",
     r"\b[a-z][a-z0-9+.-]*://\S+",
     r"\S+@\S+",
     r"[@!#][\w.=/+-]+:[\w.-]+",
-    r"(?<![\w.])(?:\d{1,3}\.){3}\d{1,3}(?:[:/]\d+)?",
-    r"(?<![\w:])(?:[0-9a-f]{0,4}:){3,7}[0-9a-f]{0,4}",
-    r"(?<![\w-])(?:[\w-]+\.)+(?:local|lan|internal|home\.arpa|ts\.net|com|net|org|io|dev|home)\b",
-    r"(?:~|\b[a-z]:)?[\\/][\w.-]+(?:[\\/][\w.-]*)+",
+    r"\b(?:\d{1,3}\s*(?:\.|\bdot\b)\s*){3}\d{1,3}(?:[:/]\d+)?",
+    r"(?<![\w:])(?:[0-9a-f]{0,4}:){2,7}[0-9a-f]{0,4}",
+    r"(?<![\w-])(?:[\w-]+\.)+[a-z]{2,}\b",
+    r"(?<!\w)(?:~|[a-z]:)?[\\/][\w.-]+(?:[\\/][\w.-]*)*",
     r"\b(?:sk[-_]|ghp_|gho_|github_pat_|xox[abp]-|AKIA|AIza|syt_)[\w-]{4,}",
-    r"\bbearer\s+\S+",
-    r"\b\w*(?:key|secret|token|password|passwd)\w*(?:\s*[=:]\s*|\s+is\s+)\S+",
     r"\beyJ[\w-]+\.[\w-]+\.[\w-]+",
-    r"\b(?=[\w+/=-]*\d)[\w+/=-]{20,}",
-    r"\+?\d[\d ()-]{6,}\d",
+    r"\b(?=[\w+/=-]*\d)[\w+/=-]{16,}",
+    r"\b\d{1,5}\s+(?:[\w'-]+\s+){0,3}(?:street|st|road|rd|avenue|ave|lane|ln|drive|court|way|place|boulevard|blvd)\b",
+    r"\+?\d(?:[ .()-]{0,2}\d){3,}",
+))
+# A "name" of one of these shapes is a key, a phone number or a device's address, and is not a word of the household.
+_NOT_A_NAME = tuple(re.compile(p, re.I) for p in (
+    r"(?:^|[^a-z])(?:sk[-_]|ghp_|gho_|github_pat_|xox[abp]-|akia|aiza|syt_)",
+    r"(?=[^ ]*\d)[^ ]{20,}",
+    r"(?<![0-9a-f])(?:[0-9a-f]{2}[-_ ]?){5}[0-9a-f]{2}(?![0-9a-f])",   # a MAC, and long runs of hex
+    r"(?<!\d)(?:\d{1,3}[-_ ]){3}\d{1,3}(?!\d)",
+    r"(?:\d\D?){7}",
 ))
 
 
@@ -93,7 +104,7 @@ def add_parser(sub: argparse._SubParsersAction) -> None:  # type: ignore[type-ar
     r.add_argument("--check-output", help="saved output of `onmysayso verify`; only each check's name and result are kept")
     r.add_argument("--moment", help='a saved "that was wrong" moment: its id, or "last"')
     r.add_argument("--include-spoken-words", action="store_true",
-                   help="with --moment and --level household-words: include what was said in it")
+                   help="with --moment and --level household-words: include what was said in it (adults' moments that may leave the house)")
 
 
 # ---- small allowlists ----
@@ -211,7 +222,7 @@ def household_words(household: Mapping[str, Any], site: Site | None) -> dict[str
     def add(group: str, *values: object) -> None:
         for v in values:
             if (isinstance(v, str) and 0 < len(v.strip()) <= 40 and re.fullmatch(r"[\w][\w '-]*", v.strip())
-                    and not SHA.fullmatch(v.strip())):
+                    and not any(shape.search(v.strip()) for shape in _NOT_A_NAME)):
                 groups[group].add(v.strip())
 
     for device in map(_dict, _list(household.get("devices"))):
@@ -430,6 +441,10 @@ def _moments(state: Path) -> list[tuple[str, str, Mapping[str, Any]]]:
     return sorted(found)
 
 
+def _may_go(moment: Mapping[str, Any]) -> bool:
+    return moment.get("may_leave_house") is True and moment.get("role") == "adult"
+
+
 def moments(state: Path | None, a: argparse.Namespace, source: report_logs.Source, names: set[str]) -> list[str]:
     if state is None:
         return ["not looked for: the state folder is not known (--state-dir)"]
@@ -439,12 +454,15 @@ def moments(state: Path | None, a: argparse.Namespace, source: report_logs.Sourc
         if a.moment:
             raise ReportError(f"cannot read the saved moments ({type(exc).__name__})") from None
         return [f"not readable ({type(exc).__name__})"]
-    lines = [f"- saved: {_count(len(found), a.level)}"]
+    # Only an adult's moment that may leave the house goes anywhere. Of any other, nothing: not even that it is there.
+    lines = [f"- saved: {_count(sum(_may_go(d) for _, _, d in found), a.level)}"]
     if not a.moment:
         return lines
     data = next((d for _, ident, d in reversed(found) if a.moment in ("last", ident)), None)
     if data is None:
         raise ReportError('no saved moment with that id (use --moment last for the newest)')
+    if not _may_go(data):
+        return [*lines, "- chosen moment: withheld (it may not leave the house, or is not an adult's)"]
     lines.append(f"- chosen moment, satellite: {_one(data.get('satellite'), ('room_speaker', 'computer', 'matrix_call', 'matrix_chat'))}")
     household = a.level == "household-words"
     if household:
@@ -474,8 +492,8 @@ def limits(level: str, spoken: bool) -> list[str]:
     if level == "household-words":
         out.append("- You chose to include your household's own names.")
     if spoken:
-        out.append("- You chose to include spoken words. Keys, addresses and numbers are masked by pattern only; anything "
-                   "that was said, names and addresses included, can still be in them.")
+        out.append("- You chose to include spoken words. Some keys, numbers and addresses are masked, by pattern only. Do "
+                   "not rely on it: anything that was said can still be in them, so read them.")
     return out
 
 
