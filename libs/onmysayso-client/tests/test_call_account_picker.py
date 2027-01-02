@@ -178,6 +178,32 @@ def test_a_voice_model_that_will_not_load_for_another_reason_says_where_it_looks
         check_people(people)
 
 
+def test_a_missing_extra_says_what_to_install(tmp_path, monkeypatch):
+    def missing(model):
+        raise ImportError("install onmysayso-voice[ecapa]")
+
+    monkeypatch.setattr("onmysayso_client.people.load_embedder", missing)
+    with pytest.raises(ConfigError, match=r"onmysayso-voice\[ecapa\]"):
+        people = People(tmp_path / "voices.npz", "wespeaker_campp", {"kael": "k-kael"}, "k-someone", 0.4, 0.05, 180.0)
+        store = ProfileStore()
+        store.enroll("kael", Role.ADULT, [np.array([1.0, 0.0])])
+        store.save(people.profiles)
+        check_people(people)
+
+
+def test_the_check_says_whose_voice_has_to_be_learned_again(tmp_path, monkeypatch):
+    def embed(x):
+        return np.array([1.0, 0.0])
+
+    embed.front_end = "wespeaker_campp/fbank-cmn"  # type: ignore[attr-defined]
+    monkeypatch.setattr("onmysayso_client.people.load_embedder", lambda model: embed)
+    people = People(tmp_path / "voices.npz", "wespeaker_campp", {"kael": "k-kael"}, "k-someone", 0.4, 0.05, 180.0)
+    store = ProfileStore()
+    store.enroll("kael", Role.ADULT, [np.array([1.0, 0.0])])
+    store.save(people.profiles)
+    assert "voices of nobody. 1 saved voice(s) were made for another voice model" in check_people(people)
+
+
 # -- between two whose saved voices are close ----------------------------------------------------------------------------
 
 CLOSE = {"alex": [1.0, 0, 0, 0], "sam": [0.99, 0.14, 0, 0]}
