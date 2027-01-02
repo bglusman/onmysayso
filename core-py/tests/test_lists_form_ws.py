@@ -2381,7 +2381,8 @@ def test_round3_a_different_command_is_not_a_yes() -> None:
     for other in ("clear the ticked ones", "clear the ticked items", "clear all", "clear them", "clear the list",
                   "remove them", "delete it", "yes clear the ticked ones", "yes clear all"):
         assert parse_yes_no_answer(other, mode="confirm") is None, other
-    for yes in ("yes", "yes please", "go ahead", "do it", "yes do it", "yeah go ahead", "yes clear it"):
+    for yes in ("yes", "yes please", "go ahead", "do it", "yes do it", "yeah go ahead", "yes clear it",
+                "yes, please do that."):  # the last is what an assumed voice is asked to say
         assert parse_yes_no_answer(yes, mode="confirm") == "yes", yes
 
 

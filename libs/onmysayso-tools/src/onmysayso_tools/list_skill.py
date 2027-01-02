@@ -178,6 +178,7 @@ class ListTurnEnv:
     policy: Callable[[ListAccessFacts], ListAccessOutcome] = decide_list_access
     remaining_s: float | None = None
     decision_client: MultiChoiceClient | None = None
+    unsure_voice: tuple[str, str] | None = None  # the voice may not say yes to a question: what to say the first time, and the second
 
 
 @dataclass(frozen=True)
@@ -863,6 +864,12 @@ class ListSkill:
             if env.shared_room and priv:
                 return ListResponse("refused", "I can't use a private list in a shared room.")
             items = tuple(str(x) for x in (ex.values.get("items") or ()))
+            if ans == "yes" and env.unsure_voice is not None:
+                ask_again, give_up = env.unsure_voice
+                if ex.values.get("asked_voice"):
+                    return ListResponse("refused", give_up, private=priv)
+                s.put(env.key, ex.with_changes({"asked_voice": True}))  # the same question stays open once more
+                return ListResponse("ask", ask_again, private=priv)
             uids = tuple(str(x) for x in (ex.values.get("uids") or ()))
             pairs = tuple((str(a), str(b)) for a, b in (ex.values.get("prior_statuses") or ())) or tuple((it, "needs_action") for it in items)
             is_rm = ex.values.get("action") == "confirm_remove"
@@ -945,7 +952,7 @@ def _env_from_call(call: FormTurnCall, ds: ListSettings) -> ListTurnEnv:
         call.ctx.key, lambda a: r if isinstance(r := call.dispatch(a), SkillResult) else SkillResult(SkillStatus.OK, value=r),
         settings, str(ex.get("profile") or "adult"), bool(ex.get("lowered", False)), bool(ex.get("guest", False)),
         bool(ex.get("perhaps_the_tv", False)), bool(ex.get("shared_room", False)),
-        lambda f: _call_policy(ex.get("policy"), f), float(rem) if isinstance(rem, (int, float)) and not isinstance(rem, bool) else None, call.decision_client,
+        lambda f: _call_policy(ex.get("policy"), f), float(rem) if isinstance(rem, (int, float)) and not isinstance(rem, bool) else None, call.decision_client, ex.get("unsure_voice"),
     )
 
 

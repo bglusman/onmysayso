@@ -194,6 +194,7 @@ SATELLITE: dict[str, Kind] = {
     "people.accounts": N, "people.accounts.*": more(set_to_something, "The saved voice “{key}” counts as {after} at {where}."), "people.newcomers": N,
     "people.newcomers.*": more(set_to_something, "“{key}” may be introduced aloud at {where}, and then counts as {after}."),
     "people.children": more(fewer, "Somebody no longer counts as a child at {where}.", default=[]), "people.still_learning": more(on, "{where} believes a name when the voice is near enough. That is easier to fool.", default=False),
+    "people.sounds_alike": more(fewer, "People who sound alike are told apart with less certainty at {where}.", default=[]),
     "people.private_phrases": open_(fewer, "{where} learns from more of what is said.", default=[]),
     "people.default_kind": more(along("child", "teen", "adult"), "New people introduced aloud at {where} start with more rights.", default="adult", told=True),
     "people.change_kind_s": more(up, "The introducer has longer to change a new person’s kind by voice at {where}.", default=30.0),
@@ -214,7 +215,7 @@ SATELLITE: dict[str, Kind] = {
     "listening.yield_to_calls": open_(off, "{where} goes on listening during a call.", default=True), "listening.ignore_apps": open_(set_to_something, "{where} goes on listening while {after} uses the microphone."),
     "listening.barge_in": N, "listening.barge_in_ms": N, "listening.barge_in_min_words": N,
     "echo.mode": N, "echo.barge_in_ms": N, "echo.barge_in_min_words": N, "echo.barge_in_verify_ms": N, "echo.barge_in_voice_ms": N, "echo.barge_in_pause": N, "echo.guard_ms": N,
-    "reply.speaker": open_(set_to_something, "The answers of {where} are heard at another speaker."), "reply.target_max_words": N, "reply.detail_max_words": N, "reply.stream_first_sentence": N,
+    "reply.speaker": open_(set_to_something, "The answers of {where} are heard at another speaker."), "reply.target_max_words": N, "reply.detail_max_words": N, "reply.stream_first_sentence": N, "keys.talk": N,
     "while_playing.sources": more(fewer, "{where} is no longer careful while some of these play.", default=[]), "while_playing.behavior": more(along("button", "careful", "off"), "", default="careful", told=True),
     "while_playing.linger_s": more(down, "{where} is careful for a shorter time after something played.", default=120),
 }

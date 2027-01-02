@@ -63,7 +63,8 @@ jobs:
     name: website
     needs: [scope]
     if: needs.scope.outputs.site_only == 'true'
-    runs-on: ubuntu-latest
+    # The website's contrast is read in a real browser, as in the `admin page` jobs; ADMIN_BROWSERS makes a missing one a failure.
+    runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -74,7 +75,11 @@ jobs:
           version: ${{ env.UV_VERSION }}
           python-version: ${{ env.PYTHON_VERSION }}
           enable-cache: false
+      - run: uv sync --locked --package household-admin --group browser
+      - run: uv run --no-sync playwright install --with-deps --only-shell chromium
       - run: ./scripts/check --part site
+        env:
+          ADMIN_BROWSERS: chromium
 
   # Cheap checks first, in their own job, so formatting, lint, typing, privacy or commit mistakes fail in ~1-2 minutes.
   checks:
@@ -253,7 +258,7 @@ jobs:
     needs: [scope]
     if: needs.scope.outputs.site_only != 'true'
     runs-on: ubuntu-24.04
-    timeout-minutes: 12
+    timeout-minutes: 20
     strategy:
       fail-fast: false
       matrix:
