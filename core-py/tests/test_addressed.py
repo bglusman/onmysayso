@@ -29,7 +29,7 @@ if str(CORE_DIR) not in sys.path:
     sys.path.insert(0, str(CORE_DIR))
 
 from household.timers import PersistentTimerScheduler  # noqa: E402
-from household.brain import HouseholdBrain  # noqa: E402
+from household.brain import UNSURE_WAKE_QUESTION, HouseholdBrain  # noqa: E402
 from household.config import parse_config  # noqa: E402
 from household.policy import decide_turn  # noqa: E402
 from household.skill_router import SkillRouter, never_drop  # noqa: E402
@@ -251,11 +251,13 @@ def test_startup_logs_when_addressed_cannot_work(tmp_path: Path, caplog: pytest.
 def test_skill_router_addressed_hosted_gate_matrix() -> None:
     for ceiling, mode, guest_hint in itertools.product(("adult", "child", "guest", "household", "teen"), MODES, (False, True)):
         decision = decide_turn(ceiling=ceiling, user="Alice", mode=mode, guest_hint=guest_hint)
-        expected = ceiling == "adult" and mode == "normal" and not guest_hint
+        expected = ceiling == "adult" and mode != "off_the_record" and not guest_hint  # "private" is from the household only
         hosted = FakeNoulClient(0.2)
         router = SkillRouter(hosted)
         res = router.addressed("pass the salt", turn_source="followup", previous_reply="Done.", decision=decision)
         assert bool(hosted.calls) is expected, (ceiling, mode, guest_hint)
+        if expected:  # an earlier reply goes along with a normal turn only
+            assert ("previous_reply" in hosted.calls[-1][1]) is (mode == "normal")
         assert res == (0.2 if expected else None)
         # Dual backend: non-hosted turns use local_client only.
         h2, l2 = FakeNoulClient(0.1), FakeNoulClient(0.8)
@@ -1086,11 +1088,11 @@ def test_parallel_skips_unwanted_route_calls(tmp_path: Path) -> None:
         assert await _say(b2, d2, k2, "pass the salt", turn_id="u2", turn_source="followup") == []
         assert c2.addr_calls and c2.route_calls == []
 
-        # Hosted not allowed (private turn with no local backend): neither hosted addressed nor hosted route called.
+        # Hosted not allowed (off the record with no local backend): neither hosted addressed nor hosted route called.
         c3 = _SyncDecisionClient(addr_score=0.05)
         b3, llm3, d3, k3 = _make_parallel_brain(tmp_path / "priv", c3, reg, addressed_run="parallel")
         await _identify(b3, d3, k3)
-        assert await _say(b3, d3, k3, "zap the thing", turn_id="u3", turn_source="followup", mode="private") == ["LLM reply."]
+        assert await _say(b3, d3, k3, "zap the thing", turn_id="u3", turn_source="followup", mode="off_the_record") == ["LLM reply."]
         assert c3.addr_calls == [] and c3.route_calls == [] and len(llm3.calls) == 1
 
         # Skill listing directive: addressed called, route NOT called.
@@ -1381,3 +1383,33 @@ def test_speech_not_meant_for_the_assistant_is_not_counted_as_a_turn(tmp_path: P
         assert len(keys) == 1
 
     asyncio.run(run())
+
+
+@pytest.mark.parametrize("mode", ["normal", "private", "off_the_record"])
+def test_a_yes_to_was_that_for_me_keeps_the_first_turns_privacy_mode(tmp_path: Path, mode: str) -> None:
+    sentence = "the parcel code is marigold"
+
+    async def run() -> None:
+        hh = parse_config(_base_cfg(tmp_path, decisions={"router": "gemini-decision-2", "routes": [], "addressed": "on",
+                                                         "addressed_wake_threshold": 0.5}))
+        unsure = _SyncDecisionClient(addr_score=0.4)
+        brain = HouseholdBrain(hh, decision_client=unsure, local_decision_client=_SyncDecisionClient(addr_score=0.4))
+        local, hosted = FakeLLM("Home reply."), FakeLLM("Hosted reply.")
+        brain._local_llm, brain._hosted_llm = local, hosted
+        dev, conn = hh.web_devices()["sat-1"], _FakeConn()
+        await brain.startup()
+        try:
+            await _identify(brain, dev, conn)
+            asked = await _say(brain, dev, conn, sentence, turn_id="y1", turn_source="wake", mode=mode)
+            assert asked == [UNSURE_WAKE_QUESTION]
+            await _say(brain, dev, conn, "yes", turn_id="y2", turn_source="followup")  # said with no phrase: "normal"
+            brain._memory_policy.flush()
+            stored = dict(brain._log_memory.db.execute("SELECT text, visibility FROM events").fetchall())
+        finally:
+            await brain.shutdown()
+        answered_by, other = (hosted, local) if mode == "normal" else (local, hosted)
+        assert sentence in str(answered_by.calls) and other.calls == []
+        assert stored.get(sentence) == {"normal": "household", "private": "person", "off_the_record": None}[mode]
+
+    asyncio.run(run())
+

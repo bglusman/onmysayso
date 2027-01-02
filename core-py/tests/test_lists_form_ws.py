@@ -1400,9 +1400,10 @@ def test_adult_with_private_memory_facts(tmp_path: Path) -> None:
             await cfg_l.brain.shutdown()
 
     asyncio.run(case())
-    # Hosted router never saw private memory turn in either setup.
-    assert hosted_router.choose_calls == [] and hosted_router.split_calls == []
-    assert hosted_router2.choose_calls == [] and hosted_router2.split_calls == []
+    # A private memory no longer keeps the hosted router from being asked which skill the words are for. It is never shown
+    # the memory, and it is not asked the skill's own later questions.
+    assert "clinic" not in json.dumps([hosted_router.choose_calls, hosted_router2.choose_calls])
+    assert hosted_router.split_calls == [] and hosted_router2.split_calls == []
     # Plain shape worked in code with 0 chat LLM calls even with private memory.
     assert "Added milk to Shopping List." in replies["h_plain"]
     assert ha_hosted.active_summaries("todo.shopping_list") == ["milk"]

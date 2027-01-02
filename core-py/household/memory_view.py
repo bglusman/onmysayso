@@ -64,6 +64,7 @@ class ConnectionHistory:
 
     def __init__(self, max_turns: int = MAX_HISTORY_TURNS) -> None:
         self._turns: deque[HistoryTurn] = deque(maxlen=max_turns)
+        self._kept_home = False
 
     def __len__(self) -> int:
         return len(self._turns)
@@ -96,6 +97,17 @@ class ConnectionHistory:
 
     def all_public(self) -> bool:
         return all(turn.public for turn in self._turns)
+
+    def has_off_record(self) -> bool:
+        return any(turn.no_store for turn in self._turns)
+
+    def has_kept_home(self) -> bool:
+        return self._kept_home
+
+    def keep_at_home(self) -> None:
+        """Something in this conversation was to be kept at home. It stays so for the whole conversation: also when that turn
+        failed or was cut short, and after it has left the window, since what is said and answered later may repeat it."""
+        self._kept_home = True
 
     def just_offered_books(self) -> bool:
         return bool(self._turns) and self._turns[-1].offered_books
@@ -281,6 +293,11 @@ class TurnMemoryView:
             yield
         finally:
             self._allow_private_reads, self._core_reads = prev
+
+    @property
+    def searches_away(self) -> bool:
+        """A search of this memory sends the words out of the house."""
+        return _is_remote(self._policy)
 
     def mark_private(self) -> None:
         """This turn turned out to hold private context after the view was built."""

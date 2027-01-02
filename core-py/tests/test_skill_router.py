@@ -377,7 +377,7 @@ def test_billing_error_latches_router_disabled(tmp_path: Path) -> None:
     assert len(llm_reqs) == 2
 
 
-def test_guest_and_private_turns_never_reach_hosted_router(tmp_path: Path) -> None:
+def test_guest_and_off_the_record_turns_never_reach_hosted_router(tmp_path: Path) -> None:
     # Guest account
     guest_client = FakeDecisionClient()
     _, guest_llm = _run_gateway_turns(
@@ -391,12 +391,11 @@ def test_guest_and_private_turns_never_reach_hosted_router(tmp_path: Path) -> No
     assert guest_client.calls == []
     assert len(guest_llm) == 1
 
-    # Private and off-the-record turns on the gateway
+    # Off-the-record turns on the gateway
     priv_client = FakeDecisionClient()
     _, priv_llm = _run_gateway_turns(
         tmp_path / "private",
         [
-            {"text": "roll a die", "privacy_hint": "private"},
             {"text": "roll a die", "privacy_hint": "off_the_record"},
         ],
         skills=_dice_registry(),
@@ -405,9 +404,9 @@ def test_guest_and_private_turns_never_reach_hosted_router(tmp_path: Path) -> No
         account="@alice:example.org",
     )
     assert priv_client.calls == []
-    assert len(priv_llm) == 2
+    assert len(priv_llm) == 1
 
-    # Personal adult device (holds READ_PRIVATE_MEMORY): follow-up turn whose context holds private content
+    # Personal adult device (holds READ_PRIVATE_MEMORY): follow-up turn after an off-the-record one
     ctx_client = FakeDecisionClient()
     local = FakeLLM()
     app, cfg = _make_app(
@@ -424,7 +423,7 @@ def test_guest_and_private_turns_never_reach_hosted_router(tmp_path: Path) -> No
             async with _WSSession(app) as s:
                 hello = await s.hello("hh-alice", "alice-secret-token")
                 assert isinstance(hello, dict) and hello["type"] == "hello.ok"
-                await s.send({"type": "turn.start", "turn_id": "cp-0", "input": "text", "text": "roll a die", "privacy_hint": "private"})
+                await s.send({"type": "turn.start", "turn_id": "cp-0", "input": "text", "text": "roll a die", "privacy_hint": "off_the_record"})
                 await s.until("reply.done")
                 await s.send({"type": "turn.start", "turn_id": "cp-1", "input": "text", "text": "roll a die"})
                 await s.until("reply.done")
@@ -642,7 +641,7 @@ def test_build_household_config_works_with_one_arg_brain_replacement(
         ("@alice:example.org", None, {"router": "off"}),  # router off
         ("@sam:example.org", None, {"router": "gemini-decision-2"}),  # child turn
         ("@gus:example.org", None, {"router": "gemini-decision-2"}),  # guest turn
-        ("@alice:example.org", "private", {"router": "gemini-decision-2"}),  # private turn
+        ("@alice:example.org", "off_the_record", {"router": "gemini-decision-2"}),  # off-the-record turn
     ],
 )
 def test_permitted_skill_is_offered_to_llm_and_runs_through_dispatch_skill(
@@ -2079,17 +2078,17 @@ def test_explicit_backend_missing_fails_startup_and_auto_selects_and_logs(
     assert any("decision router: off" in r.getMessage() for r in caplog.records)
 
 
-def test_local_backend_routes_private_guest_and_child_turns_without_calling_hosted(tmp_path: Path) -> None:
+def test_local_backend_routes_off_record_guest_and_child_turns_without_calling_hosted(tmp_path: Path) -> None:
     hosted = FakeDecisionClient(scores={"dice": 0.99, "none": 0.01})
     local = FakeDecisionClient(scores={"dice": 0.99, "none": 0.01})
     local_ep = {"url": "http://127.0.0.1:8001", "model": "qwen"}
 
-    # Adult normal turn uses hosted; private, guest, and child turns use local and NEVER call hosted.
+    # Adult normal turn uses hosted; off-the-record, guest, and child turns use local and NEVER call hosted.
     _run_gateway_turns(
         tmp_path / "both",
         [
             {"text": "roll a die"},
-            {"text": "roll a die", "privacy_hint": "private"},
+            {"text": "roll a die", "privacy_hint": "off_the_record"},
         ],
         skills=_dice_registry(),
         decision_client=hosted,
@@ -2115,11 +2114,11 @@ def test_local_backend_routes_private_guest_and_child_turns_without_calling_host
     assert hosted.calls == []
     assert len(local.calls) == 2
 
-    # When only hosted is configured (no local backend), private/guest/child turns never call hosted.
+    # When only hosted is configured (no local backend), off-the-record/guest/child turns never call hosted.
     hosted_only = FakeDecisionClient(scores={"dice": 0.99, "none": 0.01})
     _run_gateway_turns(
         tmp_path / "hosted_only",
-        [{"text": "roll a die", "privacy_hint": "private"}],
+        [{"text": "roll a die", "privacy_hint": "off_the_record"}],
         skills=_dice_registry(),
         decision_client=hosted_only,
         decisions_cfg={"router": "gemini-decision-2", "routes": []},

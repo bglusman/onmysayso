@@ -342,12 +342,20 @@ class LLMEndpoint:
 def endpoint_is_private_capable(endpoint: LLMEndpoint) -> bool:
     """Whether ``endpoint`` may receive private turns and private memories.
 
-    An explicit ``private_capable`` flag always wins. When omitted, reuse
-    ``onmysayso_client.settings.on_house_network`` on ``endpoint.base_url``
-    (rejecting trailing-dot single-label TLDs such as ``http://ai./v1``).
+    An explicit ``private_capable`` flag always wins. When omitted, the endpoint has to be at home.
     """
     if endpoint.private_capable is not None:
         return endpoint.private_capable
+    return endpoint_is_at_home(endpoint)
+
+
+def endpoint_is_at_home(endpoint: LLMEndpoint) -> bool:
+    """Whether the address of ``endpoint`` is on the house network. ``private_capable`` does not count here: it may be set
+    for a model that a company runs, which is not where words "kept at home" may go.
+
+    Reuses ``onmysayso_client.settings.on_house_network`` on ``endpoint.base_url`` (rejecting trailing-dot single-label
+    TLDs such as ``http://ai./v1``).
+    """
     base = endpoint.base_url
     try:
         host = (urlsplit(base).hostname or "").strip()

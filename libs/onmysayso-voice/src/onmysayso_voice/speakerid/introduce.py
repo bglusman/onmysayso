@@ -108,7 +108,8 @@ _CANCEL = re.compile(_OPEN + r"(?:(?:no|okay|ok)\W+)*(?:(?:i (?:want|would like|
                      r"|i(?:'ve|’ve| have)? changed my mind|i (?:don't|don’t|do not) want (?:to|this|that)(?: (?:do (?:this|that|it)|go on|continue))?(?: any ?more)?)" + _END, re.I)
 _WITHDRAWN = re.compile(r"(?:n't|n’t|\b(?:not|never|stop|quit|cannot|without))\b[^.!?]*\b(?:(?:learn|record|train|sav|keep|stor|us)(?:e|ing)?\b[^.!?]*\bmy voice|(?:learn|record)(?:ing)? me)\b"
                         r"|\b(?:delete|erase|forget) (?:my voice|me|(?:what|everything) (?:you|i)\b)", re.I)
-PRIVATE_WORDS = ("off the record", "private", "privately")  # they cover the core's own (``onmysayso_memory.memory.DEFAULT_PHRASES``)
+PRIVATE_WORDS = ("off the record", "private", "privately", "just for me", "keep this at home", "keep that at home",
+                 "keep it at home")  # they cover the core's own (``onmysayso_memory.memory.DEFAULT_PHRASES``)
 _SKIP = re.compile(r"\W*(skip|next|pass|next question|skip (it|that|this one))\W*", re.I)
 _BEFORE = (r"(?:.*[.!?]\s+)?\W*(?:(?:hi|hey|hello|ok|okay|so|now|and|please|librarian)\W+)*"
            r"(?:(?:can|could|will|would) you (?:please )?|(?:i|we)(?:'d|’d| would) like (?:you )?to |(?:i|we) want (?:you )?to |let me )?(?:please )?")

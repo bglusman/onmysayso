@@ -155,7 +155,7 @@ def test_hosted_question_judge_is_adult_normal_only(monkeypatch):
         assert not replace(decision, context_private=True).hosted_allowed, "earlier private content is in the prompt"
 
 
-def test_hosted_skill_router_is_adult_normal_only(monkeypatch):
+def test_hosted_skill_router_hears_only_an_adults_words_and_never_off_the_record(monkeypatch):
     from pathlib import Path
     from types import SimpleNamespace
 
@@ -238,12 +238,14 @@ def test_hosted_skill_router_is_adult_normal_only(monkeypatch):
         decision = decide_turn(ceiling=ceiling, user="Player", mode=mode, guest_hint=guest_hint)
         expected = ceiling == "adult" and mode == "normal" and not guest_hint
         assert decision.hosted_allowed == expected
+        # "Private" is from the household only: the words are still sent, to ask which skill they are for.
+        hears = ceiling == "adult" and mode != "off_the_record" and not guest_hint
 
         # Direct SkillRouter.choose gate
         spy = SpyDecision()
         router = SkillRouter(spy)
         router.choose("run sample", (skill,), decision=decision)
-        assert bool(spy.calls) is expected, (ceiling, mode, guest_hint)
+        assert bool(spy.calls) is hears, (ceiling, mode, guest_hint)
 
         # Direct SkillRouter.choose_option gate
         spy_opt = SpyDecision()
@@ -253,7 +255,7 @@ def test_hosted_skill_router_is_adult_normal_only(monkeypatch):
             instructions="Pick one.",
             decision=decision,
         )
-        assert bool(spy_opt.calls) is expected, (ceiling, mode, guest_hint, "choose_option")
+        assert bool(spy_opt.calls) is hears, (ceiling, mode, guest_hint, "choose_option")
 
         # run_routed_skill gate
         spy_routed = SpyDecision()
@@ -270,7 +272,7 @@ def test_hosted_skill_router_is_adult_normal_only(monkeypatch):
             on_tool=lambda _r: None,
             turn_log=DummyLog(),
         )
-        assert bool(spy_routed.calls) is expected, (ceiling, mode, guest_hint)
+        assert bool(spy_routed.calls) is hears, (ceiling, mode, guest_hint)
 
         # run_routed_skill second-stage choice gate
         spy_choice = SpyChoiceDecision()
@@ -286,9 +288,10 @@ def test_hosted_skill_router_is_adult_normal_only(monkeypatch):
             on_tool=lambda _r: None,
             turn_log=DummyLog(),
         )
-        assert len(spy_choice.calls) == (2 if expected else 0), (ceiling, mode, guest_hint, "choice")
+        # The skill's own later question is asked only when nothing private is in the turn.
+        assert len(spy_choice.calls) == (2 if expected else 1 if hears else 0), (ceiling, mode, guest_hint, "choice")
 
-        # Earlier private content in context must also block every path.
+        # Earlier private content in context: still the words only, and no later pick.
         priv_ctx = replace(decision, context_private=True)
         spy_ctx = SpyDecision()
         SkillRouter(spy_ctx).choose("run sample", (skill,), decision=priv_ctx)
@@ -322,15 +325,28 @@ def test_hosted_skill_router_is_adult_normal_only(monkeypatch):
             on_tool=lambda _r: None,
             turn_log=DummyLog(),
         )
-        assert spy_ctx.calls == [], (ceiling, mode, guest_hint, "context_private")
+        assert bool(spy_ctx.calls) is hears, (ceiling, mode, guest_hint, "context_private")
+        assert {c[1] for c in spy_ctx.calls} <= {'{"utterance": "run sample"}', '{"utterance": "pick option"}'}
+        spy_pick = SpyDecision()
+        SkillRouter(spy_pick).choose_option("pick option", {"opt_a": "Option A"}, instructions="Pick one.",
+                                            decision=priv_ctx, stage="pick")
+        assert spy_pick.calls == [], (ceiling, mode, guest_hint, "pick")
+
+        # A turn kept at home reaches no hosted model at any stage.
+        spy_kept = SpyDecision()
+        kept = replace(decision, kept_home=True)
+        SkillRouter(spy_kept).choose("run sample", (skill,), decision=kept)
+        SkillRouter(spy_kept).choose_option("pick option", {"opt_a": "Option A"}, instructions="Pick one.", decision=kept)
+        assert spy_kept.calls == [], (ceiling, mode, guest_hint, "kept_home")
 
         # Dual-backend SkillRouter: hosted is still called ONLY when expected; non-hosted turns use local_client only.
         dual_hosted, dual_local = SpyDecision(), SpyDecision()
         SkillRouter(dual_hosted, local_client=dual_local).choose("run sample", (skill,), decision=decision)
-        assert bool(dual_hosted.calls) is expected
-        assert bool(dual_local.calls) is (not expected)
+        assert bool(dual_hosted.calls) is hears
+        assert bool(dual_local.calls) is (not hears)
         dual_hosted2, dual_local2 = SpyDecision(), SpyDecision()
-        SkillRouter(dual_hosted2, local_client=dual_local2).choose("run sample", (skill,), decision=priv_ctx)
+        SkillRouter(dual_hosted2, local_client=dual_local2).choose_option(
+            "pick option", {"opt_a": "Option A"}, instructions="Pick one.", decision=priv_ctx, stage="pick")
         assert dual_hosted2.calls == [] and len(dual_local2.calls) == 1
 
 

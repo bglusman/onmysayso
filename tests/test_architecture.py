@@ -1602,17 +1602,18 @@ def test_decision_question_judge_is_behind_turn_hosted_gate():
     assert not _hosted_judge_unguarded(source)
     assert not _hosted_judge_unguarded("if decision.hosted_allowed:\n decision_judge.judge()")
     for seed in ("decision_judge.judge()", "if decision.hosted_allowed:\n pass\nelse:\n decision_judge.judge()",
-                 "if decision.hosted_allowed or other:\n decision_judge.judge()"):
+                 "if decision.hosted_allowed or other:\n decision_judge.judge()",
+                 "if decision.decision_model_may_hear or other:\n decision_judge.judge()"):
         assert _hosted_judge_unguarded(seed)
 
 
 def _is_hosted_gate_test(test: ast.expr) -> bool:
     s = ast.unparse(test)
-    if s == "not decision.hosted_allowed":
+    if s == "not decision.decision_model_may_hear":
         return True
     if isinstance(test, ast.BoolOp) and isinstance(test.op, ast.And) and len(test.values) == 2:
         terms = {ast.unparse(v) for v in test.values}
-        return "not decision.hosted_allowed" in terms and bool(
+        return "not decision.decision_model_may_hear" in terms and bool(
             terms & {"self.local_client is None", "router.local_client is None"}
         )
     return False
@@ -1631,7 +1632,7 @@ def _is_call_hosted_guard(stmt: ast.stmt) -> bool:
         isinstance(t, ast.BoolOp)
         and isinstance(t.op, ast.And)
         and len(t.values) == 2
-        and {ast.unparse(v) for v in t.values} == {"is_hosted", "not decision.hosted_allowed"}
+        and {ast.unparse(v) for v in t.values} == {"is_hosted", "not decision.decision_model_may_hear"}
         for t in terms
     )
 
@@ -1643,7 +1644,7 @@ def _is_backend_hosted_guard(fn: ast.FunctionDef) -> bool:
         if isinstance(stmt, ast.If)
         and isinstance(stmt.test, ast.BoolOp)
         and isinstance(stmt.test.op, ast.And)
-        and any(ast.unparse(v) == "decision.hosted_allowed" for v in stmt.test.values)
+        and any(ast.unparse(v) == "decision.decision_model_may_hear" for v in stmt.test.values)
         and any(ast.unparse(v) == "self.client is not None" for v in stmt.test.values)
         and any(isinstance(s, ast.Return) and "self.client" in ast.unparse(s) for s in stmt.body)
     ]
@@ -1659,8 +1660,19 @@ def _is_backend_hosted_guard(fn: ast.FunctionDef) -> bool:
     )
 
 
+def _is_backend_pick_guard(fn: ast.FunctionDef) -> bool:
+    """A later pick returns the local client before the hosted one can be reached."""
+    for stmt in fn.body:
+        if isinstance(stmt, ast.If):
+            if ast.unparse(stmt.test) == "stage == 'pick' and (not decision.decision_model_may_pick)":
+                return all(isinstance(s, ast.Return) and "self.client" not in ast.unparse(s) for s in stmt.body)
+            if "self.client" in ast.unparse(stmt):
+                return False
+    return False
+
+
 def _early_return_hosted_gate(fn: ast.FunctionDef, *target_calls: str) -> bool:
-    """True if ``fn`` returns ``None`` when ``not decision.hosted_allowed`` (with no local backend) before ``target_calls``."""
+    """True if ``fn`` returns ``None`` when ``not decision.decision_model_may_hear`` (with no local backend) before ``target_calls``."""
     gate_line: int | None = None
     for stmt in fn.body:
         if isinstance(stmt, ast.If) and stmt.body and all(
@@ -1696,10 +1708,12 @@ def _skill_router_choose_violations(source: str) -> list[str]:
         allowed_choose = {id(node) for node in choose_nodes}
         guard_lines = [stmt.lineno for stmt in call_fn.body if _is_call_hosted_guard(stmt)]
         if not guard_lines or (choose_nodes and not all(n.lineno > guard_lines[0] for n in choose_nodes)):
-            problems.append("_call_with_timeout lacks decision.hosted_allowed guard before calling backend.choose")
+            problems.append("_call_with_timeout lacks decision.decision_model_may_hear guard before calling backend.choose")
     backend_fn = funcs.get("_backend_for")
     if backend_fn is None or not _is_backend_hosted_guard(backend_fn):
-        problems.append("SkillRouter._backend_for lacks decision.hosted_allowed gate for self.client")
+        problems.append("SkillRouter._backend_for lacks decision.decision_model_may_hear gate for self.client")
+    if backend_fn is None or not _is_backend_pick_guard(backend_fn):
+        problems.append("SkillRouter._backend_for lacks the stricter gate for a skill's later picks")
     for node in ast.walk(tree):
         if (
             isinstance(node, ast.Call)
@@ -1788,7 +1802,7 @@ def test_skill_router_choose_is_behind_turn_hosted_gate(tmp_path: Path):
     assert _skill_router_choose_violations(source) == []
 
     # Seed 1: ungated self._call_with_timeout inserted above the gate in SkillRouter.choose while self.choose_option stays gated.
-    choose_anchor = "if not permitted or is_compound(text) or (not decision.hosted_allowed and self.local_client is None):"
+    choose_anchor = "if not permitted or is_compound(text) or (not decision.decision_model_may_hear and self.local_client is None):"
     assert choose_anchor in source
     seed_choose_ungated = source.replace(
         choose_anchor,
@@ -1801,7 +1815,7 @@ def test_skill_router_choose_is_behind_turn_hosted_gate(tmp_path: Path):
     )
 
     # Seed 2: remove the gate in SkillRouter.choose_option ONLY (SkillRouter.choose remains gated).
-    opt_anchor = "if not options or (not decision.hosted_allowed and self.local_client is None):"
+    opt_anchor = "if not options or (not decision.decision_model_may_hear and self.local_client is None):"
     assert opt_anchor in source
     seed_opt_ungated = source.replace(opt_anchor, "if not options:", 1)
     assert _skill_router_choose_violations(seed_opt_ungated) == [
@@ -1809,7 +1823,7 @@ def test_skill_router_choose_is_behind_turn_hosted_gate(tmp_path: Path):
     ]
 
     # Seed 3: run_routed_skill calls router.choose_option before the gate while router.choose stays gated.
-    run_anchor = "    if not decision.hosted_allowed and router.local_client is None:\n        return None"
+    run_anchor = "    if not decision.decision_model_may_hear and router.local_client is None:\n        return None"
     assert run_anchor in source
     seed_run_opt_ungated = source.replace(
         run_anchor,
@@ -1822,7 +1836,7 @@ def test_skill_router_choose_is_behind_turn_hosted_gate(tmp_path: Path):
 
     # Seed 4: remove run_routed_skill's top gate completely.
     seed_run_ungated = source.replace(
-        "if not decision.hosted_allowed and router.local_client is None:\n        return None", "if False:\n        return None", 1
+        "if not decision.decision_model_may_hear and router.local_client is None:\n        return None", "if False:\n        return None", 1
     )
     assert any(
         "run_routed_skill lacks hosted_allowed early-return gate before router.choose" in msg
@@ -1859,63 +1873,68 @@ def test_skill_router_choose_is_behind_turn_hosted_gate(tmp_path: Path):
     )
 
     # Seed 8: remove hosted_allowed guard in _backend_for.
-    seed_backend = source.replace("if decision.hosted_allowed and self.client is not None and not self.disabled:",
+    seed_backend = source.replace("if decision.decision_model_may_hear and self.client is not None and not self.disabled:",
                                   "if self.client is not None and not self.disabled:", 1)
     assert any("_backend_for" in msg for msg in _skill_router_choose_violations(seed_backend))
 
+    seed_pick = source.replace('if stage == "pick" and not decision.decision_model_may_pick:',
+                               'if stage == "pick" and not decision.decision_model_may_pick and False:', 1)
+    assert seed_pick != source
+    assert any("later picks" in msg for msg in _skill_router_choose_violations(seed_pick))
+
     # Seed 9: "or True" and "and False" mutants on every hosted gate.
     seed_backend_or_true = source.replace(
-        "if decision.hosted_allowed and self.client is not None and not self.disabled:",
-        "if (decision.hosted_allowed or True) and self.client is not None and not self.disabled:",
+        "if decision.decision_model_may_hear and self.client is not None and not self.disabled:",
+        "if (decision.decision_model_may_hear or True) and self.client is not None and not self.disabled:",
         1,
     )
     assert any("_backend_for" in msg for msg in _skill_router_choose_violations(seed_backend_or_true))
 
     seed_call_and_false = source.replace(
-        "if backend is None or (is_hosted and not decision.hosted_allowed):",
-        "if backend is None or (is_hosted and not decision.hosted_allowed and False):",
+        "if backend is None or (is_hosted and not decision.decision_model_may_hear):",
+        "if backend is None or (is_hosted and not decision.decision_model_may_hear and False):",
         1,
     )
     assert any("_call_with_timeout" in msg for msg in _skill_router_choose_violations(seed_call_and_false))
 
     seed_call_or_true = source.replace(
-        "if backend is None or (is_hosted and not decision.hosted_allowed):",
-        "if backend is None or (is_hosted and not (decision.hosted_allowed or True)):",
+        "if backend is None or (is_hosted and not decision.decision_model_may_hear):",
+        "if backend is None or (is_hosted and not (decision.decision_model_may_hear or True)):",
         1,
     )
     assert any("_call_with_timeout" in msg for msg in _skill_router_choose_violations(seed_call_or_true))
 
     seed_run_and_false = source.replace(
-        "if not decision.hosted_allowed and router.local_client is None:\n        return None",
-        "if not decision.hosted_allowed and False:\n        return None",
+        "if not decision.decision_model_may_hear and router.local_client is None:\n        return None",
+        "if not decision.decision_model_may_hear and False:\n        return None",
         1,
     )
     assert any("run_routed_skill" in msg for msg in _skill_router_choose_violations(seed_run_and_false))
 
     seed_choose_and_false = source.replace(
         choose_anchor,
-        "if not permitted or is_compound(text) or (not decision.hosted_allowed and self.local_client is None and False):",
+        "if not permitted or is_compound(text) or (not decision.decision_model_may_hear and self.local_client is None and False):",
         1,
     )
     assert any("SkillRouter.choose" in msg for msg in _skill_router_choose_violations(seed_choose_and_false))
 
     seed_choose_or_true = source.replace(
         choose_anchor,
-        "if not permitted or is_compound(text) or (not decision.hosted_allowed and (self.local_client is None or True)):",
+        "if not permitted or is_compound(text) or (not decision.decision_model_may_hear and (self.local_client is None or True)):",
         1,
     )
     assert any("SkillRouter.choose" in msg for msg in _skill_router_choose_violations(seed_choose_or_true))
 
     seed_opt_and_false = source.replace(
         opt_anchor,
-        "if not options or (not decision.hosted_allowed and self.local_client is None and False):",
+        "if not options or (not decision.decision_model_may_hear and self.local_client is None and False):",
         1,
     )
     assert any("SkillRouter.choose_option" in msg for msg in _skill_router_choose_violations(seed_opt_and_false))
 
     seed_opt_or_true = source.replace(
         opt_anchor,
-        "if not options or (not decision.hosted_allowed and (self.local_client is None or True)):",
+        "if not options or (not decision.decision_model_may_hear and (self.local_client is None or True)):",
         1,
     )
     assert any("SkillRouter.choose_option" in msg for msg in _skill_router_choose_violations(seed_opt_or_true))
