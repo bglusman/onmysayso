@@ -1154,7 +1154,7 @@ class HouseholdAgent(Agent):
                     yield "Okay, I won't do that."
                     return
                 else:
-                    same_request = (decision.lowered and not decision.private_turn
+                    same_request = (not offer_before.asked_between_two and decision.lowered and not decision.private_turn
                                     and getattr(self.assistant, "turn_source", None) == "followup"
                                     and (voice is None or not (voice.nearest or "").strip() or voice.how == "session"))
                     on_tool(True)
@@ -4018,7 +4018,8 @@ class HouseholdBrain:
             state.asked_to_change = history_key, turn_mcp.asked
         if assistant.pending_offer is not None:
             reason, tool, call, question = assistant.pending_offer
-            state.pending_offer = ConfirmOffer(reason, tool, call, question, confirm_key, time.monotonic() + ANSWER_S, decision)
+            state.pending_offer = ConfirmOffer(reason, tool, call, question, confirm_key, time.monotonic() + ANSWER_S, decision,
+                                               asked_between_two=voice is not None and voice.why == "between_two")
         if turn_log.route.get("via") == "unsure_wake" and reply_text == UNSURE_WAKE_QUESTION and history_key is not None:
             state.asked_if_for_me = (history_key, text, time.monotonic() + OPEN_FORM_TTL_S)
         completed = HistoryTurn(
