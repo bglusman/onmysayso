@@ -9,7 +9,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from household.gateway import DemotionLedger
 from household.llm import CancelHandle
-from household.memory_view import ConnectionHistory, memory_for_turn
+from household.memory_view import ConnectionHistory, HistoryTurn, memory_for_turn
 from household.timers import DeviceTimers, PersistentTimerScheduler
 
 
@@ -89,6 +89,29 @@ def test_teen_can_read_only_own_personal_history(tmp_path: Path):
                                no_store=False, guest=False, private_reader="Tess")
         assert any(e.text == "tess secret" for e in view.search("secret", Viewer("Tess", local=True)))
         assert not view.search("secret", Viewer("Other", local=True))
+        # Whatever a model_route rule answers, an assumed voice does not read them.
+        unsure = memory_for_turn(policy, ConnectionHistory(), unsure_whose=True, session_id="s", access=_teen_access(),
+                                 no_store=False, guest=False, private_reader="Tess")
+        assert not unsure.search("secret", Viewer("Tess", local=True))
+    finally:
+        policy.close()
+        policy._worker.join(timeout=2)
+        store.db.close()
+
+
+def test_the_core_still_knows_that_it_asked_an_assumed_voice_something(tmp_path: Path):
+    store = LogMemory(tmp_path / "memory.sqlite")
+    policy = MemoryPolicy(store)
+    try:
+        history = ConnectionHistory()
+        history.add(HistoryTurn("plan my day", "Shall I go on?", said_by="Tess", visibility="person", no_store=False, guest=False))
+        view = memory_for_turn(policy, history, unsure_whose=True, session_id="s", access=_teen_access(),
+                               no_store=False, guest=False, private_reader="Tess")
+        tess = Viewer("Tess", local=True)
+        assert view.recent(tess) == []
+        with view.allow_core_private():
+            assert view.recent(tess)[-1].text == "Shall I go on?"
+        assert view.recent(tess) == []
     finally:
         policy.close()
         policy._worker.join(timeout=2)

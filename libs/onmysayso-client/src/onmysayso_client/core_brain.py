@@ -205,6 +205,7 @@ class _CoreClient:
         self._version = version if version is not None else read_version()
         self._stt_host = stt_host.strip() if isinstance(stt_host, str) and stt_host.strip() else None
         self._on_stt_hints = on_stt_hints
+        self.english_replies = True  # the core's answer language, from hello.ok
         self.stt_names: tuple[str, ...] = ()
         self.stt_terms: tuple[str, ...] = ()
         self._satellite_kind = satellite_kind
@@ -382,6 +383,7 @@ class _CoreClient:
                 f for f in features
                 if f in ("router_hosted", "router_local", "router_timers", "router_off", "router_none")
             )
+            self.english_replies = data.get("english_replies") is not False
             raw_names, raw_terms = data.get("stt_names"), data.get("stt_terms")
             self.stt_names = tuple(x for x in raw_names if isinstance(x, str)) if isinstance(raw_names, list) else ()
             self.stt_terms = tuple(x for x in raw_terms if isinstance(x, str)) if isinstance(raw_terms, list) else ()
@@ -1075,6 +1077,7 @@ class CoreBrain:
         self._version = version if version is not None else read_version()
         self._stt_host = stt_host.strip() if isinstance(stt_host, str) and stt_host.strip() else None
         self._on_stt_hints = on_stt_hints
+        self.english_replies = True  # the core's answer language, from hello.ok
         self.stt_names: tuple[str, ...] = ()
         self.stt_terms: tuple[str, ...] = ()
         self._satellite_kind = satellite_kind
@@ -1264,6 +1267,7 @@ class CoreBrain:
                 self.voice_newcomers_can_manage = client.voice_newcomers_can_manage
                 self.router_features = client.router_features
                 self.core_version = client.core_version
+                self.english_replies = client.english_replies
                 self.stt_names = client.stt_names
                 self.stt_terms = client.stt_terms
 
