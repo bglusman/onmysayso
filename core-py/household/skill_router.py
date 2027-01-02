@@ -1,6 +1,7 @@
 """Decision-model skill routing stage (``OpenCodeGo.choose`` on ``gemini-decision-2``).
 
-Offers the turn's permitted skills plus ``"none"`` to the fixed decision model when ``decision.hosted_allowed`` is true.
+Offers the turn's permitted skills plus ``"none"`` to the hosted decision model when ``decision.decision_model_may_hear``
+is true (its later picks need ``decision_model_may_pick``), else to the local one if configured.
 Only claims the turn when exactly one permitted skill wins with confidence, the utterance is not compound, and the
 skill's own deterministic argument reader accounts for the whole request. Errors and timeouts always fall through; no
 language model is ever substituted for the router.
@@ -214,9 +215,12 @@ class SkillRouter:
                 self._consecutive_failures = 0
                 self._backoff_until = 0.0
 
-    def _backend_for(self, decision: TurnDecision) -> tuple[Any, bool]:
-        """Return ``(client, is_hosted)`` permitted for ``decision``; hosted is never returned unless ``hosted_allowed``."""
-        if decision.hosted_allowed and self.client is not None and not self.disabled:
+    def _backend_for(self, decision: TurnDecision, stage: Literal["route", "pick", "addressed"] = "route") -> tuple[Any, bool]:
+        """Return ``(client, is_hosted)`` permitted for ``decision`` at this stage; hosted is never returned unless
+        ``decision_model_may_hear``, and for a skill's later picks unless ``decision_model_may_pick``."""
+        if stage == "pick" and not decision.decision_model_may_pick:
+            return self.local_client, False
+        if decision.decision_model_may_hear and self.client is not None and not self.disabled:
             return self.client, True
         if self.local_client is not None:
             return self.local_client, False
@@ -271,8 +275,8 @@ class SkillRouter:
         decision: TurnDecision, cancel: CancelHandle | None = None,
         remaining_s: float | None = None, stage: Literal["route", "pick"] = "route",
     ) -> tuple[Any, bool]:
-        backend, is_hosted = self._backend_for(decision)
-        if backend is None or (is_hosted and not decision.hosted_allowed):
+        backend, is_hosted = self._backend_for(decision, stage)
+        if backend is None or (is_hosted and not decision.decision_model_may_hear):
             return None, False
         return self._run_call(lambda: backend.choose(ROUTER_MODEL, state, instructions, options)[0],
                               is_hosted=is_hosted, cancel=cancel, remaining_s=remaining_s, stage=stage)
@@ -316,7 +320,7 @@ class SkillRouter:
     ) -> str | None:
         """Return the single option key chosen with confidence (never ``"none"``), or ``None`` to fall through."""
         self._route_state.responded = False
-        if not options or (not decision.hosted_allowed and self.local_client is None):
+        if not options or (not decision.decision_model_may_hear and self.local_client is None):
             return None
         if (self.disabled or self.client is None) and self.local_client is None:
             return None
@@ -359,14 +363,14 @@ class SkillRouter:
         stage: Literal["route", "pick"] = "pick",
     ) -> Mapping[str, str | None] | None:
         """Answer all open choice items in ONE backend ``choose_many`` request, or ``None`` if unavailable."""
-        if not prompts or (not decision.hosted_allowed and self.local_client is None):
+        if not prompts or (not decision.decision_model_may_pick and self.local_client is None):
             return None
         if (self.disabled or self.client is None) and self.local_client is None:
             return None
         if self._in_backoff(stage=stage) or (cancel is not None and cancel.is_set()):
             return None
-        backend, is_hosted = self._backend_for(decision)
-        if backend is None or (is_hosted and not decision.hosted_allowed) or not hasattr(backend, "choose_many"):
+        backend, is_hosted = self._backend_for(decision, stage)
+        if backend is None or (is_hosted and not decision.decision_model_may_pick) or not hasattr(backend, "choose_many"):
             return None
         state_payload = {k: (v[:500] if isinstance(v, str) else v) for k, v in state.items()}
         state_json = json.dumps(state_payload, ensure_ascii=False)
@@ -398,19 +402,21 @@ class SkillRouter:
 
     def addressed_is_binary(self, decision: TurnDecision) -> bool:
         """True when the backend permitted for ``decision`` only answers 0/1 booleans, not real probabilities."""
-        backend, _ = self._backend_for(decision)
+        backend, _ = self._backend_for(decision, "addressed")
         return bool(getattr(backend, "binary_noul", False))
 
     def addressed(self, text: str, *, turn_source: str, previous_reply: str | None = None,
                   decision: TurnDecision, cancel: CancelHandle | None = None, remaining_s: float | None = None) -> float | None:
         """Return ``P(addressed to assistant)`` in ``0..1`` via ``systemone`` (noul), or ``None`` to answer as today."""
-        if (not decision.hosted_allowed and self.local_client is None) or ((self.disabled or self.client is None) and self.local_client is None):
+        if (not decision.decision_model_may_hear and self.local_client is None) or ((self.disabled or self.client is None) and self.local_client is None):
             return None
         if self._in_backoff(stage="addressed") or (cancel is not None and cancel.is_set()):
             return None
-        backend, is_hosted = self._backend_for(decision)
-        if backend is None or (is_hosted and not decision.hosted_allowed) or not hasattr(backend, "systemone"):
+        backend, is_hosted = self._backend_for(decision, "addressed")
+        if backend is None or (is_hosted and not decision.decision_model_may_hear) or not hasattr(backend, "systemone"):
             return None
+        if is_hosted and not decision.hosted_allowed:
+            previous_reply = None  # the words only: an earlier reply may hold what is private
         state = json.dumps({"utterance": text[:500], "source": turn_source, **({"previous_reply": previous_reply[:300]} if previous_reply else {})}, ensure_ascii=False)
         ans, ok = self._run_call(lambda: backend.systemone(ROUTER_MODEL, state, {"addressed": ADDRESSED_INSTRUCTIONS})[0],
                                  is_hosted=is_hosted, cancel=cancel, remaining_s=remaining_s, stage="addressed")
@@ -433,7 +439,7 @@ class SkillRouter:
         remaining_s: float | None = None,
     ) -> Skill | None:
         """Return the single permitted skill chosen with confidence, or ``None`` to fall through."""
-        if not permitted or is_compound(text) or (not decision.hosted_allowed and self.local_client is None):
+        if not permitted or is_compound(text) or (not decision.decision_model_may_hear and self.local_client is None):
             return None
         by_name = {skill.name: skill for skill in permitted}
         options = {skill.name: skill.choice_text() for skill in permitted}
@@ -459,7 +465,7 @@ class SkillRouter:
         remaining_s: float | None = None,
     ) -> Skill | ClashGroup | None:
         """Return one permitted skill or clash group in a single call, or ``None`` to fall through."""
-        if not permitted or is_compound(text) or (not decision.hosted_allowed and self.local_client is None):
+        if not permitted or is_compound(text) or (not decision.decision_model_may_hear and self.local_client is None):
             return None
         by_name = {skill.name: skill for skill in permitted}
         options = {skill.name: skill.choice_text() for skill in permitted}
@@ -495,7 +501,7 @@ class SkillRouter:
         remaining_s: float | None = None,
     ) -> bool:
         """True when ``choose`` would issue a decision-model call right now (pure check, no call made)."""
-        if not permitted or is_compound(text) or (not decision.hosted_allowed and self.local_client is None):
+        if not permitted or is_compound(text) or (not decision.decision_model_may_hear and self.local_client is None):
             return False
         if (self.disabled or self.client is None) and self.local_client is None:
             return False
@@ -504,7 +510,7 @@ class SkillRouter:
         if NONE_OPTION in {s.name for s in permitted}:
             return False
         backend, is_hosted = self._backend_for(decision)
-        if backend is None or (is_hosted and not decision.hosted_allowed):
+        if backend is None or (is_hosted and not decision.decision_model_may_hear):
             return False
         if remaining_s is not None and math.isfinite(remaining_s) and min(self.timeout_s, max(0.0, remaining_s * self.deadline_fraction)) <= 0.0:
             return False
@@ -575,7 +581,7 @@ class PendingRoute:
         decision: TurnDecision,
         remaining_s: float | None,
     ) -> Skill | ClashGroup | None:
-        if not decision.hosted_allowed and router.local_client is None:
+        if not decision.decision_model_may_hear and router.local_client is None:
             return None
         if groups := build_clash_groups(permitted):
             return router.choose_route(
@@ -621,7 +627,7 @@ def _note_handon_reason(turn_log: Any, reason: str) -> None:
 
 
 class _BoundMultiChoice:
-    """Per-turn ``MultiChoiceClient`` adapter enforcing ``decision.hosted_allowed``, cancel, and budget."""
+    """Per-turn ``MultiChoiceClient`` adapter enforcing the turn's hosted limits, cancel, and budget."""
 
     def __init__(
         self,
@@ -814,7 +820,7 @@ def _execute_form_skill(
         and not open_only
         and router is not None
         and not router.in_backoff(stage="pick")
-        and ((decision.hosted_allowed and router.client is not None and not router.disabled) or router.local_client is not None)
+        and ((decision.decision_model_may_pick and router.client is not None and not router.disabled) or router.local_client is not None)
     ):
         decision_client = _BoundMultiChoice(router, decision=decision, cancel=cancel, remaining_s=remaining_s, turn_log=turn_log)
     elif allow_decision and not open_only and router is not None and router.in_backoff(stage="pick"):
@@ -1120,7 +1126,7 @@ def _pick_choice_args(
     decision: TurnDecision, cancel: CancelHandle, remaining_s: float | None, turn_log: Any,
     still_valid: Callable[[], bool],
 ) -> Mapping[str, Any] | None:
-    if router is None or (not decision.hosted_allowed and router.local_client is None):
+    if router is None or (not decision.decision_model_may_hear and router.local_client is None):
         return None
     if cancel.is_set() or not still_valid():
         return None
@@ -1357,7 +1363,7 @@ def run_routed_skill(
         router is not None
         and not router.disabled
         and not in_route_backoff
-        and (decision.hosted_allowed or router.local_client is not None)
+        and (decision.decision_model_may_hear or router.local_client is not None)
         and not compound
     )
     if has_forms:  # what code understands to the last word needs no model: at once, and also without one
@@ -1387,7 +1393,7 @@ def run_routed_skill(
         _note_handon_reason(turn_log, ROUTER_BACKOFF_REASON)
     if router is None:
         return None
-    if not decision.hosted_allowed and router.local_client is None:
+    if not decision.decision_model_may_hear and router.local_client is None:
         return None
     groups = build_clash_groups(permitted)
     started = time.perf_counter()

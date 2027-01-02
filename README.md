@@ -207,6 +207,18 @@ The repository uses Python 3.12 (`>=3.12,<3.13`) and `uv` pinned to `0.14.0` (`s
 
 ## Privacy facts before you speak to it
 
+### Just for me, off the record, keep it at home
+
+"Private" can mean private from the others at home or from the companies that run models. These are three separate things:
+
+| Term | You say | What it controls |
+|---|---|---|
+| **Just for me** ("private" means this) | "just for me", "keep this private" | Who in the household may hear it. It says nothing about hosted models. |
+| **Off the record** | "off the record" | Whether anything is saved. It is also just for you. |
+| **Keep it at home** | "keep this at home" | Whether any hosted model may see the words. It is also just for you. |
+
+"Keep this at home" works only with both a local decision model (`decisions.local`) and a local chat model (a private-capable `llm`); without them it answers that it cannot, and asks no model. It works in `core-py` only, not in the older programs below, and what is said through it is still turned into text by your `[stt]` server. Planned: saying what "private" means the first time, setup telling you when "keep this at home" is not available, and standing rules for a person, a device or a subject such as health.
+
 - **What is recorded and logged**:
   - **Raw audio recording** (`ONMYSAYSO_RAW_AUDIO_DIR` + `ONMYSAYSO_RAW_AUDIO_ACCOUNT`, or `[recording]` in satellite config) is **off by default**. When enabled, it saves WAV files and `events.jsonl` locally for 7 days. Setting the account to `*` records **everyone in the room or call, including children and guests**. **Saying "private" or "off the record" does not stop raw audio recording**—leave the call or turn recording off first.
   - **Core debug request log** (`"debug": {"save_requests": true}` in `household.json`) is **off by default**. When on, it writes exact model prompts and raw replies to `<state_dir>/request-log/requests-YYYY-MM-DD.jsonl` (mode `0600`) for `keep_days` (default 7). **"Private" turns are written too, marked as private.** Guest and off-the-record turns are excluded (unless `"save_everyone": true`, which still never saves off-the-record turns). Asking the assistant to `"forget that"` hides items from memory queries, **not** from `request-log` files.
@@ -218,7 +230,7 @@ The repository uses Python 3.12 (`>=3.12,<3.13`) and `uv` pinned to `0.14.0` (`s
 - **What goes to a hosted model. Read this one first:**
   - **The main `llm` setting is where most turns go.** If it points at a hosted service, what everyone says goes there, including children, guests, voices it does not recognize, and private or off-the-record turns. Off the record means it is not saved here; it does not keep it in the house. To keep speech in the house, point `llm` at a model on your own network.
   - The optional `hosted` model (used when `hosted.prefer = true`) receives only a recognized adult's normal turns.
-  - **The decision router is on by default** (`decisions.router = "auto"`). With an OpenCode key set, a recognized adult's normal requests also go to a hosted decision model (Gemini Decision), with the names of the lights it may pick from, and, when the core checks whether they were speaking to it (`decisions.addressed`, `"log"` by default), with the start of the assistant's previous reply (up to 300 characters). Private, guest and children's requests go only to `decisions.local`, if you set one. Set `decisions.router` to `"local"` to keep everything off the hosted one.
+  - **The decision router is on by default** (`decisions.router = "auto"`). With an OpenCode key set, a recognized adult's normal requests also go to a hosted decision model (Gemini Decision), with the names of the lights it may pick from, and, when the core checks whether they were speaking to it (`decisions.addressed`, `"log"` by default), with the start of the assistant's previous reply (up to 300 characters). "Just for me" does not stop this: such a request, and one made while something private from the household is in the conversation, goes there too, to ask only whether it was meant for the assistant and which skill it is for: the words of that request, never the memories and never an earlier reply. The later questions inside a skill do not. Guest and children's requests, requests off the record and ones kept at home, and what follows one kept at home in the same conversation, go only to `decisions.local`, if you set one. Set `decisions.router` to `"local"` to keep everything off the hosted one.
   - `questions_judge` set to `gemini-decision-2` (default `local`) also sends game text to the hosted decision model.
   - `core-py` treats `[llm]` as private-capable **only** when `llm.url` is on the house network (loopback, private IP, `.local`, single-label name) or `"private_capable": true` is set. Otherwise private memories are withheld and private turns speak a warning.
   - Configured `people.<name>.style` instructions, non-private `web_search`/`fetch_url` queries, and MCP tool outputs on hosted turns are sent to the active model; keep private facts out of `style`.
@@ -226,8 +238,8 @@ The repository uses Python 3.12 (`>=3.12,<3.13`) and `uv` pinned to `0.14.0` (`s
 - **How to turn recording, logging, and hosted calls off**:
   - **Turn off raw audio recording**: Unset `ONMYSAYSO_RAW_AUDIO_DIR`, `ONMYSAYSO_RAW_AUDIO_ACCOUNT`, and `ONMYSAYSO_DEBUG_AUDIO`, and remove `[recording]` (or set `enabled = false`).
   - **Turn off core request logging**: Omit `"debug"` or set `"save_requests": false` in `household.json`.
-  - **Keep speech off hosted models**: point `llm` at a model on your own network, leave `hosted` out, set `decisions.router` to `"local"` or `"off"`, and keep `questions_judge` `"local"`. Saying `"private"` or `"off the record"` does not change which `llm` answers.
-  - **Private words are English.** The core recognises "private" and "off the record" (and "keep this private", "privately") **in English only**, and has no setting for other words. Said in another language, the turn is an ordinary one: it is remembered and sent like any other. For a microphone where that matters, set `"default_mode": "private"` (or `"off_the_record"`) on its device in `household.json`.
+  - **Keep speech off hosted models**: point `llm` at a model on your own network, leave `hosted` out, set `decisions.router` to `"local"` or `"off"`, and keep `questions_judge` `"local"`. Saying `"private"` or `"off the record"` does not change which `llm` answers; `"keep this at home"` is refused unless the model that would answer is at home.
+  - **Private words are English.** The core recognises "private", "just for me", "off the record" and "keep this at home" (and "keep this private", "privately", "keep that at home") **in English only**, and has no setting for other words. Said in another language, the turn is an ordinary one: it is remembered and sent like any other. For a microphone where that matters, set `"default_mode": "private"` (or `"off_the_record"`) on its device in `household.json`.
 
 ## Reporting a problem safely
 

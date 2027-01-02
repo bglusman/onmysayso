@@ -251,11 +251,13 @@ def test_startup_logs_when_addressed_cannot_work(tmp_path: Path, caplog: pytest.
 def test_skill_router_addressed_hosted_gate_matrix() -> None:
     for ceiling, mode, guest_hint in itertools.product(("adult", "child", "guest", "household", "teen"), MODES, (False, True)):
         decision = decide_turn(ceiling=ceiling, user="Alice", mode=mode, guest_hint=guest_hint)
-        expected = ceiling == "adult" and mode == "normal" and not guest_hint
+        expected = ceiling == "adult" and mode != "off_the_record" and not guest_hint  # "private" is from the household only
         hosted = FakeNoulClient(0.2)
         router = SkillRouter(hosted)
         res = router.addressed("pass the salt", turn_source="followup", previous_reply="Done.", decision=decision)
         assert bool(hosted.calls) is expected, (ceiling, mode, guest_hint)
+        if expected:  # an earlier reply goes along with a normal turn only
+            assert ("previous_reply" in hosted.calls[-1][1]) is (mode == "normal")
         assert res == (0.2 if expected else None)
         # Dual backend: non-hosted turns use local_client only.
         h2, l2 = FakeNoulClient(0.1), FakeNoulClient(0.8)
@@ -1086,11 +1088,11 @@ def test_parallel_skips_unwanted_route_calls(tmp_path: Path) -> None:
         assert await _say(b2, d2, k2, "pass the salt", turn_id="u2", turn_source="followup") == []
         assert c2.addr_calls and c2.route_calls == []
 
-        # Hosted not allowed (private turn with no local backend): neither hosted addressed nor hosted route called.
+        # Hosted not allowed (off the record with no local backend): neither hosted addressed nor hosted route called.
         c3 = _SyncDecisionClient(addr_score=0.05)
         b3, llm3, d3, k3 = _make_parallel_brain(tmp_path / "priv", c3, reg, addressed_run="parallel")
         await _identify(b3, d3, k3)
-        assert await _say(b3, d3, k3, "zap the thing", turn_id="u3", turn_source="followup", mode="private") == ["LLM reply."]
+        assert await _say(b3, d3, k3, "zap the thing", turn_id="u3", turn_source="followup", mode="off_the_record") == ["LLM reply."]
         assert c3.addr_calls == [] and c3.route_calls == [] and len(llm3.calls) == 1
 
         # Skill listing directive: addressed called, route NOT called.

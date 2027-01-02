@@ -52,6 +52,7 @@ class HistoryTurn:
     seen_by: EndpointKey | None = None  # the LLM endpoint that was already sent user_text and reply_text
     private_since: float | None = None  # when the private matter it belongs to was last named; turns beside it take that time over
     mark_tainted: bool = False  # True when private content beyond a person's own normal turns touched this turn
+    kept_home: bool = False  # the speaker asked for it to be kept at home
 
 
 def _event(t: HistoryTurn, session_id: str, kind: str, text: str) -> Event:
@@ -92,6 +93,12 @@ class ConnectionHistory:
             turn.no_store or turn.private_turn or turn.core_private_reply or turn.refused or turn.mark_tainted
             for turn in self._turns
         )
+
+    def has_off_record(self) -> bool:
+        return any(turn.no_store for turn in self._turns)
+
+    def has_kept_home(self) -> bool:
+        return any(turn.kept_home for turn in self._turns)
 
     def just_offered_books(self) -> bool:
         return bool(self._turns) and self._turns[-1].offered_books
@@ -277,6 +284,11 @@ class TurnMemoryView:
             yield
         finally:
             self._allow_private_reads, self._core_reads = prev
+
+    @property
+    def searches_away(self) -> bool:
+        """A search of this memory sends the words out of the house."""
+        return _is_remote(self._policy)
 
     def mark_private(self) -> None:
         """This turn turned out to hold private context after the view was built."""
