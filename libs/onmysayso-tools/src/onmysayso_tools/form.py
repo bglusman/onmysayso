@@ -85,6 +85,7 @@ _DURATION_UNITS: dict[str, int] = {
     "minute": 60, "minutes": 60, "min": 60, "mins": 60,
     "hour": 3600, "hours": 3600, "hr": 3600, "hrs": 3600,
 }
+MAX_SPOKEN_SECONDS = 366 * 86400  # a longer duration is a mishearing: it is handed on, not acted on
 _DURATION_PART = re.compile(
     r"(?:(?P<tens>twenty|thirty|forty|fifty|sixty|seventy|eighty|ninety)[\s-]+)?"
     r"(?P<num>\d+(?:\.\d+)?|[a-z]+(?:-[a-z]+)?)[\s-]+"
@@ -470,16 +471,16 @@ def parse_number_text(text: str) -> float | None:
 
 def parse_duration_text(text: str) -> int | None:
     """Parse a duration phrase into whole seconds, or ``None`` if not fully accounted for."""
-    cleaned = text.lower().strip()
+    cleaned = " ".join(text.lower().split())  # runs of spaces made the split below take seconds
     if not cleaned:
         return None
-    cleaned = re.sub(r"\b(?:an|a|one)\s+hour\s+and\s+a\s+half\b", "90 minutes", cleaned)
-    cleaned = re.sub(r"\b(?:half\s+an|a\s+half|half\s+a|half)\s+hour\b", "30 minutes", cleaned)
-    cleaned = re.sub(r"\b(?:half\s+a|a\s+half)\s+minute\b", "30 seconds", cleaned)
+    cleaned = re.sub(r"\b(?:an|a|one)\s+hour\s+and\s+a\s+half\b", "1.5 hours", cleaned)  # as hours: minutes said after it are no repeated unit
+    cleaned = re.sub(r"\b(?:half\s+an|a\s+half|half\s+a|half)\s+hour\b", "0.5 hours", cleaned)
+    cleaned = re.sub(r"\b(?:half\s+a|a\s+half)\s+minute\b", "0.5 minutes", cleaned)
     cleaned = re.sub(r"\b(?:a\s+)?couple(?:\s+of)?\b", "2", cleaned)
     segments = re.split(r"\s*(?:,\s*and\s+|,\s*|\s+and\s+)\s*", cleaned)
     total = 0.0
-    seen = 0
+    seen: set[int] = set()  # a unit said twice is not a sum
     for seg in segments:
         if not seg:
             return None
@@ -504,10 +505,13 @@ def parse_duration_text(text: str) -> int | None:
                 value = parse_number_text(num_raw)
                 if value is None:
                     return None
-            total += value * _DURATION_UNITS[match.group("unit").lower()]
-            seen += 1
+            unit = _DURATION_UNITS[match.group("unit").lower()]
+            if unit in seen:
+                return None
+            seen.add(unit)
+            total += value * unit
             pos = match.end()
-    if seen == 0:
+    if not seen or not 0 < total <= MAX_SPOKEN_SECONDS:
         return None
     secs = round(total)
     return secs if secs > 0 else None

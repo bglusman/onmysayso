@@ -14,14 +14,18 @@
 <link rel="stylesheet" href="style.css">
 </head>
 <body>
-<a class="skip" href="#main">Skip to the text</a>
+<a class="skip" href="#intro">Skip to the text</a>
 
 <section class="stage" id="stage" aria-labelledby="stage-h" tabindex="-1">
   <div class="wrap">
     <nav aria-label="Main">
       <a class="mark big" href="index.html">On My <span>Say-So</span></a>
-      <div class="links"><a href="skills.html">What it does</a><a href="rules.html">Who may do what</a><a href="privacy.html">What leaves the house</a><a href="setup.html">What you need</a><a href="admin.html">In a browser</a><a href="build.html">Teach it</a><a href="everyone.html">When it fails you</a><a href="https://github.com/bglusman/onmysayso">GitHub</a></div>
+      <div class="links"><a href="skills.html">What it does</a><a href="rules.html">Who may do what</a><a href="privacy.html">What leaves the house</a><a href="setup.html">What you need</a><a href="admin.html">In a browser</a><a href="build.html">Teach it</a><a href="everyone.html">Accessibility</a><a href="https://github.com/bglusman/onmysayso">GitHub</a></div>
     </nav>
+    <div class="intro" id="intro" tabindex="-1">
+      <h1 class="big">Same words. Different answer. It depends who's asking.</h1>
+      <p class="lead">On My Say-So is a voice assistant for a whole household. It runs on a computer you own. It gets to know each voice, and what it does depends on who is talking and what you allow them.</p>
+    </div>
     <h2 class="sr" id="stage-h">A day at home, in examples</h2>
     <div class="play" id="play">
       <div>
@@ -44,8 +48,6 @@
 
 <main id="main">
 <section class="part wrap" id="what">
-  <h1 class="big">Same words. Different answer. It depends who's asking.</h1>
-  <p class="lead">On My Say-So is a voice assistant for a whole household. It runs on a computer you own. It gets to know each voice, and what it does depends on who is talking and what you allow them.</p>
   <div class="rows">
     <div class="row"><h2 class="big">You make the rules</h2><div><p>Everybody gets limits of their own, and you change them as people grow. There is no “kid mode” to switch on and forget to switch off.</p><p>The rules can be as simple as a list, or a short script you can read. <a href="rules.html">Who may do what</a>.</p></div></div>
     <div class="row"><h2 class="big">It can keep a secret</h2><div><p>Say “keep this private” and it is kept for you alone. Say “off the record” and it isn't kept at all. When Theo's timer goes off, it says that a timer is done and leaves out what it was for.</p><p>The secret is from the others at home. It is not from the model that answers, from whoever runs the computer, or from anybody who can hear you say it.</p></div></div>
@@ -84,7 +86,7 @@
   <p class="more"><a href="skills.html">Everything it can do</a>, with who may, and what it needs</p>
   <div class="rows">
     <div class="row"><h3 class="big">From anywhere in it</h3><p>A small speaker in the room, the microphone of your Mac, or a typed message over Matrix. The rules are the same everywhere. What it can do is not, yet: “Meet Robin” works on a speaker and on a computer, for example, and calls over Matrix are <a href="setup.html#satellites">only for testing</a>. Everything everywhere is the goal, and being built. There is also <a href="admin.html">a page in your browser</a> to change the rules.</p></div>
-    <div class="row"><h3 class="big">If assistants often fail you</h3><p>Because you pause, or stutter, or speak through a device, or with an accent. Ours fails some of that too. <a href="everyone.html">What works today, what does not, and what comes first</a>.</p></div>
+    <div class="row"><h3 class="big">If assistants often fail you</h3><p>Because you pause, or stutter, or speak through a device, or with an accent. Ours fails some of that too. <a href="everyone.html">Accessibility: what works today, what does not, and what comes first</a>.</p></div>
     <div class="row"><h3 class="big">Coming next</h3><p>A setup you can finish in an evening, without a terminal. Saying “stop” without its name all through a song. Your own ebooks, read aloud from the page you were on.</p></div>
   </div>
 <p class="code"><b>In the code:</b> <a href="https://github.com/bglusman/onmysayso/blob/main/docs/skills.md">every skill, from the code</a>, <a href="https://github.com/bglusman/onmysayso/blob/main/docs/ROADMAP.md#4-what-comes-and-in-which-order">what comes next</a>.</p>
@@ -99,6 +101,16 @@
     <div class="row"><h3 class="big">What do you call it?</h3><p>Our speaker listens for “Okay Say So” and “On My Say So”. Those two are not in the repository, because nobody wrote down where the recordings that taught them came from. A speaker you buy keeps the words of its maker, such as “Okay Nabu”. On a Mac you type a phrase of your own.</p></div>
   </div>
   <p class="more"><a href="setup.html">What you need, in full</a></p>
+</section>
+
+<section class="part wrap" id="report">
+  <h2 class="h big">Found a problem? Tell us.</h2>
+  <p class="lead">Open source means the code is public: anybody may read it, use it and change it, under the Apache 2.0 licence. It also means that you can tell us what is wrong with it, whether or not you write code.</p>
+  <div class="rows">
+    <div class="row"><h3 class="big">Open an issue</h3><p>An issue is a note on <a href="https://github.com/bglusman/onmysayso/issues">our list on GitHub</a>. You need an account there, and everybody can read what you write.</p></div>
+    <div class="row"><h3 class="big">Or send an email</h3><p>Write to hello@onmysayso.org. It is not anonymous: we see your address. We publish nothing from it without your permission, and we keep it with no date on which it is deleted.</p></div>
+  </div>
+  <p class="note">A security hole, or anything that could harm a household, should not go in a public issue. <a href="https://github.com/bglusman/onmysayso/blob/main/SECURITY.md#reporting-a-problem">How to report it privately</a>.</p>
 </section>
 
 <section class="go"><div class="wrap">
