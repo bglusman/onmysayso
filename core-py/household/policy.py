@@ -48,6 +48,7 @@ class TurnDecision:
     own_memory: bool = False  # a child whose household gave them a memory: what they said, and nobody else's
     assumed_high_harm: bool = False  # HIGH_HARM stripped because this turn's voice is only assumed
     dispatcher: PolicyDispatcher | None = field(default=None, compare=False, repr=False)
+    set_home: bool = False  # a device or client set to private or off the record: its words stay home, as it was promised
     kept_home: bool = False  # "keep this at home": no hosted model sees this turn's words, whatever a policy answers
     after_kept_home: bool = False  # a turn kept at home is in this conversation: this one may be about it
 
@@ -136,7 +137,7 @@ class TurnDecision:
                 HostedAllowedFacts(
                     caps=self.access.caps.value,
                     guest=self.guest,
-                    holds_private=self.context_private,
+                    holds_private=self.context_private or self.set_home,
                 ),
             )
         ).allowed

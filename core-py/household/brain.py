@@ -32,7 +32,7 @@ from urllib.parse import urlsplit
 from pathlib import Path
 from typing import Any
 
-from onmysayso_memory.memory import Event, LogMemory, MemoryPolicy, Viewer, keeps_at_home, most_restrictive
+from onmysayso_memory.memory import Event, LogMemory, MemoryPolicy, Viewer, keeps_at_home, MODES, most_restrictive
 from onmysayso_memory.people import PersonId, Roster, load_people_config
 from onmysayso_memory.seed import SeedConfig, SeedReport, apply_seed_to_registry, device_room_map, load_seed_file
 from onmysayso_memory.zones import TurnContext, ZoneRegistry, load_zones_config
@@ -445,6 +445,7 @@ class _TurnLog:
     private_since: float | None = None  # set: private only because the prompt repeats a matter last touched then
     company_may_hear: bool = False  # an off-the-record turn whose words a company's service may get
     names_private: bool = False  # a hosted model's turn naming a private matter: stored for this person alone, routed as before
+    private_unreadable: bool = False  # "just for me" about something saved as private, and no model at home to read it
     core_private_reply: bool = False  # the core read out something from a private record into the reply
     seen_by: EndpointKey | None = None  # the LLM endpoint that was already sent this turn and answered it
     facts: TurnFacts | None = None  # what was said and what the tools did, for a turn that is cut short
@@ -627,6 +628,8 @@ OFF_RECORD_STILL_LEAVES = ("Off the record means nothing is saved here. It doesn
                            "whose services hear them. ")
 SAY_KEEP_HOME = "Say keep this at home for that. "
 SPEECH_ALREADY_SENT = "What you said had already gone to a speech server outside the house, and I couldn't hold that back. "
+NO_MODEL_FOR_PRIVATE = ("I can't use what you saved as just for you here: there is no model at home to read it, and it "
+                        "doesn't go to a company's. ")
 CANNOT_KEEP_HOME = ("I can't keep that at home here. That needs a model at home for deciding and one for answering, "
                     "so I haven't asked any model.")
 
@@ -705,6 +708,19 @@ class HouseholdAgent(Agent):
                          user=user, max_steps=max_steps, guest=guest)
         self.local_is_private, self._open_q = local_is_private, open_question
         self.models_at_home = models_at_home
+
+    def _answer_saved_private_at_home(self, decision: TurnDecision, guest: bool, command: str, turn_log: _TurnLog) -> TurnDecision:  # noqa: FBT001
+        """"Just for me" may go to a hosted model, which is given nothing that was saved as private. A turn that is about
+        something saved that way is answered at home instead, where it can be read; with no model there, it is said."""
+        if not (decision.private_turn and not guest and isinstance(self.memory, TurnMemoryView) and not self.memory.searches_away
+                and not self.memory.unsure_whose
+                and (decision.allows(Cap.READ_PRIVATE_MEMORY) or decision.own_private_reader)
+                and _names_private(self.memory, Viewer(self.user, local=True, guest=guest), command)):
+            return decision
+        if self.local is not None and self.local_is_private:
+            return replace(decision, context_private=True)
+        turn_log.private_unreadable = True
+        return decision
 
     def system_prompt(self, viewer: Viewer, command: str, t: Any, *, hosted: bool = True) -> str:
         return (super().system_prompt(viewer, command, t, hosted=hosted)
@@ -802,6 +818,7 @@ class HouseholdAgent(Agent):
                 Event(session_id=getattr(self.memory, "_session", "") or "", said_by=self.user, kind="utterance",
                       text=command, turn_id=turn_id, visibility="person")
             ))
+        decision = self._answer_saved_private_at_home(decision, guest, command, turn_log)
         models = select_turn_models(
             decision=decision,
             prefer_hosted=self.hosted is not None,
@@ -3516,6 +3533,10 @@ class HouseholdBrain:
             if can_keep_home:
                 history.keep_at_home()  # before anything can fail or be cut short; where it is refused, nothing changes
         decision = replace(decision, after_kept_home=history.has_kept_home())
+        # A setting, not something said: a device or client already set to private or off the record was promised that.
+        if ((rec is not None and rec.default_mode != "normal") or privacy_hint in MODES[1:]
+                or getattr(conn, "standing_mode", False) is True):
+            decision = replace(decision, set_home=True)
         if (decision.kept_home or decision.after_kept_home) and (keep := getattr(memory_view, "keep_home", None)) is not None:
             keep()  # a memory kept by a company gets nothing either
         conn.hold_speech = bool((decision.kept_home or decision.after_kept_home) and self._cfg.tts is not None
@@ -3910,6 +3931,8 @@ class HouseholdBrain:
                     if first_piece and piece.strip() and piece != UNSURE_WAKE_QUESTION:  # which may not be meant for us
                         first_piece = False
                         notes = []
+                        if turn_log.private_unreadable:
+                            notes.append(NO_MODEL_FOR_PRIVATE)
                         if decision.kept_home and self._speech_left_house(device.device_id, conn) and history.first_time("speech"):
                             notes.append(SPEECH_ALREADY_SENT)
                         if (no_store and not decision.kept_home

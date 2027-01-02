@@ -705,6 +705,8 @@ class Connection:
             if after != self.sent_mode:
                 await self.send_mode(turn_id, after)
             mode, guest, child = after
+            assert self.device is not None
+            self.standing_mode = m.tighten(self.device.default_mode, hint) != "normal"  # set, whatever was also said
             seq = 0
             extra: dict[str, Any] = {}
             if self.device.gateway:
