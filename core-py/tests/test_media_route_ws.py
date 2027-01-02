@@ -20,6 +20,7 @@ from onmysayso_tools.skill_spec import SkillResult, SkillStatus
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
+from household import brain
 from test_media_room_572 import KID, LIVING, SAM, _after_tool, _call, _FakeNoul, _GatewayRig
 
 ROOMS = ("living room", "kitchen", "sonos")
@@ -358,13 +359,24 @@ def test_a_song_without_an_artist_has_the_chat_model_unless_the_household_says_n
 
 @pytest.mark.parametrize("skills", [None, ALONE], ids=["default", "alone"])
 def test_a_name_nothing_is_found_for_has_the_chat_model_unless_the_household_says_not(
-        tmp_path: Path, skills: dict[str, Any] | None) -> None:
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch, skills: dict[str, Any] | None) -> None:
+    logs: list[Any] = []
+
+    class _Kept(brain._TurnLog):
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            super().__init__(*args, **kwargs)
+            logs.append(self)
+
+    monkeypatch.setattr(brain, "_TurnLog", _Kept)
+
     async def case(rig: _GatewayRig) -> None:
         await rig.identify(room="living room")
         reply = await rig.say("play Zyx by Qvw", room="living room", reply_max_words=None)
         assert rig.ha.search_count() and rig.ha.posts == []
         if skills is None:
             assert rig.llm.calls and "nothing by that name" not in reply
+            # Nothing of the skill's own try stays with the turn: it is the chat model's from here.
+            assert logs[-1].route.get("tools") in (None, []) and not logs[-1].must_hear
         else:
             assert reply == "Sorry, Music Assistant has nothing by that name." and rig.llm.calls == []
 
