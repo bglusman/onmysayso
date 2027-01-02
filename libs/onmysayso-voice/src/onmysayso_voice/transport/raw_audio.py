@@ -162,6 +162,10 @@ def expire_at_startup(directory: str | None) -> None:
         log.warning("could not prune old recordings: %s", exc)
 
 
+WAV_HEADER = 44  # what ``wave`` writes before PCM samples
+FORGET_LOOKS_BACK = 600 * 2 * SAMPLE_RATE  # bytes: how far back a request to be forgotten is looked for
+
+
 class RawAudioCapture:
     def __init__(self, directory: str, identity: str, sample_rate: int = SAMPLE_RATE) -> None:
         root = Path(directory)
@@ -221,6 +225,36 @@ class RawAudioCapture:
     @property
     def bytes_written(self) -> int:
         return self._bytes
+
+    def erase(self, since: int) -> None:
+        """Overwrite with silence what was written from byte ``since`` on. Also when the file is closed by now."""
+        since = max(0, min(since - since % 2, self._bytes))
+        if since == self._bytes:
+            return
+        try:
+            if not self._file.closed:
+                self._file.flush()
+            fd = os.open(self.path, os.O_WRONLY | os.O_NOFOLLOW)
+            with os.fdopen(fd, "wb") as out:
+                out.seek(WAV_HEADER + since)
+                out.write(bytes(self._bytes - since))
+        except OSError as exc:
+            log.warning("raw audio could not be erased path=%s: %s", self.path, exc)
+
+    def forget(self, pcm: bytes) -> None:
+        """Erase from where ``pcm`` was heard to the end. Not found: the last half minute more than it is long."""
+        start = max(0, self._bytes - FORGET_LOOKS_BACK)
+        at = -1
+        try:
+            if not self._file.closed:
+                self._file.flush()
+            fd = os.open(self.path, os.O_RDONLY | os.O_NOFOLLOW)
+            with os.fdopen(fd, "rb") as read:
+                read.seek(WAV_HEADER + start)
+                at = read.read().rfind(pcm) if pcm else -1
+        except OSError as exc:
+            log.warning("raw audio could not be searched path=%s: %s", self.path, exc)
+        self.erase(start + at if at >= 0 else self._bytes - len(pcm) - 30 * 2 * SAMPLE_RATE)
 
 
 class CallAudioLog:

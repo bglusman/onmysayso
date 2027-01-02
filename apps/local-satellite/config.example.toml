@@ -29,6 +29,7 @@ account = "office-owner"              # the account in this device's own entry i
 # sensitivity = "balanced"              # "relaxed", "balanced" or "strict"; sets the limits below unless overridden
 # threshold = 0.4                       # how alike a voice must be (model-specific; inspect with `local-satellite who`)
 # margin = 0.05                         # how far ahead of the next voice it must be
+# sounds_alike = [["alex", "sam"]]      # people known to sound alike (none by default): twice the margin between them
 # keep_s = 180                          # how long a recognized person's session lasts (0: judge every turn alone)
 # stay_threshold = 0.15                 # below this on a longer turn ends the session
 # judge_s = 2.5                         # how long counts as longer (0: every turn)

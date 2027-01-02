@@ -52,7 +52,7 @@ from onmysayso_tools.skill_spec import Asker
 from onmysayso_tools.ha import OFFICE_LIGHT, OFFICE_LIGHTS, WEATHER_ENTITY, HaClient, HaError
 from onmysayso_tools.ha import Device as HomeDevice
 from onmysayso_tools.audiobookshelf import AbsClient
-from onmysayso_tools.builtin_routes import load_builtin_routes
+from onmysayso_tools.builtin_routes import equipped_routes, load_builtin_routes, place_skill_extra
 from onmysayso_tools.form import OPEN_FORM_TTL_S, FormKey, FormStore, HandOnCounter
 from onmysayso_tools.home import HOME_TOOL, NO_HOME_PROMPT, NO_HOME_REPLY, HomeTool, asks_home_control
 from onmysayso_tools.media import CallerTarget, HEARD_AFTER_S, MEDIA_TOOL, MediaTool, say_stopped
@@ -445,6 +445,7 @@ class _TurnLog:
     asked_first: bool = False
     private_context: bool = False
     private_since: float | None = None  # set: private only because the prompt repeats a matter last touched then
+    company_may_hear: bool = False  # an off-the-record turn whose words a company's service may get
     names_private: bool = False  # a hosted model's turn naming a private matter: stored for this person alone, routed as before
     core_private_reply: bool = False  # the core read out something from a private record into the reply
     seen_by: EndpointKey | None = None  # the LLM endpoint that was already sent this turn and answered it
@@ -624,6 +625,10 @@ def _endpoint_key(llm: Any) -> EndpointKey | None:
 
 
 PRIVATE_MATCHES = 500
+OFF_RECORD_STILL_LEAVES = ("Off the record means nothing is saved here. It doesn't keep your words from the companies "
+                           "whose services hear them. ")
+SAY_KEEP_HOME = "Say keep this at home for that. "
+SPEECH_ALREADY_SENT = "What you said had already gone to a speech server outside the house, and I couldn't hold that back. "
 CANNOT_KEEP_HOME = ("I can't keep that at home here. That needs a model at home for deciding and one for answering, "
                     "so I haven't asked any model.")
 
@@ -736,7 +741,7 @@ class HouseholdAgent(Agent):
             return
         history = getattr(self.memory, "_history", None)
         if isinstance(history, ConnectionHistory):
-            decision = replace(decision, after_off_record=history.has_off_record(), after_kept_home=history.has_kept_home())
+            decision = replace(decision, after_kept_home=history.has_kept_home())
         game: RoomQuestions | None = getattr(self.assistant, "questions", None)
         activity_on = game is not None and game.active()
         has_appeal = bool(game.is_appeal(command)) if game is not None else False
@@ -862,6 +867,10 @@ class HouseholdAgent(Agent):
                 "Cloud review is unavailable while this conversation holds private content."))
             self.assistant.questions = game
             review_notice, asked_review = game.keep_local()
+        if no_store and not decision.kept_home:  # said once: off the record is about saving, not about who hears it
+            router = getattr(self.assistant, "skill_router", None)
+            turn_log.company_may_hear = bool(use_hosted or not self.models_at_home or (
+                getattr(router, "client", None) is not None and decision.decision_model_may_hear))
         forgetting: ForgetRequest | None = getattr(self.assistant, "forgetting", None)
         mcp: TurnMcp | None = getattr(self.assistant, "mcp", None)
         # A plain "stop" is for the game being played or the learning mode first, and then for what runs in the background. A
@@ -1190,7 +1199,7 @@ class HouseholdAgent(Agent):
                     yield "Okay, I won't do that."
                     return
                 else:
-                    same_request = (decision.lowered and not decision.private_turn
+                    same_request = (not offer_before.asked_between_two and decision.lowered and not decision.private_turn
                                     and getattr(self.assistant, "turn_source", None) == "followup"
                                     and (voice is None or not (voice.nearest or "").strip() or voice.how == "session"))
                     on_tool(True)
@@ -1364,6 +1373,12 @@ class HouseholdAgent(Agent):
                 socratic, command, starting=socratic_starting, in_play=game is not None and game.active(),
                 dispatcher=decision.dispatcher)
             self.assistant.thinking_first = bool(ask_first_line)
+            routed_out: list[str] = []
+
+            def note_routed(name: str, args: dict[str, Any], out: str) -> None:
+                routed_out.append(out)
+                note_devices(name, args, out)
+
             if not busy and not route_blocked and not switch_out and not (review_notice and asked_review):
                 routed = run_routed_skill(
                     command,
@@ -1377,7 +1392,7 @@ class HouseholdAgent(Agent):
                     on_tool=on_tool,
                     turn_log=turn_log,
                     remaining_s=t0 + deadline_s - time.perf_counter(),
-                    on_result=note_devices,
+                    on_result=note_routed,
                     prefetched=pending_route,
                     form_store=getattr(self.assistant, "form_store", None),
                     form_handons=getattr(self.assistant, "form_handons", None),
@@ -1393,6 +1408,13 @@ class HouseholdAgent(Agent):
                 if cancel.is_set() or not still_valid():
                     raise TurnCancelled("turn cancelled")
                 if routed is not None:
+                    if getattr(self.assistant, "pending_offer", None) is not None:
+                        turn_log.must_hear = True
+                    # As after the model's own call: a speaker asked for few words says nothing about what is heard.
+                    elif (getattr(self.assistant, "reply_max_words", None) is not None and routed_out
+                          and isinstance(routed_out[-1], Heard)):
+                        turn_log.heard_instead = routed
+                        return
                     yield routed
                     return
                 if (
@@ -2286,6 +2308,7 @@ class HouseholdBrain:
     def _init_skill_router(self, cfg: HouseholdConfig, *, decision_client: Any = None, local_decision_client: Any = None) -> None:
         dec = cfg.decisions
         active_routes = tuple(r for r in dec.routes if r != "books" or cfg.books is not None)
+        active_routes = equipped_routes(active_routes, (cfg, *cfg.places.values()))
         if "books" in dec.routes and cfg.books is None:
             log.info("books: off (no books server configured)")
             if "books" in self._skills:
@@ -2356,9 +2379,9 @@ class HouseholdBrain:
         else:
             local_desc = "local"
         if hosted_client is not None and local_client is not None:
-            log.info("decision router: gemini-decision-2 routes %s (adult normal and just-for-me -> opencode.ai); %s routes the rest", routes_str, local_desc)
+            log.info("decision router: gemini-decision-2 routes %s (recognized adults, except what is kept at home -> opencode.ai); %s routes the rest", routes_str, local_desc)
         elif hosted_client is not None:
-            log.info("decision router: gemini-decision-2 routes %s (adult normal and just-for-me -> opencode.ai; the rest not routed)", routes_str)
+            log.info("decision router: gemini-decision-2 routes %s (recognized adults, except what is kept at home -> opencode.ai; the rest not routed)", routes_str)
         else:
             log.info("decision router: %s routes %s (all local; none sent to hosted)", local_desc, routes_str)
 
@@ -2383,6 +2406,12 @@ class HouseholdBrain:
 
     def smoke_router_feature(self) -> str | None:
         return self._router_smoke_tag or None
+
+    def _speech_left_house(self, device_id: str, conn: Any) -> bool:
+        """Whether the words were made from sound that a speech server outside the house was sent, as far as is known."""
+        rec = self._records.get(device_id)
+        host = (rec.stt_host if rec is not None and rec.stt_host is not None else getattr(conn, "stt_host", None)) or ""
+        return bool(host.strip()) and not host_on_house_network(host.strip())
 
     def stt_hints_for(self, device_id: str, *, room: str | None = None, stt_host: str | None = None) -> tuple[list[str], list[str]]:
         """Recognition-bias ``(names, terms)`` gated by ``stt_hints`` policy.
@@ -3477,14 +3506,17 @@ class HouseholdBrain:
                 turn_source = "engaged"
             elif unsure_ans == "no":
                 unsure_declined = True
+        can_keep_home = bool(self._models_at_home and self._local_llm is not None and self._llm_private_capable
+                             and getattr(self._skill_router, "local_client", None) is not None)
         if keeps_at_home(text):  # asked of the words that are answered, which a "yes" to "was that for me?" brings back
             decision = replace(decision, kept_home=True)
             if (mark_private := getattr(memory_view, "mark_private", None)) is not None:
                 mark_private()
-            if (self._models_at_home and self._local_llm is not None and self._llm_private_capable
-                    and getattr(self._skill_router, "local_client", None) is not None):
+            if can_keep_home:
                 history.keep_at_home()  # before anything can fail or be cut short; where it is refused, nothing changes
         decision = replace(decision, after_kept_home=history.has_kept_home())
+        if (decision.kept_home or decision.after_kept_home) and (keep := getattr(memory_view, "keep_home", None)) is not None:
+            keep()  # a memory kept by a company gets nothing either
         turn_ends = time.monotonic() + self._cfg.turn_deadline_s
         turn_mcp = TurnMcp(self._mcp, before=change_before[1] if change_before is not None and change_before[0] == history_key else None,
                            seconds_left=lambda: turn_ends - time.monotonic(), stopped=cancel.is_set,
@@ -3624,7 +3656,7 @@ class HouseholdBrain:
             announce_host=announce_host,
             skill_extra={"announce": {"room_aliases": place_aliases, "known_rooms": known_rooms, "known_people": known_people,
                                       "another_voice": voice is not None and voice.how == "none" and voice.why in ("not_alike", "between_two")},
-                         "weather": place.weather.as_dict()},
+                         "weather": place.weather.as_dict(), **place_skill_extra(place)},
             said=text,
             about_books=is_about_books(history.last_texts(2)),
             books_offered=history.just_offered_books(),
@@ -3810,6 +3842,7 @@ class HouseholdBrain:
         deadline = loop.time() + self._cfg.turn_deadline_s
         chunks: list[str] = []
         sent_guest_prefix = False
+        first_piece = True
         finished = False
         tool_since: float | None = None  # when the running tool started
         tool_spent = 0.0  # how long the ones before it took: three short waits in a row are one long one
@@ -3884,6 +3917,16 @@ class HouseholdBrain:
                         first_delta_ms = (time.perf_counter() - turn_started) * 1000
                     piece = str(val)
                     silent = silent and not piece.strip()
+                    if first_piece and piece.strip() and piece != UNSURE_WAKE_QUESTION:  # which may not be meant for us
+                        first_piece = False
+                        notes = []
+                        if decision.kept_home and self._speech_left_house(device.device_id, conn) and history.first_time("speech"):
+                            notes.append(SPEECH_ALREADY_SENT)
+                        if (no_store and not decision.kept_home
+                                and (turn_log.company_may_hear or self._speech_left_house(device.device_id, conn))
+                                and history.first_time("off_the_record")):
+                            notes.append(OFF_RECORD_STILL_LEAVES + (SAY_KEEP_HOME if can_keep_home else ""))
+                        piece = "".join(notes) + piece
                     if guest and not sent_guest_prefix:
                         sent_guest_prefix = True
                         piece = GUEST_MARKER + piece
@@ -4096,7 +4139,8 @@ class HouseholdBrain:
             state.asked_to_change = history_key, turn_mcp.asked
         if assistant.pending_offer is not None:
             reason, tool, call, question = assistant.pending_offer
-            state.pending_offer = ConfirmOffer(reason, tool, call, question, confirm_key, time.monotonic() + ANSWER_S, decision)
+            state.pending_offer = ConfirmOffer(reason, tool, call, question, confirm_key, time.monotonic() + ANSWER_S, decision,
+                                               asked_between_two=voice is not None and voice.why == "between_two")
         if turn_log.route.get("via") == "unsure_wake" and reply_text == UNSURE_WAKE_QUESTION and history_key is not None:
             state.asked_if_for_me = (history_key, text, time.monotonic() + OPEN_FORM_TTL_S, decision.mode)
         completed = HistoryTurn(

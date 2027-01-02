@@ -5,6 +5,7 @@ import json
 import logging
 import wave
 from dataclasses import replace
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
@@ -18,11 +19,12 @@ from esphome_satellite.__main__ import check, main
 from onmysayso_client.people import People
 from onmysayso_client.hearing import CeilingPicker, Recorder, RecordingPicker, TurnSource
 from esphome_satellite.session import Session
-from esphome_satellite.transport import Phase
+from esphome_satellite.transport import EspTransport, Phase
 from onmysayso_client.settings import ConfigError
 from onmysayso_voice.speakerid.picker import KnownBy, VoicePicker
 from onmysayso_voice.speakerid.policy import ProfileStore, Role, Tier, changing
 from onmysayso_voice.transport import EnergyVad
+from onmysayso_voice.transport.raw_audio import EVERYONE
 
 ALEX, KID, SOMEONE = "kitchen-alex", "kitchen-kid", "kitchen-someone"
 PEOPLE = {"people": {"profiles": "/nowhere/voices.npz", "unknown": SOMEONE, "accounts": {"alex": ALEX, "kid": KID}}}
@@ -200,6 +202,39 @@ def test_the_settings_reach_the_picker(tmp_path, monkeypatch):
     picker = picker._picker
     assert (picker._policy.threshold, picker._policy.margin, picker._keep_s, picker._stay_threshold, picker._judge_s, picker._close_call_ends, picker._short_threshold) == (0.7, 0.2, 9, 0.12, 3, True, 0.35)
     assert (picker._joined.threshold, picker._joined.margin) == (0.8, 0.3)
+
+
+def test_people_who_sound_alike_are_named_in_the_settings_and_reach_the_picker(tmp_path, monkeypatch):
+    monkeypatch.setattr(people, "load_embedder", lambda model: lambda x: x)
+    store = ProfileStore()
+    store.enroll("alex", Role.ADULT, [np.array([1.0, 0.0])])
+    store.enroll("kid", Role.ADULT, [np.array([0.0, 1.0])])
+    store.save(tmp_path / "v.npz")
+
+    def at(**more):
+        return config(people=PEOPLE["people"] | {"profiles": str(tmp_path / "v.npz"), **more})
+
+    assert at().people.sounds_alike == () and people.load_picker(at().people)._picker._sounds_alike == ()
+    named = at(sounds_alike=[["alex", "kid"]])
+    assert people.load_picker(named.people)._picker._sounds_alike == ({"alex", "kid"},)
+    assert "Known to sound alike: alex and kid." in named.who_line() and "sound alike" not in at().who_line()
+
+
+@pytest.mark.parametrize("wrong", ["alex", ["alex", "kid"], [["alex"]], [["alex", "alex"]], [["alex", "nobody"]], [["alex", 3]], [[["alex"], "kid"]]])
+def test_a_mistake_in_who_sounds_alike_is_said(wrong):
+    with pytest.raises(ConfigError, match="sounds_alike must be a list of groups"):
+        config(people=PEOPLE["people"] | {"sounds_alike": wrong})
+
+
+@pytest.mark.parametrize("theirs", [ALEX, KID])
+def test_who_sounds_alike_is_refused_when_unknown_voices_count_as_somebody(theirs):
+    """Else a turn of one that is not clear would be on the other's account, or a third one's, with their history."""
+    shared = PEOPLE["people"] | {"unknown": theirs, "accounts": {"alex": ALEX, "kid": KID, "sam": "kitchen-sam"}}
+    assert config(people=shared).people.unknown == theirs  # allowed by itself, and with an empty list
+    assert config(people=shared | {"sounds_alike": []}).people.sounds_alike == ()
+    who = "alex" if theirs == ALEX else "kid"
+    with pytest.raises(ConfigError, match=f"sounds_alike needs an unknown account that is nobody's: '{theirs}' is also the account of {who}"):
+        config(people=shared | {"sounds_alike": [["alex", "sam"]]})
 
 
 async def test_a_session_tells_enrolled_voices_apart_by_itself(tmp_path, monkeypatch):
@@ -1193,3 +1228,21 @@ def test_one_persons_recording_says_it_writes_nothing_without_the_voice_model(tm
                 environ=env, vad_factory=EnergyVad)
     s.transport.problem = None
     assert "NOT RECORDING" in s.state_line() and "[RECORDING]" not in s.state_line() and "NOT RECORDING" in caplog.text
+
+
+def test_a_request_off_the_record_is_taken_out_of_the_devices_own_recording(tmp_path):
+    recorder = Recorder(str(tmp_path), EVERYONE)
+    before, heard = b"\x01\x00" * 800, b"\x02\x00" * 800
+    recorder.write(ALEX, before)
+    recorder.write(ALEX, heard)
+    satellite = SimpleNamespace(recorder=recorder)
+    mark = EspTransport.recording_mark(satellite)  # type: ignore[arg-type]  # the two calls the voice core makes
+    recorder.reply((ALEX,), b"\x03\x00" * 800)
+    EspTransport.forget_recording(satellite, heard, mark)  # type: ignore[arg-type]
+    recorder.close()
+    sounds = {}
+    for path in tmp_path.glob("*/*.wav"):
+        with wave.open(str(path)) as saved:
+            data = saved.readframes(saved.getnframes())
+            sounds[len(data)] = data
+    assert sounds[3200] == before + bytes(len(heard)) and sounds[1600] == bytes(1600)

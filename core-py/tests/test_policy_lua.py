@@ -170,13 +170,13 @@ def test_example_policy_runs_end_to_end_through_real_turns(tmp_path: Path, capsy
             assert "reply from local" in await _say("guest-dev", "guest-tok", "normal", "guest public")
             assert "reply from local" in await _say("guest-dev", "guest-tok", "private", "guest private")
             assert "reply from hosted" in await _say("adult-dev", "adult-tok", "normal", "adult public")
-            assert "reply from local" in await _say("adult-dev", "adult-tok", "private", "adult private")
+            assert "reply from hosted" in await _say("adult-dev", "adult-tok", "private", "adult private")
         finally:
             await cfg.brain.shutdown()  # type: ignore[union-attr]
 
     asyncio.run(_run())
-    assert hosted_stub.calls == ["adult public"]
-    assert local_stub.calls == ["guest public", "guest private", "adult private"]
+    assert hosted_stub.calls == ["adult public", "adult private"]
+    assert local_stub.calls == ["guest public", "guest private"]
 
 
 def test_example_policy_keeps_child_and_unidentified_turns_local() -> None:

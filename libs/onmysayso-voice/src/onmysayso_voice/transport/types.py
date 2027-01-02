@@ -113,6 +113,14 @@ class Transport(ABC):
         """What this transport or device adapter can do (default: basic voice turns only)."""
         return TransportCapabilities()
 
+    def recording_mark(self) -> int:
+        """Where this device's own recording of replies is now; 0 when it makes none."""
+        return 0
+
+    def forget_recording(self, heard: bytes, reply_mark: int) -> None:
+        """Erase from this device's own recording the request ``heard`` and what was played since ``reply_mark``."""
+        return None
+
     @abstractmethod
     async def join(self) -> None:
         """Enter the call. Raises if it cannot (the core does not retry)."""

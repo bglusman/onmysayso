@@ -305,6 +305,7 @@ class Connection:
         self.watch = list(hello.watch or []) if dev.gateway else []
         self.version = hello.version
         self.satellite_kind = hello.satellite_kind
+        self.stt_host = hello.stt_host
         log.info("hello ok device=%s kind=%s", dev.device_id, hello.client_kind)  # client_kind is informational
         smoke_router = (
             [tag] if self.smoke and (tag := getattr(self.cfg.brain, "smoke_router_feature", lambda: None)()) else []

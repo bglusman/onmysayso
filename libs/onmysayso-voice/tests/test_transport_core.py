@@ -3303,3 +3303,31 @@ def test_an_announcement_that_comes_when_nobody_is_listening_is_dropped_at_once(
         assert brain.states == [("ann-1", "dropped")]
 
     run(scenario())
+
+
+@pytest.mark.parametrize("words", ["marigold is the word", "off the record, marigold is the word", "Off-the-record: marigold"])
+def test_the_sound_of_a_request_off_the_record_and_of_its_reply_is_not_kept(tmp_path, words, caplog):
+    caplog.set_level(logging.DEBUG)
+    t, _, _, _, core = make(stt=StubTranscriber(words), chunks=2, raw_audio_dir=str(tmp_path), raw_audio_account=ADULT.identity)
+    off = "off" in words.lower()
+    incoming = QUIET(300) + LOUD(600) + QUIET(900)
+
+    async def script():
+        t.add_speaker(ADULT)
+        t.feed(ADULT.identity, incoming)
+        t.end_speaker(ADULT.identity)
+        await asyncio.sleep(0.1)
+
+    run(drive(core, t, script))
+    assert "marigold" not in caplog.text.lower() or not off, "nor is it in the device's log"
+    [call] = list(tmp_path.iterdir())
+    events = [json.loads(line) for line in (call / "events.jsonl").read_text().splitlines()]
+    with wave.open(str(call / next(e["file"] for e in events if e["event"] == "microphone_start"))) as recorded:
+        mic = recorded.readframes(recorded.getnframes())
+    with wave.open(str(call / events[0]["reply_file"])) as recorded:
+        reply = recorded.readframes(recorded.getnframes())
+    played = b"".join(chunk for chunk, _ in t.played)
+    assert played.strip(b"\0") and len(reply) == len(played) and len(mic) == len(incoming)
+    assert (reply == bytes(len(played))) is off
+    speech = incoming[300 * 32:900 * 32]
+    assert mic[300 * 32:900 * 32] == (bytes(len(speech)) if off else speech)

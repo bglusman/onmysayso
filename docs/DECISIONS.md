@@ -41,8 +41,11 @@ One question is answered for every turn, in one place, before anything else happ
    memory: all check the same `TurnAccess`. A gate counts as done only with a caller in production and a test that is refused through
    the real entrance.
 
-Privacy modes are separate from tiers: `normal`, `private` (kept for that person, no web, no hosted second model) and
-`off_the_record` (nothing is stored). The strictest of the device's default, the person's default and what was said wins.
+Privacy modes are separate from tiers: `normal`, `private` ("just for me": kept for that person, no web) and
+`off_the_record` (nothing is stored). Neither keeps the words from a hosted model that the settings allow; private records
+already saved are never sent to one, also when the mode comes from a device's setting. "Keep this at home"
+blocks every outside service, for the rest of the conversation too. The strictest of the device's default, the person's
+default and what was said wins.
 
 `core-py/README.md` explains the settings, `spec/README.md` what is proved, `docs/interfaces/client-protocol.md` what a client may ask for.
 

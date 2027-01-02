@@ -820,7 +820,7 @@ def select_turn_models(
         caps=decision.access.caps.value,
         guest=decision.guest,
         private_turn=decision.private_turn,
-        holds_private=decision.holds_private,
+        holds_private=decision.context_private,  # only what stays home keeps the hosted model away
         no_store=decision.no_store,
         own_private_reader=decision.own_private_reader,
         prefer_hosted=prefer_hosted,

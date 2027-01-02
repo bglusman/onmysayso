@@ -51,6 +51,7 @@ HOUSEHOLD_KEPT_S = 120.0  # what somebody announces to a room is not begun later
 DRAIN_TIMEOUT_S = 30.0  # a playout that has not finished after this long is cut, so it cannot hold the reply lock forever
 ECHO_GUARD_S = 0.3  # keep muting this long after a reply has been drained: the room's own echo outlives the queue
 BARGE_VERIFY_MS = 700  # speech over a reply that is captured before it is transcribed to see whether it is words
+OFF_THE_RECORD = re.compile(r"\boff[\s-]+the[\s-]+record\b", re.I)  # as the core's phrase
 RECORDING_MAX_S = 86400.0  # one recording covers at most this long
 BARGE_PAUSE_MAX_S = 3.0  # a reply that fell silent for somebody goes on after this long when no words came of it
 BARGE_VOICE_MS = 240  # voiced audio (by the speech model) speech over a reply needs before it is transcribed at all
@@ -624,6 +625,8 @@ class VoiceCore:
         self._audio_log: CallAudioLog | None = None
         self._recording_stopped = False
         self._child_training: ChildTraining | None = None
+        self._captures: dict[str, RawAudioCapture | None] = {}  # each speaker's microphone track in the open recording
+        self._off_record: dict[int, bool] = {}  # requests under way that were said off the record, by their sound
         self._floor = asyncio.Lock()  # one reply voice
         self._playing = False
         self._guard_s, self._muted_until, self._drain_timeout_s = guard_s, 0.0, drain_timeout_s
@@ -940,6 +943,7 @@ class VoiceCore:
         if self._raw_audio_dir and not self._recording_stopped and self._audio_log is None:
             self._open_recording(self._raw_audio_dir)
         capture, capture_log = self._capture(who), self._audio_log
+        self._captures[who.identity] = capture
         state = _SpeakerState()
         bg_tasks: set[asyncio.Task[None]] = set()
         worker = asyncio.create_task(self._work(transport, who, state, bg_tasks))
@@ -1117,6 +1121,7 @@ class VoiceCore:
                     if capture_log is not self._audio_log:
                         capture.close()
                         capture, capture_log = self._capture(who), self._audio_log
+                        self._captures[who.identity] = capture
                 if capture is not None and not self._recording_stopped:
                     capture.write(frame)  # best effort: a write failure stops the capture, not the call
                 loop_now = asyncio.get_running_loop().time()
@@ -1654,7 +1659,23 @@ class VoiceCore:
         except Exception as e:  # noqa: BLE001 - background second look must not crash the session
             log.warning("second_look for %s failed: %s", who.identity, type(e).__name__)
 
-    async def _turn(self, transport: Transport, who: Speaker, utt: bytes,
+    async def _turn(self, transport: Transport, who: Speaker, utt: bytes, *args: Any, **kwargs: Any) -> None:
+        """One request. "Off the record" in it: its sound and the reply's are taken out of the recordings again."""
+        audio_log = self._audio_log
+        reply_from = audio_log.reply.bytes_written if audio_log is not None else 0
+        own_from = transport.recording_mark()
+        try:
+            await self._answer_turn(transport, who, utt, *args, **kwargs)
+        finally:
+            if self._off_record.pop(id(utt), False):
+                if (capture := self._captures.get(who.identity)) is not None:
+                    capture.forget(utt)
+                if audio_log is not None:
+                    audio_log.reply.erase(reply_from)
+                    audio_log.event("forgotten", identity=who.identity)
+                transport.forget_recording(utt, own_from)
+
+    async def _answer_turn(self, transport: Transport, who: Speaker, utt: bytes,
                     bg_tasks: set[asyncio.Task[None]] | None = None, *, speech_end: float | None = None,
                     endpoint: float | None = None,
                     echo_of: Collection[_Spoken] = (), text: str | None = None,
@@ -1768,6 +1789,8 @@ class VoiceCore:
             mark("stt_start")
             text = (await self._stt.transcribe(stt_pcm)).strip()
             mark("stt_end")
+        if OFF_THE_RECORD.search(text):
+            self._off_record[id(utt)] = True  # read by ``_turn``, which holds ``utt`` until then
         if self._child_training is not None and not self._recording_stopped:
             training_reply = self._child_training.handle(who.identity, who.ceiling, text, utt)
             if training_reply is not None:

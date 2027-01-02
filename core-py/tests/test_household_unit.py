@@ -125,8 +125,8 @@ def test_authority_ceilings_and_call_time_dispatch_enforcement(tmp_path: Path) -
         return may_use_hosted(decision=decide_turn(ceiling=ceiling, user="Alice", mode=mode, guest_hint=False), prefer_hosted=prefer)
 
     assert hosted("adult", "normal") is True
-    assert hosted("adult", "private") is False
-    assert hosted("adult", "off_the_record") is False
+    assert hosted("adult", "private") is True  # "just for me": the household, not the companies
+    assert hosted("adult", "off_the_record") is True  # about saving
     assert hosted("adult", "normal", prefer=False) is False
     assert hosted("child", "normal") is False
 
