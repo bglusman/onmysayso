@@ -10,6 +10,8 @@ from dataclasses import replace
 from pathlib import Path
 
 import pytest
+from onmysayso_books.place import PlaceError
+from onmysayso_books.sources import UnreadableBook
 from onmysayso_books.account import AccountShelf
 from onmysayso_books.shelf import EbookShelf
 from onmysayso_books.sources import FolderSource, Library
@@ -198,7 +200,7 @@ def test_somebody_who_may_not_hear_the_books_cannot_go_on_with_one(tmp_path: Pat
     args = {"action": action, "room": "here"}
     out = tool.run(args, room_hint="!call:example.org", may_play_audiobooks=True, caller=caller.target)
     assert out == REFUSED_BOOK and len(caller.played) == 1 and caller.controls == []
-    allowed = tool.run(args, room_hint="!call:example.org", may_play_audiobooks=True, may_hear_account_books=True,
+    allowed = tool.run(args, room_hint="!call:example.org", may_play_audiobooks=True, may_hear_owner=True,
                        caller=caller.target)
     assert allowed != REFUSED_BOOK
 
@@ -208,4 +210,17 @@ def test_what_is_playing_names_the_book_only_to_who_may_hear_it(tmp_path: Path) 
     AccountBookPlayer(tool, caller.target).start(BookSummary(book_id, "Harbor Signal"))
     args = {"action": "now_playing", "room": "here"}
     assert "Harbor" not in tool.run(args, room_hint="!call:example.org", caller=caller.target)
-    assert "Harbor Signal" in tool.run(args, room_hint="!call:example.org", may_hear_account_books=True, caller=caller.target)
+    assert "Harbor Signal" in tool.run(args, room_hint="!call:example.org", may_hear_owner=True, caller=caller.target)
+
+
+@pytest.mark.parametrize(("error", "said"), [(PlaceError("down"), "couldn't reach"), (UnreadableBook("that book is gone"), "that book is gone")])
+def test_a_book_that_cannot_be_had_is_said(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, error: Exception, said: str) -> None:
+    tool, caller, _shelf, book_id = _reading(tmp_path)
+
+    def broken(*_a: object, **_k: object) -> None:
+        raise error
+
+    monkeypatch.setattr(tool.account_books.library, "open", broken)
+    status = AccountBookPlayer(tool, caller.target).start(BookSummary(book_id, "Harbor Signal"))
+    assert not status.playing and said in (status.problem or "")
+    tool.account_books._writer.shutdown()  # its thread, which the raised error would keep alive

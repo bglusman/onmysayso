@@ -1,4 +1,5 @@
-"""Where the owner's books come from, behind one interface: Booklore, a Calibre library, a plain folder of EPUB files.
+"""Where the owner's books come from, behind one interface: Booklore, an OPDS catalog (``opds``), a Calibre library, a plain
+folder of EPUB files.
 
 A ``BookSource`` lists its books (``books``, from which ``find`` and ``reading`` follow), hands out the file of one (``fetch``)
 and keeps the place in it (``place`` returns a ``Bookmark``: where to start, and saving what was heard). A place is
@@ -18,11 +19,12 @@ import urllib.parse
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path
+from typing import Any
 
 from onmysayso_books.booklore import BookloreClient, ReadingSession, match_books, resolve_book_place
 from onmysayso_books.epub import Book, Sentence
 from onmysayso_books.mobi import read_book
-from onmysayso_books.place import PlaceError, TextPlace
+from onmysayso_books.place import PlaceAuthError, PlaceError, TextPlace
 from onmysayso_books.shelf import EbookShelf, inside
 
 log = logging.getLogger(__name__)
@@ -32,6 +34,7 @@ Place = tuple[int, int]  # (chapter, sentence) of the chapters that are read alo
 _BOOKLORE_FORMATS = ("epub", "mobi", "azw3", "azw", "prc")
 MAX_CACHED_BOOKS = 5
 MAX_CALIBRE_BOOKS = 100_000
+MAX_LOOKED_UP = 3  # how many matches have their file fetched to ask KOReader for a place
 
 
 class SourceUnavailable(RuntimeError):
@@ -60,6 +63,13 @@ class ShelfBook:
     @property
     def in_progress(self) -> bool:
         return self.started and not self.finished
+
+
+def keep_last(folder: Path, newest: Path, count: int) -> None:
+    """Remove all but ``newest`` and the ``count - 1`` latest other files of a download folder."""
+    others = sorted((p for p in folder.iterdir() if p.is_file() and p != newest), key=lambda p: p.stat().st_mtime)
+    for old in others[: max(0, len(others) - (count - 1))]:
+        old.unlink(missing_ok=True)
 
 
 def _sentence(book: Book, place: Place) -> Sentence:
@@ -115,6 +125,13 @@ class BookSource:
     def reading(self) -> list[ShelfBook]:
         return sorted((b for b in self.books() if b.in_progress), key=lambda b: b.last_read_at or 0.0, reverse=True)
 
+    def candidates(self, query: str) -> list[ShelfBook]:
+        """The books ``query`` is matched against; a source that can search returns fewer than all of them."""
+        return self.books()
+
+    def remember(self, book_id: str) -> None:
+        """A book was opened or has a known place: a source that cannot list what is being read keeps note of it."""
+
     def owns(self, book_id: str) -> bool:
         raise NotImplementedError
 
@@ -154,9 +171,7 @@ class BookloreSource(BookSource):
         if fmt not in _BOOKLORE_FORMATS:
             raise UnreadableBook(f"{record.title} is not an EPUB or MOBI file, so I can't read it aloud")
         path = self.client.fetch(number, self.cache / f"{number}.{fmt}")
-        cached = sorted((p for p in self.cache.iterdir() if p.is_file() and p != path), key=lambda p: p.stat().st_mtime)
-        for old in cached[: max(0, len(cached) - (MAX_CACHED_BOOKS - 1))]:
-            old.unlink(missing_ok=True)
+        keep_last(self.cache, path, MAX_CACHED_BOOKS)
         return path
 
     def place(self, book_id: str, path: Path, book: Book, *, restart: bool = False) -> Bookmark:
@@ -190,7 +205,7 @@ class BookloreSource(BookSource):
         return Bookmark(start, write, restart=restart)
 
 
-class _OwnPlaces(BookSource):
+class OwnPlaces(BookSource):
     """A source that keeps no reading places: SaySo's own private file does."""
 
     def __init__(self, places: EbookShelf) -> None:
@@ -220,7 +235,7 @@ class _OwnPlaces(BookSource):
         return Bookmark((chapter, sentence), write, restart=restart)
 
 
-class FolderSource(_OwnPlaces):
+class FolderSource(OwnPlaces):
     """A plain folder of EPUB files (``media.ebooks.folder``), with the places the speaker tool keeps for the same folder."""
 
     name = "the ebook folder"
@@ -247,7 +262,7 @@ class FolderSource(_OwnPlaces):
         return entry.path
 
 
-class CalibreSource(_OwnPlaces):
+class CalibreSource(OwnPlaces):
     """A Calibre library folder: ``metadata.db`` opened read-only, books that have an EPUB."""
 
     name = "the Calibre library"
@@ -307,23 +322,28 @@ def _same_book(book: ShelfBook) -> tuple[str, frozenset[str]]:
 
 class Library:
     """Several sources as one. A book held by two is offered once: the copy that is being read, else the first source's.
-    ``failed`` names the sources that did not answer the last time they were asked."""
+    ``koreader`` (``koreader_places.KoreaderPlaces``) is the place that goes before every source's own. ``failed`` names
+    what did not answer the last time it was asked."""
 
-    def __init__(self, sources: Sequence[BookSource]) -> None:
+    def __init__(self, sources: Sequence[BookSource], *, koreader: Any = None) -> None:
         self.sources = tuple(sources)
+        self.koreader = koreader
         self.failed: tuple[str, ...] = ()
 
-    def books(self) -> list[ShelfBook]:
+    def _gather(self, ask: Callable[[BookSource], list[ShelfBook]]) -> list[ShelfBook]:
         chosen: dict[tuple[str, frozenset[str]], ShelfBook] = {}
         failed = []
+        known = self.koreader.known_places() if self.koreader is not None else {}
         for source in self.sources:
             try:
-                found = source.books()
+                found = ask(source)
             except (PlaceError, SourceUnavailable, OSError, sqlite3.Error) as exc:
                 log.warning("books: %s did not answer: %s", source.name, type(exc).__name__)
-                failed.append(source.name)
+                failed.append(source.name + (" (the login was refused)" if isinstance(exc, PlaceAuthError) else ""))
                 continue
             for book in found:
+                if seen := known.get(book.book_id):
+                    book = _placed(book, seen)
                 held = chosen.get(_same_book(book))
                 if held is None or _better(book) > _better(held):
                     chosen[_same_book(book)] = book
@@ -332,9 +352,32 @@ class Library:
             raise SourceUnavailable(" and ".join(failed))
         return list(chosen.values())
 
+    def books(self) -> list[ShelfBook]:
+        return self._gather(lambda source: source.books())
+
     def find(self, query: str) -> list[ShelfBook]:
-        found: list[ShelfBook] = match_books(self.books(), query)  # type: ignore[arg-type,assignment]
+        found: list[ShelfBook] = match_books(self._gather(lambda source: source.candidates(query)), query)  # type: ignore[arg-type,assignment]
+        if self.koreader is not None and len(found) <= MAX_LOOKED_UP:
+            found = [self._look_up(book) for book in found]
         return found
+
+    def _look_up(self, book: ShelfBook) -> ShelfBook:
+        """With the KOReader place of the file, which may belong to another login than the source's."""
+        if not book.readable:
+            return book
+        source = self.source_of(book.book_id)
+        try:
+            seen = self.koreader.look(book.book_id, source.fetch(book.book_id))
+        except UnreadableBook:
+            return book
+        except (PlaceError, SourceUnavailable, OSError) as exc:
+            log.warning("books: no KOReader place: %s", type(exc).__name__)
+            self.failed = (*self.failed, self.koreader.name)
+            return book
+        if seen is None:
+            return book
+        source.remember(book.book_id)
+        return _placed(book, seen)
 
     def reading(self) -> list[ShelfBook]:
         return sorted((b for b in self.books() if b.in_progress), key=lambda b: b.last_read_at or 0.0, reverse=True)
@@ -356,7 +399,16 @@ class Library:
         book = replace(book, chapters=tuple(c for c in book.chapters if c.sentences))
         if not book.active_chapters:
             raise UnreadableBook("that book has no readable text")
-        return path, book, source.place(book_id, path, book, restart=restart)
+        mark = source.place(book_id, path, book, restart=restart)
+        source.remember(book_id)
+        if self.koreader is not None:
+            mark = self.koreader.over(book_id, path, book, mark, restart=restart)
+        return path, book, mark
+
+
+def _placed(book: ShelfBook, seen: dict[str, Any]) -> ShelfBook:
+    return replace(book, started=True, pct=float(seen.get("pct") or 0.0), last_read_at=seen.get("at") or book.last_read_at,
+                   finished=bool(seen.get("finished")))
 
 
 def _better(book: ShelfBook) -> tuple[bool, bool, float]:

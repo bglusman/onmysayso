@@ -989,6 +989,8 @@ class MediaTool:
                 problems.append(f"media.audiobookshelf: {e.reason}")
         if self.ebooks is not None and (problem := self.ebooks.problem()):
             problems.append(f"media.ebooks: {problem}")
+        if self.account_books is not None:
+            problems.extend(f"books: {name} did not answer" for name in self.account_books.check())
         return problems
 
     def phrases(self) -> list[str]:
@@ -1054,6 +1056,8 @@ class MediaTool:
                     grant.on_state("paused", grant.position_s, grant.volume, None)
                 except Exception as exc:  # noqa: BLE001 - shutdown must not fail
                     log.warning("could not save satellite position on shutdown: %s", type(exc).__name__)
+        if self.account_books is not None:
+            self.account_books.flush()
 
     def disconnect_caller(self, session_id: str) -> None:
         """Revoke all stream grants and forget state for a disconnected satellite session."""
@@ -1071,7 +1075,7 @@ class MediaTool:
             said: str | None = None, about_books: bool = False, may_send_out: bool = False,
             followup_rooms: Iterable[str] = (), last_room: str | None = None,
             on_room: Callable[[str], None] | None = None, room_blocked: set[str] | None = None,
-            caller: CallerTarget | None = None, may_hear_account_books: bool = False) -> str:
+            caller: CallerTarget | None = None, may_hear_owner: bool = False) -> str:
         """One call. Never raises; failures come back as text for the model to explain (no ids, no URLs, no tokens).
         ``may_play_audiobooks``: the turn is an identified adult's. The library and its saved place are the household's, so
         any other turn (a guest, a teen, nobody identified) cannot start or resume a book. Pausing or stopping a book an
@@ -1124,7 +1128,7 @@ class MediaTool:
                 return self._tag_followup(self._told(args, room, out), said)
             if action == "resume" and not may_play_audiobooks and self._holds_book(entity):
                 return REFUSED_BOOK
-            if not may_hear_account_books and self._holds_account_book(entity):
+            if not may_hear_owner and self._holds_account_book(entity):
                 if action in ("resume", "next", "previous"):
                     return REFUSED_BOOK
                 if action == "now_playing":

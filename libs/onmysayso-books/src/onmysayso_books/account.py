@@ -11,7 +11,7 @@ from typing import Any
 
 from onmysayso_books.epub import Book
 from onmysayso_books.shelf import EbookEntry, EbookShelf, EpubDrmError, is_drm_protected
-from onmysayso_books.sources import Bookmark, Library, Place
+from onmysayso_books.sources import Bookmark, Library, Place, SourceUnavailable
 
 log = logging.getLogger(__name__)
 
@@ -37,6 +37,14 @@ class AccountShelf(EbookShelf):
 
     def owns(self, item_id: str) -> bool:
         return any(source.owns(item_id) for source in self.library.sources)
+
+    def check(self) -> tuple[str, ...]:
+        """The sources that do not answer."""
+        try:
+            self.library.books()
+        except SourceUnavailable:
+            pass  # ``failed`` names them
+        return self.library.failed
 
     def flush(self) -> None:
         """Wait until every place heard so far has been written."""

@@ -5,6 +5,9 @@ from __future__ import annotations
 
 from dataclasses import replace
 
+from onmysayso_books.place import PlaceError
+from onmysayso_books.sources import SourceUnavailable, UnreadableBook
+
 from onmysayso_tools.books_skill import BookSummary, ReadingStatus
 from onmysayso_tools.media import CallerTarget, MediaTool
 
@@ -14,7 +17,12 @@ class AccountBookPlayer:
         self.media, self.caller = media, caller
 
     def start(self, book: BookSummary, *, rewind_s: float = 0.0, restart: bool = False) -> ReadingStatus:
-        problem = self.media.read_account_book(book.book_id, book.title, book.author, caller=self.caller, restart=restart)
+        try:
+            problem = self.media.read_account_book(book.book_id, book.title, book.author, caller=self.caller, restart=restart)
+        except UnreadableBook as exc:
+            problem = str(exc)
+        except (PlaceError, SourceUnavailable):
+            problem = f"I couldn't reach where {book.title} or its reading place is kept, so I haven't started it."
         st = self.status()
         if problem or st is None:
             return ReadingStatus(book.book_id, book.title, book.author, playing=False, problem=problem)

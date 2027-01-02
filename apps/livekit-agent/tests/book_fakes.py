@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import io
 import json
 import threading
@@ -49,6 +50,9 @@ class FakeBooklore:
         self.books = {1: _record(1, "The Salt Almanac", "C. Compass", 50.0), 2: _record(2, "Harbour Lights", "Ida Sund", None)}
         self.paths: list[str] = []
         self.saved: list[dict[str, Any]] = []
+        self.koreader: dict[str, dict[str, Any]] = {}  # the places of the login a KOReader syncs with, by file hash
+        files = {i: epub_bytes(b["metadata"]["title"], b["metadata"]["authors"][0]) for i, b in self.books.items()}
+        self.files = files
         owner = self
 
         class Handler(BaseHTTPRequestHandler):
@@ -62,13 +66,37 @@ class FakeBooklore:
 
             def do_GET(self) -> None:
                 owner.paths.append(self.path)
+                if self.path.startswith("/api/koreader/"):
+                    assert self.headers["x-auth-user"] == "device"
+                    place = owner.koreader.get(self.path.rsplit("/", 1)[1])
+                    return self._send(404) if place is None else self._send(200, json.dumps(place).encode())
+                if self.path.startswith("/api/v1/opds"):
+                    return self._catalog()
                 parts = self.path.strip("/").split("/")[3:]
                 if not parts:
                     return self._send(200, json.dumps(list(owner.books.values())).encode())
                 book = owner.books[int(parts[0])]
                 if parts[1:] == ["content"]:
-                    return self._send(200, epub_bytes(book["metadata"]["title"], book["metadata"]["authors"][0]))
+                    return self._send(200, files[int(parts[0])])
                 self._send(200, json.dumps(book).encode())
+
+            def _catalog(self) -> None:
+                if self.headers.get("Authorization") != "Basic " + base64.b64encode(f"catalog:{PASSWORD}".encode()).decode():
+                    return self._send(401)
+                if self.path.endswith("/download"):
+                    return self._send(200, files[int(self.path.split("/")[-2])])
+                entries = "".join(
+                    f"<entry><id>urn:{i}</id><title>{b['metadata']['title']}</title><author><name>{b['metadata']['authors'][0]}</name></author>"
+                    f'<link rel="http://opds-spec.org/acquisition" type="application/epub+zip" href="/api/v1/opds/{i}/download"/></entry>'
+                    for i, b in owner.books.items())
+                self._send(200, f'<feed xmlns="http://www.w3.org/2005/Atom">{entries}</feed>'.encode())
+
+            def do_PUT(self) -> None:
+                owner.paths.append(self.path)
+                assert self.headers["x-auth-user"] == "device"
+                body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+                owner.koreader[body["document"]] = body
+                self._send(200, b"{}")
 
             def do_POST(self) -> None:
                 owner.paths.append(self.path)

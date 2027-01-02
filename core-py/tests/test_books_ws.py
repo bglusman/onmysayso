@@ -110,7 +110,7 @@ def _turns(
     cfg = build_household_config(parse_config(raw), decision_client=none, skills=SkillRegistry([twice]))
     brain = cfg.brain
     assert brain is not None and brain._book_shelf is not None
-    brain._book_shelf._transport = shelf
+    brain._book_shelf["home"].sources[0].client._transport = shelf  # type: ignore[attr-defined]
     if playing:
         monkeypatch.setattr(brain._places["home"].quieter, "asked_here", lambda _room, said, **_k: {"action": "stop"} if said == "stop" else None)
     if paused:  # an audiobook of ours that is on the room's speaker and not playing

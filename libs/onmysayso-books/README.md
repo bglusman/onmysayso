@@ -32,5 +32,5 @@ then `uv run --package onmysayso-books pytest libs/onmysayso-books/tests`.
 
 ## Sources (`sources.py`)
 `BookSource` is the one interface: `books`, `find`, `reading`, `fetch`, and `place` (where to start, and saving what was heard).
-`BookloreSource`, `CalibreSource` and `FolderSource` implement it; `Library` combines them. To add another, subclass `BookSource`
-(or the base that keeps places in SaySo's own file) and add it in the core's `_init_books`. The core's settings are in `core-py/README.md`.
+`BookloreSource`, `OpdsSource`, `CalibreSource` and `FolderSource` implement it; `KoreaderPlaces` puts a KOReader sync login's place before theirs; `Library` combines them. To add another, subclass `BookSource`
+(or the base that keeps places in SaySo's own file) and add it in `wiring.open_shelves`. The core's settings are in `core-py/README.md`.

@@ -144,6 +144,8 @@ HOUSEHOLD: dict[str, Kind] = {
     "books": GOES, "books.url": GOES, "books.user": more(always, "The books and reading places of another account are opened.", owner=True), "books.password_env": GOES,
     "books.calibre": more(set_to_something, "The books of a Calibre library on this computer are read to their owner.", owner=True),
     "books.tts": GOES, "books.tts.*": GOES, "books.voice": N,
+    "books.opds": GOES, "books.opds.url": GOES, "books.opds.user": more(always, "The books of another catalog account are opened.", owner=True), "books.opds.password_env": GOES,
+    "books.koreader": GOES, "books.koreader.url": GOES, "books.koreader.user": more(always, "The reading places of another account are read and written.", owner=True), "books.koreader.password_env": GOES,
     "books.owner": more(always, "Another person is answered from the book account.", owner=True), "books.other_adults": more(on, "Every grown-up it recognizes may hear what is being read.", default=False, owner=True),
     "programs": N, "programs.max_runtime_s": N, "programs.max_tool_calls": N, "programs.max_sleep_s": N, "programs.max_instructions": N, "programs.foreground_s": N, "programs.background_s": N,
     "programs.background_per_person": N,
