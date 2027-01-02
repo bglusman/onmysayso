@@ -15,7 +15,7 @@ from onmysayso_voice.hosted_tts import SpokenVoice
 from onmysayso_voice.speakerid.access import TurnAccess
 from onmysayso_voice.transport.fake import StubSynthesizer
 from onmysayso_voice.transport.types import HostedVoiceLine, VoicePermit
-sys.path.insert(0, str(Path(__file__).resolve().parent))
+sys.path.append(str(Path(__file__).resolve().parent))
 from test_client_capabilities import _FakeSession, _FakeWS
 
 CORE = {"url": "ws://127.0.0.1:1/ws", "device_id": "d1", "token_env": "T"}

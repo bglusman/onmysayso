@@ -19,7 +19,7 @@ from onmysayso_voice.hosted_tts import SpokenVoice, no_redirect_opener
 from onmysayso_voice.transport import VoiceCore
 from onmysayso_voice.transport.fake import FakeTransport, StubSynthesizer, StubTranscriber
 from onmysayso_voice.transport.types import HostedVoiceLine, VoicePermit
-sys.path.insert(0, str(Path(__file__).resolve().parent))
+sys.path.append(str(Path(__file__).resolve().parent))
 from test_stream_first_sentence import ADULT, LONG, run, say, sentence
 
 KEY = "fake-key-for-tests"
@@ -201,10 +201,20 @@ def call(brain, texts=("tell me",), *, stream=True, **kw):
     return t, core, local, service
 
 
-def hear(t, core, times: int = 1) -> None:
+async def until(cond) -> None:
+    """Waits for what the test is about, never for a length of time: a busy computer may stop for a while."""
+    end = asyncio.get_running_loop().time() + 10.0
+    while not cond():
+        assert asyncio.get_running_loop().time() < end, "never happened"
+        await asyncio.sleep(0.01)
+
+
+def hear(t, core, done, times: int = 1) -> None:
+    """``times`` requests, each after what ``done(n)`` says of the reply before it."""
     async def script():
-        for _ in range(times):
-            await say(t, ADULT, 0.4)
+        for n in range(1, times + 1):
+            await say(t, ADULT)
+            await until(lambda n=n: done(n) and not core._floor.locked())
 
     run(core, t, script)
 
@@ -213,7 +223,7 @@ def hear(t, core, times: int = 1) -> None:
 @pytest.mark.parametrize("ok", [True, False])
 def test_a_reply_is_hosted_only_when_marked(stream: bool, ok: bool) -> None:
     t, core, local, service = call(Marked([("The weather is fine. ", ok), ("Take a coat.", ok)]), stream=stream)
-    hear(t, core)
+    hear(t, core, lambda _n: "coat" in " ".join(service.asked if ok else local.said))
     said = " ".join(service.asked if ok else local.said)
     assert "fine" in said and "coat" in said
     assert (local.said if ok else service.asked) == []
@@ -227,20 +237,20 @@ def test_a_brain_that_marks_nothing_keeps_the_local_voice() -> None:
             return "Hello to you."
 
     t, core, local, service = call(Old([]))
-    hear(t, core)
+    hear(t, core, lambda _n: local.said)
     assert local.said == ["Hello to you."] and service.asked == []
 
 
 def test_what_follows_an_unmarked_piece_stays_at_home() -> None:
     first = "The weather today is fine. "
     t, core, local, service = call(Marked([(first, True), ("Your test result came back.", False)]))
-    hear(t, core)
+    hear(t, core, lambda _n: local.said)
     assert service.asked == [first.strip()] and local.said == ["Your test result came back."]
 
 
 def test_the_line_said_while_a_tool_runs_is_local_and_the_marked_reply_is_not() -> None:
     t, core, local, service = call(Marked([("All done now.", True)], interim="Just a moment.", waits=0.2))
-    hear(t, core)
+    hear(t, core, lambda _n: service.asked)
     assert local.said == ["Just a moment."] and service.asked == ["All done now."]
 
 
@@ -248,7 +258,7 @@ def test_the_line_said_while_a_tool_runs_is_local_and_the_marked_reply_is_not() 
 def test_go_on_uses_the_voice_the_reply_had(ok: bool) -> None:
     brain = Marked([(LONG, ok)])
     t, core, local, service = call(brain, ("tell me", "go on"), reply_target_words=40)
-    hear(t, core, 2)
+    hear(t, core, lambda n: len(service.asked if ok else local.said) >= n, times=2)
     assert brain.calls == 1
     used, unused = (service.asked, local.said) if ok else (local.said, service.asked)
     assert used[-1] == " ".join(sentence(18, c) for c in "cd") and unused == []
@@ -258,9 +268,9 @@ def test_a_notice_without_the_mark_is_local() -> None:
     t, core, local, service = call(Marked([]))
 
     async def script():
-        await asyncio.sleep(0.05)
+        await until(lambda: core._transport is not None)
         core._on_notify(ADULT.identity, "timer", "Your pasta timer is done.", "pasta", 60)
-        await asyncio.sleep(0.3)
+        await until(lambda: local.said)
 
     run(core, t, script)
     assert local.said == ["Your pasta timer is done."] and service.asked == []
@@ -272,12 +282,12 @@ def test_a_notice_the_core_marked_is_said_by_the_hosted_voice(household: bool) -
     line = HostedVoiceLine("Your timer is done.")
 
     async def script():
-        await asyncio.sleep(0.05)
+        await until(lambda: core._transport is not None)
         if household:
             core._on_household_notify(ADULT.identity, "ann-1", line, 60)
         else:
             core._on_notify(ADULT.identity, "timer", line, None, 60)
-        await asyncio.sleep(0.3)
+        await until(lambda: service.asked)
 
     run(core, t, script)
     assert service.asked == ["Your timer is done."] and local.said == []
@@ -292,9 +302,9 @@ def test_other_words_put_in_place_of_a_marked_notice_are_local() -> None:
     t.roster = unreadable
 
     async def script():
-        await asyncio.sleep(0.05)
+        await until(lambda: core._transport is not None)
         core._on_notify(ADULT.identity, "timer", HostedVoiceLine("Your timer is done."), None, 60)
-        await asyncio.sleep(0.3)
+        await until(lambda: local.said)
 
     run(core, t, script)
     assert local.said == ["A timer is done."] and service.asked == []
