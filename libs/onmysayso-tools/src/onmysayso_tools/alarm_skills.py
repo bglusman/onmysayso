@@ -17,6 +17,7 @@ from onmysayso_tools.form import (
     FormStore, FormTurnCall, FormTurnOutcome, HandOn, MultiChoiceClient, OpenForm,
 )
 from onmysayso_tools.skill_spec import Asker, PolicyLimit, Skill, SkillLlm, SkillResult, SkillStatus, speak_tool_result
+from onmysayso_tools.spoken_words import TAKEN_BACK_RE
 from onmysayso_voice.speakerid.access import Cap
 
 REMIND_OTHERS_DECISION, ALARM_STOP_DECISION, DEFAULT_SNOOZE_MIN = "remind_others", "alarm_stop", 9
@@ -720,6 +721,8 @@ def _reminder_turn(call: FormTurnCall) -> FormTurnOutcome | None:
         return back
     if _LEAD_NEG_RE.match(text) or _COND_RE.search(text):
         return HandOn("negated" if _LEAD_NEG_RE.match(text) else "conditional")
+    if TAKEN_BACK_RE.search(text):
+        return HandOn("negated")
     if (_ALARM_RE.search(text) and _SET_ALARM_LEAD_RE.match(text) and not re.search(r"\breminders?\b", text, re.I)) or not _REMIND_RE.search(text) or re.search(r"\blists?\s+of\s+reminders?\b", text, re.I):
         return HandOn("not_reminder")
     if _LIST_START_RE.match(text) and not re.match(r"tell\s+me\s+something\b", text, re.I):
