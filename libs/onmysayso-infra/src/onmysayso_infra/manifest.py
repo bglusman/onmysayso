@@ -61,6 +61,7 @@ INSTALL_PARAMS: dict[str, tuple[set[str], set[str]]] = {
     "secret-file": ({"path", "mode", "names"}, set()),
     "unit": ({"name"}, {"content", "content_file", "env_file", "env_names"}),
     "tree": ({"dest", "commit"}, set()),
+    "staging": ({"dest", "commit"}, set()),   # the same, beside the code in use: to try a commit before it replaces anything
     "run": ({"argv", "check", "undo"}, {"leaves_behind", "timeout", "creates", "restore"}),
 }
 STEP_ID = re.compile(r"^[a-z0-9][a-z0-9-]*$")

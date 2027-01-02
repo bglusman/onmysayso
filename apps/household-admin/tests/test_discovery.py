@@ -505,6 +505,8 @@ def test_household_admin_manifest_is_loopback_default_isolated_and_hardened(tmp_
     steps, summary_lines = _admin_steps(tmp_path)
     assert list(steps) == [
         "household-admin/user",
+        "household-admin/prebuild-source",
+        "household-admin/prebuild",
         "household-admin/source",
         "household-admin/venv",
         "household-admin/apply-helper",
