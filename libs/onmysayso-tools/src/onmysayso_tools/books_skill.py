@@ -13,7 +13,7 @@ from __future__ import annotations
 
 import logging
 import re
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from typing import Any, Protocol
 
@@ -38,6 +38,8 @@ log = logging.getLogger(__name__)
 BOOKS_DECISION = "books"
 DEFAULT_REWIND_S = 30.0
 _MAX_DISAMBIG_OPTIONS = 3
+# What a model is told when it asks the skill for what is left to whatever else plays.
+LEFT_ELSEWHERE = "The books skill cannot do that here. Use the media tool for whatever plays."
 
 _LEAD_POLITE_RE = re.compile(
     r"^(?:(?:hey|hi|hello|please|thanks|thank\s+you|okay|ok|alright|well|so|"
@@ -357,6 +359,67 @@ def _for_something_else(intent: BooksIntent, text: str, host: BooksHost) -> bool
         return True
     # Beside audiobooks, "what chapter am I on" may be about one of those: only "... book" is the shelf's.
     return host.other_playback and re.search(r"\bbook\b", text, re.I) is None
+
+
+class _Shelf(Protocol):
+    """The part of a Booklore client that is asked."""
+
+    def reading(self) -> list[Any]: ...
+    def find(self, query: str) -> list[Any]: ...
+
+
+def _book_summary(book: Any) -> BookSummary:
+    """One Booklore record for this skill. The web reader and KOReader share one "last read" time on the server, so of two
+    places the further one is taken, as ``resolve_book_place`` does for a tie."""
+    read = [pct for pct in (book.progress.epub_percentage, book.progress.koreader_percentage) if pct is not None]
+    return BookSummary(book.book_id, book.title, book.author, last_read_at=book.latest_read_at, pct=max(read, default=0.0))
+
+
+@dataclass(frozen=True)
+class ShelfHost:
+    """The ``BooksHost`` of one turn: a Booklore shelf, the ``books`` decision and what plays in the place."""
+
+    _shelf: _Shelf
+    _decide: Callable[[BooksFacts], BooksOutcome]
+    _place: Any  # its ``media`` tool and the one that quietens a room, either of which may be None
+    _room: str | None
+    _device_id: str
+    speaker_profile: str
+    speaker_guest: bool
+    speaker_child: bool
+    speaker_voice_known: bool
+    perhaps_the_tv: bool
+    private_turn: bool
+    speaker_is_owner: bool
+    owner_set: bool
+    other_adults: bool
+    _on_read: Callable[[], None]  # what comes off the shelf is the owner's: the reply is kept private
+    player: BookPlayer | None = None  # nothing reads a Booklore book aloud on a device yet
+
+    @property
+    def other_playback(self) -> bool:
+        """Audiobooks or ebooks can be played by other means."""
+        media = self._place.media
+        return media is not None and ((media.config.audiobooks and media.abs is not None) or media.ebooks is not None)
+
+    def decide(self, facts: BooksFacts) -> BooksOutcome:
+        return self._decide(facts)
+
+    def playing_here(self) -> bool:
+        here = self._place.quieter
+        return here is not None and (here.holds_book_here(self._room)
+                                     or here.asked_here(self._room, "stop", device_id=self._device_id) is not None)
+
+    def reading(self) -> list[BookSummary]:
+        return self._read(self._shelf.reading())
+
+    def find(self, query: str) -> list[BookSummary]:
+        return self._read(self._shelf.find(query))
+
+    def _read(self, books: list[Any]) -> list[BookSummary]:
+        if books:
+            self._on_read()
+        return [_book_summary(b) for b in books]
 
 
 def _format_minutes(minutes: float | None) -> str:
