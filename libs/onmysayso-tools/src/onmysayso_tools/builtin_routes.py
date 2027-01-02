@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from typing import Any
 
 from onmysayso_tools.alarm_skills import ALARM_SKILL, REMINDER_SKILL
@@ -11,6 +11,7 @@ from onmysayso_tools.books_skill import BOOKS_SKILL
 from onmysayso_tools.calculator_skill import CALCULATOR_SKILL
 from onmysayso_tools.light_skill import LIGHTS_SKILL, make_lights_skill
 from onmysayso_tools.list_skill import LISTS_SKILL, ListSettings, make_lists_skill, parse_list_settings
+from onmysayso_tools.media_skill import MEDIA_SKILL, parse_music_settings
 from onmysayso_tools.skill_spec import Skill
 from onmysayso_tools.timer_routes import TIMER_ROUTES
 from onmysayso_tools.weather_skill import WEATHER_SKILL
@@ -27,13 +28,26 @@ BUILTIN_ROUTE_GROUPS: dict[str, tuple[Skill, ...]] = {
     "alarms": (ALARM_SKILL,),
     "reminders": (REMINDER_SKILL,),
     "calculator": (CALCULATOR_SKILL,),
+    "media": (MEDIA_SKILL,),
 }
 
 BUILTIN_ROUTE_NAMES: tuple[str, ...] = tuple(BUILTIN_ROUTE_GROUPS)
 
 _SETTINGS_PARSERS: dict[str, Any] = {
     "lists": parse_list_settings,
+    MEDIA_SKILL.name: parse_music_settings,
 }
+
+
+def equipped_routes(names: Sequence[str], places: Iterable[Any]) -> tuple[str, ...]:
+    """``names`` without the groups that no place of the household has the equipment for."""
+    speakers = any(place.media is not None for place in places)
+    return tuple(name for name in names if name != "media" or speakers)
+
+
+def place_skill_extra(place: Any) -> dict[str, Any]:
+    """Per-turn settings, by skill name, that come from the equipment of the place."""
+    return {} if place.media is None else {MEDIA_SKILL.name: place.media.skill_context()}
 
 
 def validate_skill_settings(raw_skills: Mapping[str, Any]) -> dict[str, Any]:
