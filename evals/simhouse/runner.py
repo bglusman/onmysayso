@@ -8,7 +8,7 @@ import tempfile
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 from onmysayso_voice.speakerid.policy import ProfileStore
 
@@ -17,6 +17,7 @@ from evals.simhouse.clock import SimClock
 from evals.simhouse.core_ws import RealCoreBridge
 from evals.simhouse.house import SimBridge, build_sim_brain, timer_rows
 from evals.simhouse.satellites import (
+    _wait_until,
     _setup_profiles,
     run_on_computer,
     run_on_matrix_call,
@@ -162,6 +163,7 @@ async def _run_async(
             tv_toggle: Any,
             wait_idle: Any,
             wait_listening: Any | None = None,
+            announced: Callable[[], int] | None = None,
             guard_s: float = 0.0,
         ) -> None:
             for idx_line, ln in enumerate(scene.lines):
@@ -200,10 +202,15 @@ async def _run_async(
                         await asyncio.sleep(min(dur, 0.15) if speed == "fast" else dur)
                     elif ev == "timers_due":
                         await asyncio.sleep(0.03)
-                        for (tid,) in brain.timers._db.execute("SELECT id FROM timers WHERE fired IN (0, 3)").fetchall():
+                        before = announced() if announced is not None else 0
+                        due = brain.timers._db.execute("SELECT id FROM timers WHERE fired IN (0, 3)").fetchall()
+                        for (tid,) in due:
                             brain.timers._db.execute("UPDATE timers SET due_epoch = ? WHERE id = ?", (time.time() - 0.01, tid))
                             brain.timers._schedule_task(tid, time.time())
                         await asyncio.sleep(0.12)
+                        # Only a ring that has been said opens the window for a bare "stop": a busy machine says it late.
+                        if announced is not None and due:
+                            await _wait_until(lambda before=before: announced() > before, 5.0)
                     elif ev == "seed_memory":
                         from onmysayso_memory.memory import Event
 

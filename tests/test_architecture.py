@@ -486,6 +486,13 @@ def test_the_web_client_is_scanned_and_listens_only():
     assert egress_violations({k: v for k, v in sources().items() if k in ("server.py", "devices.py", "mock_brain.py")}) == []
 
 
+def test_only_one_module_of_the_core_reaches_the_speech_servers():
+    speaks = re.compile(r"\bwyoming\b|\bwyoming_client\b")
+    src = sources()
+    assert [n for n, text in src.items() if n.startswith(CORE_PY_PREFIX) and speaks.search(text)] == [CORE_PY_PREFIX + "web_voice.py"]
+    assert not speaks.search(src["server.py"])  # the web client is handed its ears and voice
+
+
 def test_the_chatterbox_tts_server_is_scanned_and_listens_only():
     src = sources()
     assert CHATTERBOX_SERVER in src and CHATTERBOX_SERVER not in EGRESS
