@@ -27,7 +27,8 @@ wake = ["sentencepiece>=0.2"]
 onmysayso-providers = { workspace = true }
 
 [dependency-groups]
-dev = ["pytest>=8"]
+# kaldi-native-fbank: the tests of the ecapa and wespeaker_* front end make the reference features with it.
+dev = ["pytest>=8", "kaldi-native-fbank>=1.23.3"]
 
 [build-system]
 requires = ["hatchling"]

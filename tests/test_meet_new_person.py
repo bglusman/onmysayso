@@ -1379,6 +1379,7 @@ def test_round3_server_announces_manage_setting_and_blocks_non_gateway_remove(tm
                 saves_requests=False,
                 announce_ha_only=False,
                 voice_newcomers_can_manage=flag,
+                voice_newcomer_default_kind="adult",
                 router_features=(),
                 smoke_router_feature=lambda: None,
                 on_speaker_message=lambda *_a, **_k: None,
@@ -1394,7 +1395,8 @@ def test_round3_server_announces_manage_setting_and_blocks_non_gateway_remove(tm
             conn = Connection(cfg, ws.receive, ws.send, peer="127.0.0.1", encrypted=True, has_origin=False, refused=RefusedLogins(cfg.clock, devices))  # type: ignore[arg-type]
             await conn.handshake()
             hello_ok = ws.sent[-1]
-            assert ("voice_newcomers_can_manage" in hello_ok["features"]) is flag
+            assert ("voice_newcomers_adult_manage" in hello_ok["features"]) is flag
+            assert ("voice_newcomers_adult" in hello_ok["features"]) is not flag
 
             # Real CoreBrain client parses hello.ok.features and mirrors the flag onto CoreBrain.
             cb = CoreBrain(CoreConfig("ws://127.0.0.1:1/ws", "sat", "T"), token, room="kitchen")

@@ -207,7 +207,7 @@ Checked against `uv.lock` (189 locked packages):
   - `mlx-metal` (0.32.5) — Apple Silicon (`darwin`) only.
   - `numba` (0.68.1), `llvmlite` (0.50.0), `tiktoken` (0.14.0) — pulled in only by `mlx-whisper`, which is `sys_platform == 'darwin'` in `pyproject.toml`.
   - `actionlint-py` (1.7.12.25) — `dev` group only, sdist-only (no wheels on any platform).
-  - `cryptography` (48.0.1) and `aioesphomeapi` (46.28.0) appear only under the `x86_64 and darwin` resolution marker; Linux `aarch64` resolves `cryptography` 51.0.1 and `aioesphomeapi` 46.35.1, both with `manylinux` `aarch64` wheels.
+- **Intel Macs (`x86_64` macOS)** are left out of `uv.lock` (`tool.uv.environments`): `cryptography` 49 and later, with security fixes, publish no wheel for them.
 
 ## Privacy guarantees
 

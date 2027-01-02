@@ -112,6 +112,10 @@ client                                   server
 {"type":"turn.start","turn_id":"t-0004","input":"game_timeout","speaker":{"account":"@alice:example.org"}}
 ```
 
+```json c2s
+{"type":"turn.start","turn_id":"t-0009","input":"text","text":"when is my appointment","speaker":{"account":"@alice:example.org","others_listening":true}}
+```
+
 - `turn_id`: chosen by the client, unique per connection (same character set as `device_id`).
 - `input: "text"`: `text` is required, at most `max_text_chars`; the turn is complete when the message arrives
   (no `turn.end`). `input: "audio"`: binary frames follow, then `turn.end`.
@@ -133,6 +137,15 @@ client                                   server
   nothing is forgotten before the person says a few more words, and what is said is not written to their memory. A client sends `session`
   only to a server with `voice_session` among its `features`: an older one leaves such a block out and takes the turn for the account's. A model
   outside the house and a guest get no names. A `voice` block that the server does not understand is left out; the turn goes on.
+  With it, `company` (optional, an opaque identifier) names who those listeners are: it is the same only while they are the
+  same, and left out when somebody there is not known. The words of a turn said in one company are repeated to the model in
+  later turns of that company, and in no other.
+  `others_listening: true` says that somebody else in the call hears the reply, too. For that turn the `turn_access` policy decision
+  by default takes away what is private to the speaker: their private memory is not read, `forget` does not read it out, and what was said
+  while they were alone and is kept for them is not repeated to the model (words the household may read still are, as on a
+  shared speaker). What they say is still compared with their private memory, unseen: words about a
+  private matter are kept for them alone, as when they are alone. What the speaker may do is unchanged. A call sends it for each turn; a room at home,
+  where everybody present is trusted, does not.
 - `listening_mode`, `reply_max_words`, `turn_source`, `spoken_question`, `playing`: optional, additive, gateway voice clients. `listening_mode` is `always | wake_word`,
   the mode the call is in **now**; the server tells the model, so it never has to guess, and `set_listening_mode` asked
   for the mode the call is already in changes nothing and says so. A client that leaves it out has a fixed mode: the
@@ -291,15 +304,21 @@ connection both are false.
 ```
 
 ```json s2c
-{"type":"hello.ok","protocol":1,"session":"s-gw01","mode":"normal","guest":true,"child":false,"limits":{"max_text_chars":2000,"max_audio_frame_bytes":65536,"max_turn_audio_s":60},"features":["speaker_attestation","voice_session","smoke_check"],"version":{"commit":"8822c90e01","date":"2026-12-31"}}
+{"type":"hello.ok","protocol":1,"session":"s-gw01","mode":"normal","guest":true,"child":false,"limits":{"max_text_chars":2000,"max_audio_frame_bytes":65536,"max_turn_audio_s":60},"features":["speaker_attestation","voice_session","smoke_check","voice_newcomers_adult"],"version":{"commit":"8822c90e01","date":"2026-12-31"}}
 ```
 
 - `user`: display name, absent for a guest. `mode`, `guest`, `child`: the device's baseline state, so the UI has a
   badge before any turn. `limits`: the server's numbers (see Limits); a client obeys these over the defaults.
-- `features`: optional list of enabled server features; `["speaker_attestation", "voice_session", "smoke_check"]` is sent only to gateway devices (`voice_session`: it knows
+- `features`: optional list of at most 32 enabled server features, each at most 32 characters; `["speaker_attestation", "voice_session", "smoke_check"]` is sent only to gateway devices (`voice_session`: it knows
   what `how: "session"` of a turn's `voice` means; `smoke_check`: it honours `hello.smoke: true` so a smoke check never consumes household timers or notices), with
   `"debug_log"` added while the server saves what is said for debugging, so that a device that does not save the sound can say so,
-  and `"announce_ha_only"` added when announce mode is `ha_only` (websocket timer delivery is disabled, so smoke checks skip it).
+  and `"announce_ha_only"` added when announce mode is `ha_only` (websocket timer delivery is disabled, so smoke checks skip it),
+  and one of `"voice_newcomers_child"`, `"voice_newcomers_teen"` or `"voice_newcomers_adult"`: `gateway.voice_newcomer_default_kind`,
+  the most a voice-introduced person counts as. It ends in `_manage` (`"voice_newcomers_teen_manage"`) when
+  `gateway.voice_newcomers_can_manage` is on. A satellite counts a newcomer as no more than that when it decides and speaks. From a
+  server that sends neither it limits nothing itself, and lets nobody introduced by voice introduce, change or forget others.
+  Until a first `hello.ok` has arrived, a satellite counts a newcomer as a child. Update satellites together with the core: an
+  older one accepts at most 16 features and does not read these two-in-one names.
 - `version`: optional `{"commit": "<7-40 lowercase hex sha or 'unknown'>", "date": "<YYYY-MM-DD>"}` (`date` optional).
   Informational only; an older core that omits it works as before.
 - `english_replies`: optional boolean, sent as `false` when the core names an answer language other than English;

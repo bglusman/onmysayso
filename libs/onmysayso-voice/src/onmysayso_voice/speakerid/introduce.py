@@ -41,7 +41,10 @@ from onmysayso_voice.speakerid.policy import (
     collisions_for,
     compare_for_check,
     cosine,
+    counted_as,
+    counted_roles,
     format_kind_choices,
+    newcomer_cap,
     load_pending_clear,
     parse_role_word,
     pending_clear_path,
@@ -401,6 +404,8 @@ class Introductions:
         self._touched = 0.0
         self._pcm = b""
         self._only_said = False  # this turn's person was believed, not recognized: no right to change whose voices are known
+        self._said_not_sure_from: tuple[str, ...] = ()  # then: ``KnownBy.not_sure_from`` of that person
+        self.before_cap: Callable[[], str] = lambda: ""  # the account this turn was picked for, when it was then capped (``sounds_alike``)
         self._pending_pick: tuple[bytes, bool, bool, bool, bool, str | None, bool, str | None] | None = None
         self._own_line = False
         self._saved_during_turn = False
@@ -464,7 +469,7 @@ class Introductions:
             if known.how == "none":
                 return replace(known, nearest="")
             return KnownBy("none", "not_alike", "", known.saved)
-        return KnownBy("name", saved=known.saved) if self._only_said else known
+        return KnownBy("name", saved=known.saved, not_sure_from=self._said_not_sure_from) if self._only_said else known
 
     # -- the picker ------------------------------------------------------------------------------------------------------
     @property
@@ -561,7 +566,8 @@ class Introductions:
             self._outcome_blocked = self.known_by.how in ("none", "name") or self._meeting_restricted
             return account
         self._only_said = name is not None and name != voice
-        if self._only_said:
+        if name is not None and self._only_said:
+            self._said_not_sure_from = self._voices.not_sure_from(name)
             self._voices.end_session()
         self._outcome_blocked = self.known_by.how in ("none", "name") or self._meeting_restricted
         return account if name is None else self._account_of(name)
@@ -670,7 +676,7 @@ class Introductions:
         """Outside an introduction, keep the household's ``unknown_ceiling`` (never lower a pair of adults below a stranger)."""
         if not between:
             return self._lowest_access(access, reason="between_two")
-        roles = self._voices.store.roles
+        roles = self._roles()
         tiers = [Tier.RESTRICTED if self._is_child(n) else (ROLE_TIER[roles[n]] if n in roles else Tier.RESTRICTED) for n in between]
         lowest = min(tiers)
         if lowest is Tier.RESTRICTED:
@@ -714,6 +720,10 @@ class Introductions:
     def _awaiting_confirm(m: _Meeting) -> bool:
         return m.awaiting_same_person or m.awaiting_introducer
 
+    def _roles(self) -> dict[str, Role]:
+        """What each person counts as now (``_meeting_role`` and the saved kind say who they are said to be)."""
+        return counted_roles(self._voices.store.roles, self._voices.store.introduced, newcomer_cap(self._brain))
+
     def _role_of(self, name: str) -> Role:
         if name in self._children:
             return Role.CHILD
@@ -727,21 +737,30 @@ class Introductions:
         return self._voices.store.roles.get(m.name, self._default_kind)
 
     def _needs_introducer_confirm(self, m: _Meeting) -> bool:
-        """True when a known adult introduced a voice whose protections require introducer confirmation before saving."""
+        """True when a known adult introduced a voice whose protections require introducer confirmation before saving.
+
+        By the introducer's saved kind: one who stops counting as an adult meanwhile cannot confirm, and that must not drop the question."""
+        role = self._voices.store.roles.get(m.introducer)
         return (
             protections_for(self._meeting_role(m)).confirm_by_introducer
-            and bool(m.introducer)
             and m.introducer != m.name
-            and self._adult(m.introducer)
+            and m.introducer not in self._children
+            and role is not None
+            and protections_for(role).can_introduce
         )
 
     def _announcement_for_new(self, name: str, role: Role, *, asked: bool) -> str:
+        most = newcomer_cap(self._brain)
+        chosen, role = role, counted_as(role, most)
         has_sensitive = bool(PROFILES[ROLE_PROFILE[role]] & HIGH_HARM)
         sensitive_note = ", without sensitive things like locks, purchases or private memory" if has_sensitive else ""
         base = f"I'm treating {name.title()} as {with_article(role.value)}{sensitive_note}."
-        if asked or self._change_kind_s <= 0:
+        if role is not chosen:
+            base = f"{base} That's the most the settings here allow for people introduced by voice."
+        others = [r for r in VOICE_KINDS if r is not role and counted_as(r, most) is r]
+        if asked or self._change_kind_s <= 0 or not others:
             return base
-        choices = format_kind_choices([r for r in VOICE_KINDS if r is not role])
+        choices = format_kind_choices(others)
         return f"{base} Say change that to {choices} if that's wrong."
 
     def _record_last_added(self, m: _Meeting, role: Role) -> None:
@@ -902,7 +921,8 @@ class Introductions:
             unrecognized = self.known_by.how == "none"
             self._outcome_blocked = meeting_restricted or unrecognized or self._only_said
             unsure = meeting_restricted or unrecognized or (self.known_by.how == "session" and not self.known_by.nearest)
-            taken = None if (self._only_said or meeting_restricted or unrecognized) else self._voices.voice_of.get(access.person or "")
+            person = self.before_cap() or access.person or ""  # a cap is for the core alone: here the turn is whose it was picked for
+            taken = None if (self._only_said or meeting_restricted or unrecognized) else self._voices.voice_of.get(person)
             if forward:
                 self._maybe_retry_pending_clear(None if unsure else taken)
             line = await self._answer(text, None if unsure else taken, None if (meeting_restricted or unrecognized) else taken, samples_of(self._pcm),
@@ -1035,6 +1055,12 @@ class Introductions:
                     if _WHO_AM_I.fullmatch(p_text):
                         scope = "both" if len(pair) == 2 else "all"
                         return f"Got it, {word.title()}. Since your voices sound alike, I'm only using what you {scope} may do."
+                    # Who hears the answer is a matter of now, not of when it was asked.
+                    p_kw = {k: v for k, v in p_kw.items() if k not in ("others_listening", "company")}
+                    if kwargs.get("others_listening"):
+                        p_kw["others_listening"] = True
+                    if kwargs.get("company"):
+                        p_kw["company"] = kwargs["company"]
                     inner = (await self._brain.reply(p_text, p_hist, p_access, **p_kw)).strip()
                     if not inner:
                         return f"Got it, {word.title()}. I couldn't do that with the rights you share."
@@ -1106,7 +1132,7 @@ class Introductions:
                         return (f"I need {asker.title()}, recognized from this sentence, to confirm changing {target.title()} "
                                 f"to {with_article(new_role.value)}. Or you can change it on the admin page.")
                     if ans is False or _KEEP.fullmatch(text):
-                        current = self._voices.store.roles.get(target, self._default_kind)
+                        current = self._roles().get(target, self._default_kind)
                         return f"Okay, I kept {target.title()} as {with_article(current.value)}."
             if (status := await self._status_answer(text, voice, taken, x)) is not None:
                 return status
@@ -1299,7 +1325,7 @@ class Introductions:
         return next((n for n in self._voices.voice_of.values() if word.lower() == n), None)
 
     def _is_child(self, name: str) -> bool:
-        return name in self._children or self._voices.store.roles.get(name) is Role.CHILD
+        return name in self._children or self._roles().get(name) is Role.CHILD
 
     def _question(self, m: _Meeting) -> str:
         questions = CHILD_QUESTIONS if protections_for(self._meeting_role(m)).simple_questions else QUESTIONS
@@ -1313,11 +1339,16 @@ class Introductions:
     def _introduced_adult_blocked(self, voice: str | None) -> bool:
         if voice is None or voice in self._children or voice not in self._voices.store.introduced:
             return False
-        role = self._voices.store.roles.get(voice)
-        return role is not None and protections_for(role).can_introduce and not self._voice_newcomers_can_manage()
+        role = self._voices.store.roles.get(voice)  # the saved kind: also one capped now is told why
+        if role is None or not protections_for(role).can_introduce:
+            return False
+        return not self._voice_newcomers_can_manage() or not protections_for(self._roles()[voice]).can_introduce
 
-    @staticmethod
-    def _newcomer_manage_refusal() -> str:
+    def _newcomer_manage_refusal(self) -> str:
+        most = newcomer_cap(self._brain)
+        if most is not None and not protections_for(most).can_introduce:
+            return (f"People introduced by voice count as {with_article(most.value)} at most here, "
+                    "so they can't introduce others, change anybody's kind or forget voices.")
         return "People introduced by voice can't introduce others, change anybody's kind or forget voices until that is allowed on the admin page."
 
     def _adult(self, voice: str | None) -> bool:
@@ -1325,7 +1356,7 @@ class Introductions:
             return False
         if voice in self._voices.store.introduced and not self._voice_newcomers_can_manage():
             return False
-        role = self._voices.store.roles.get(voice)
+        role = self._roles().get(voice)
         return role is not None and protections_for(role).can_introduce
 
     def _meet(self, names: list[str], introducer: str, *, is_new_name: bool = False,
@@ -1399,12 +1430,21 @@ class Introductions:
                 return True
         return False
 
+    def _above_cap_refusal(self, target: str, new_role: Role) -> str | None:
+        most = newcomer_cap(self._brain)
+        if most is None or counted_as(new_role, most) is new_role:
+            return None
+        return (f"People introduced by voice count as {with_article(most.value)} at most here, so I'm still treating "
+                f"{target.title()} as {with_article(self._roles()[target].value)}. That limit is set on the admin page.")
+
     def _apply_kind_change(self, target: str, new_role: Role) -> str:
         with changing(self._profiles, reads=getattr(self._embed, "front_end", "")) as store:
             if target not in store.roles:
                 return f"I don't know {target.title()}'s voice yet."
             if target not in store.introduced or target in self._children:
                 return f"You can change {target.title()} on the admin page."
+            if (refusal := self._above_cap_refusal(target, new_role)) is not None:  # the limit can drop while one confirms
+                return refusal
             store.roles[target] = new_role
         self._voices.refresh()
         if self._last_added is not None and self._last_added.name == target:
@@ -1430,6 +1470,8 @@ class Introductions:
         # Only voice-introduced profiles without a configured child restriction can have their kind changed by voice.
         if target not in self._voices.store.introduced or target in self._children:
             return f"You can change {target.title()} on the admin page."
+        if (refusal := self._above_cap_refusal(target, new_role)) is not None:
+            return refusal
         in_window = (
             self._last_added is not None
             and self._last_added.name == target

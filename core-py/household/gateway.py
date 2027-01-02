@@ -15,7 +15,7 @@ import math
 import re
 import threading
 from collections.abc import Callable, Collection, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any, TypeGuard
 
 from onmysayso_protocol import messages as m
@@ -140,6 +140,7 @@ class SlotView:
     person: str | None = None
     ceiling: str = "unknown"
     caps: Cap = PROFILES["unknown"]
+    others_listening: bool = False  # somebody else in the call hears this turn's reply
 
 
 @dataclass(frozen=True)
@@ -330,6 +331,7 @@ class GatewayRegistry:
         self._gateway_cfg = gateway_cfg
         self._lock = threading.Lock()
         self._recent_turns: dict[str, str | None] = {}
+        self._others_listening: set[str] = set()  # accounts whose latest turn is heard by others in the call, too
         self._slots: dict[str, SpeakerSlot] = {}
         self._configured_accounts: frozenset[str] = frozenset(accounts)
         self._dynamic_slots: set[str] = set()
@@ -512,6 +514,8 @@ class GatewayRegistry:
             self._recent_turns[turn_id] = acct
             while len(self._recent_turns) > self._window_size:
                 self._recent_turns.pop(next(iter(self._recent_turns)))
+            if speaker is not None:
+                (self._others_listening.add if speaker.others_listening else self._others_listening.discard)(speaker.account)
         if acct is None:
             return None
         slot = self._slots.get(acct)
@@ -547,7 +551,10 @@ class GatewayRegistry:
         slot = self._slots.get(account)
         if slot is None:
             return SlotView(account=account, state=SlotState.NONE), _always_valid
-        return slot.snapshot()
+        view, still_valid = slot.snapshot()
+        with self._lock:
+            others = account in self._others_listening
+        return replace(view, others_listening=others), still_valid
 
     def view_for(self, account: str | None) -> SlotView:
         return self.snapshot_for_turn(account)[0]

@@ -29,7 +29,7 @@ if str(CORE_DIR) not in sys.path:
     sys.path.insert(0, str(CORE_DIR))
 
 from household.timers import PersistentTimerScheduler  # noqa: E402
-from household.brain import HouseholdBrain  # noqa: E402
+from household.brain import UNSURE_WAKE_QUESTION, HouseholdBrain  # noqa: E402
 from household.config import parse_config  # noqa: E402
 from household.policy import decide_turn  # noqa: E402
 from household.skill_router import SkillRouter, never_drop  # noqa: E402
@@ -514,6 +514,7 @@ def test_on_mode_never_drops_on_binary_local_backend_and_warns_at_startup(
 def test_voice_core_uses_gate_decision_kind_and_exempts_engaged_and_held_go_on() -> None:
     from onmysayso_voice.speakerid.policy import Tier
     from onmysayso_voice.transport import Speaker, TranscriptWakeDetector, VoiceCore, WakeGate
+    from onmysayso_voice.transport.types import TransportCapabilities
 
     async def run() -> None:
         seen: list[dict[str, Any]] = []
@@ -525,7 +526,7 @@ def test_voice_core_uses_gate_decision_kind_and_exempts_engaged_and_held_go_on()
             if False:
                 yield b""
 
-        t = SimpleNamespace(floor=asyncio.Lock(), play=_noop, drain=_noop, stop=_noop)
+        t = SimpleNamespace(floor=asyncio.Lock(), play=_noop, drain=_noop, stop=_noop, capabilities=TransportCapabilities)
 
         class _Brain:
             accepts_voice_context = True
@@ -560,7 +561,7 @@ def test_voice_core_uses_gate_decision_kind_and_exempts_engaged_and_held_go_on()
         assert "turn_source" not in seen[-1]
         # Held "go on" falling through because of caps check omits turn_source too.
         from onmysayso_voice.speakerid.access import Cap
-        core._rest[a.identity] = ("rest of reply", time.monotonic() + 60.0, False, Cap.LOCKS)
+        core._rest[a.identity] = ("rest of reply", time.monotonic() + 60.0, False, Cap.LOCKS, True)
         await core._turn_body(t, a, b"\x00\x00", None, 0.0, {}, (), [], heard_text="go on")
         assert "turn_source" not in seen[-1]
 
@@ -1381,3 +1382,33 @@ def test_speech_not_meant_for_the_assistant_is_not_counted_as_a_turn(tmp_path: P
         assert len(keys) == 1
 
     asyncio.run(run())
+
+
+@pytest.mark.parametrize("mode", ["normal", "private", "off_the_record"])
+def test_a_yes_to_was_that_for_me_keeps_the_first_turns_privacy_mode(tmp_path: Path, mode: str) -> None:
+    sentence = "the parcel code is marigold"
+
+    async def run() -> None:
+        hh = parse_config(_base_cfg(tmp_path, decisions={"router": "gemini-decision-2", "routes": [], "addressed": "on",
+                                                         "addressed_wake_threshold": 0.5}))
+        unsure = _SyncDecisionClient(addr_score=0.4)
+        brain = HouseholdBrain(hh, decision_client=unsure, local_decision_client=_SyncDecisionClient(addr_score=0.4))
+        local, hosted = FakeLLM("Home reply."), FakeLLM("Hosted reply.")
+        brain._local_llm, brain._hosted_llm = local, hosted
+        dev, conn = hh.web_devices()["sat-1"], _FakeConn()
+        await brain.startup()
+        try:
+            await _identify(brain, dev, conn)
+            asked = await _say(brain, dev, conn, sentence, turn_id="y1", turn_source="wake", mode=mode)
+            assert asked == [UNSURE_WAKE_QUESTION]
+            await _say(brain, dev, conn, "yes", turn_id="y2", turn_source="followup")  # said with no phrase: "normal"
+            brain._memory_policy.flush()
+            stored = dict(brain._log_memory.db.execute("SELECT text, visibility FROM events").fetchall())
+        finally:
+            await brain.shutdown()
+        answered_by, other = (hosted, local) if mode == "normal" else (local, hosted)
+        assert sentence in str(answered_by.calls) and other.calls == []
+        assert stored.get(sentence) == {"normal": "household", "private": "person", "off_the_record": None}[mode]
+
+    asyncio.run(run())
+
