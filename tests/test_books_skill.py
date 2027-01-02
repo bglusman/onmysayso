@@ -113,6 +113,13 @@ class FakeBooksHost:
         self.player = FakeBookPlayer()
         self.reading_calls = 0
         self.find_calls = 0
+        self.other_playback = False
+
+    def playing_here(self) -> bool:
+        return False
+
+    def unreachable(self) -> tuple[str, ...]:
+        return ()
 
     def decide(self, facts: BooksFacts) -> BooksOutcome:
         return decide_books(facts)
@@ -257,7 +264,7 @@ def test_disambiguates_when_two_books_fit() -> None:
     store = FormStore()
     assert BOOKS_FORM.run_turn is not None
 
-    ask = BOOKS_FORM.run_turn(_turn_call("read Harbour Lights", host, store=store))
+    ask = BOOKS_FORM.run_turn(_turn_call("read Harbour", host, store=store))
     assert isinstance(ask, Ask)
     assert "Harbour Lights" in ask.question and "Harbour Lights: Illustrated" in ask.question
     assert host.player.calls == []
@@ -269,7 +276,7 @@ def test_disambiguates_when_two_books_fit() -> None:
     assert store.peek(FormKey("dev1", "Owner")) is None
 
     # Cancel also clears an open disambiguation form.
-    ask2 = BOOKS_FORM.run_turn(_turn_call("read Harbour Lights", host, store=store))
+    ask2 = BOOKS_FORM.run_turn(_turn_call("read Harbour", host, store=store))
     assert isinstance(ask2, Ask)
     cancelled = BOOKS_FORM.run_turn(_turn_call("never mind", host, store=store))
     assert isinstance(cancelled, Executed) and "nothing started" in cancelled.spoken.lower()
@@ -473,7 +480,7 @@ def test_guest_refused_before_find_and_on_disambig_answer() -> None:
     owner_host = FakeBooksHost(_sample_books())
     store = FormStore()
     key = FormKey("dev1", "Owner")
-    ask = BOOKS_FORM.run_turn(_turn_call("read Harbour Lights", owner_host, store=store, key=key))
+    ask = BOOKS_FORM.run_turn(_turn_call("read Harbour", owner_host, store=store, key=key))
     assert isinstance(ask, Ask)
     r_pick = BOOKS_FORM.run_turn(_turn_call("the second one", guest_host, store=store, key=key))
     assert isinstance(r_pick, Executed) and r_pick.failed is True
@@ -582,7 +589,7 @@ def test_disambig_policy_checked_before_dispatch() -> None:
     key = FormKey("dev1", "Owner")
     assert BOOKS_FORM.run_turn is not None
 
-    ask = BOOKS_FORM.run_turn(_turn_call("read Harbour Lights", owner_host, store=store, key=key))
+    ask = BOOKS_FORM.run_turn(_turn_call("read Harbour", owner_host, store=store, key=key))
     assert isinstance(ask, Ask)
 
     dispatched: list[dict[str, Any]] = []
@@ -702,9 +709,9 @@ def test_still_taken_sentences_hand_on_when_no_match_or_not_playing() -> None:
     assert host.player.calls[-1] == ("rewind", 30.0)
 
 
-def test_books_skill_description_and_docs_note_missing_player() -> None:
+def test_books_skill_description_and_docs_note_what_is_planned() -> None:
     desc = BOOKS_SKILL.description.lower()
-    planned = "planned, not working yet: reading it aloud, going back in it and saying how much is left"
+    planned = "planned, not working yet: saying how much is left"
     assert planned in desc
     docs_md = (ROOT / "docs" / "skills.md").read_text(encoding="utf-8").lower()
     assert planned in docs_md

@@ -51,8 +51,13 @@ from onmysayso_tools.announce_skill import (
 from onmysayso_tools.skill_spec import Asker
 from onmysayso_tools.ha import OFFICE_LIGHT, OFFICE_LIGHTS, WEATHER_ENTITY, HaClient, HaError
 from onmysayso_tools.ha import Device as HomeDevice
-from onmysayso_books.booklore import BookloreClient, BookRecord
+from onmysayso_books.account import AccountShelf
+from onmysayso_books.booklore import BookloreClient
+from onmysayso_books.shelf import EbookShelf
+from onmysayso_client.wyoming_client import WyomingSynthesizer
+from onmysayso_books.sources import BookloreSource, BookSource, CalibreSource, FolderSource, Library, ShelfBook, SourceUnavailable
 from onmysayso_tools.audiobookshelf import AbsClient
+from onmysayso_tools.books_player import AccountBookPlayer
 from onmysayso_tools.books_skill import BOOKS_DECISION, BookPlayer, BooksFacts, BooksOutcome, BookSummary, left_to_other_playback
 from onmysayso_tools.builtin_routes import load_builtin_routes
 from onmysayso_tools.form import OPEN_FORM_TTL_S, FormKey, FormStore, HandOnCounter
@@ -286,18 +291,16 @@ class _BrainAnnounceHost:
         return now_in_zone(self._tz_name or self._scheduler.tz_name)  # quiet hours are those of the place, not of the host
 
 
-def _book_summary(book: BookRecord) -> BookSummary:
-    """One Booklore record for the books skill. The web reader and KOReader share one "last read" time on the server, so of two
-    places the further one is taken, as ``resolve_book_place`` does for a tie."""
-    read = [pct for pct in (book.progress.epub_percentage, book.progress.koreader_percentage) if pct is not None]
-    return BookSummary(book.book_id, book.title, book.author, last_read_at=book.latest_read_at, pct=max(read, default=0.0))
+def _book_summary(book: ShelfBook) -> BookSummary:
+    return BookSummary(book.book_id, book.title, book.author, last_read_at=book.last_read_at, pct=book.pct,
+                       started=book.started, finished=book.finished)
 
 
 @dataclass(frozen=True)
 class _BrainBooksHost:
-    """Thin per-turn adapter connecting ``books_skill`` to the Booklore shelf and the ``books`` policy decision."""
+    """Thin per-turn adapter connecting ``books_skill`` to the owner's library and the ``books`` policy decision."""
 
-    _shelf: BookloreClient
+    _shelf: Library
     _policy: PolicyDispatcher
     speaker_profile: str
     speaker_guest: bool
@@ -311,7 +314,7 @@ class _BrainBooksHost:
     _on_read: Callable[[], None]  # what comes off the shelf is the owner's: the reply is kept private
     other_playback: bool  # audiobooks or ebooks can be played by other means
     _playing_here: Callable[[], bool]
-    player: BookPlayer | None = None  # nothing reads a Booklore book aloud on a device yet
+    player: BookPlayer | None = None  # None: no voice server or no speaker tool, so nothing is read aloud
 
     def decide(self, facts: BooksFacts) -> BooksOutcome:
         return unwrap_decision(self._policy.decide(BOOKS_DECISION, facts))
@@ -325,7 +328,10 @@ class _BrainBooksHost:
     def find(self, query: str) -> list[BookSummary]:
         return self._read(self._shelf.find(query))
 
-    def _read(self, books: list[BookRecord]) -> list[BookSummary]:
+    def unreachable(self) -> tuple[str, ...]:
+        return self._shelf.failed
+
+    def _read(self, books: list[ShelfBook]) -> list[BookSummary]:
         if books:
             self._on_read()
         return [_book_summary(b) for b in books]
@@ -396,7 +402,8 @@ class _AssistantAdapter:
         self.mark_satellite = mark_satellite
         self.mark_may_leave_house = mark_may_leave_house
         self.announce_host = announce_host
-        self.books_host: _BrainBooksHost | None = None  # set by the brain when a books server is configured
+        self.books_host: _BrainBooksHost | None = None  # set by the brain when books are configured
+        self.may_hear_account_books = False  # the books decision for this turn
         self.seconds_left: Callable[[], float] | None = None  # of the turn
         self.skill_extra = skill_extra or {}
         self.mcp, self.skills, self.skill_router = mcp, skills, skill_router
@@ -2206,7 +2213,8 @@ class HouseholdBrain:
         self._expiry = Expiry(request_dir, cfg.debug.keep_days)
         self._request_log = RequestLog(request_dir, keep_days=cfg.debug.keep_days) if cfg.debug.save_requests else None
         self._marked_moments = MarkedMoments(cfg.state_dir)
-        self._book_shelf = BookloreClient(cfg.books.url, cfg.books.user, cfg.books.password) if cfg.books is not None else None
+        self._book_shelf = BookloreClient(cfg.books.url, cfg.books.user, cfg.books.password) if cfg.books is not None and cfg.books.url else None
+        self._libraries = self._init_books(cfg)
         self.saves_requests = self._request_log is not None  # told to voice devices, which then say when they do not save the sound
         self.announce_ha_only = ann_mode == AnnounceMode.HA_ONLY
         self._announce_limiter = AnnounceRateLimiter()
@@ -2307,6 +2315,34 @@ class HouseholdBrain:
             log.info("addressed check: %s (wake<%.2f, followup<%.2f, run=%s)", dec.addressed, dec.addressed_wake_threshold, dec.addressed_followup_threshold, dec.addressed_run)
             if dec.addressed == "on" and (getattr(self._skill_router.client, "binary_noul", False) or getattr(self._skill_router.local_client, "binary_noul", False)):
                 log.warning("addressed check: on, but binary backend gives no real probability; recording instead of dropping on it")
+
+    def _init_books(self, cfg: HouseholdConfig) -> dict[str, Library]:
+        """Each place's library, and with it the reading aloud on the device that asks. Booklore and Calibre are the same
+        everywhere; the ebook folder is that of the place."""
+        books = cfg.books
+        if books is None:
+            return {}
+        own = EbookShelf(None, progress_path=cfg.state_dir / "books-places.json")  # places of a Calibre library
+        shared: list[BookSource] = []
+        if self._book_shelf is not None:
+            shared.append(BookloreSource(self._book_shelf, cfg.state_dir / "books-cache"))
+        if books.calibre is not None:
+            shared.append(CalibreSource(books.calibre, own))
+        out: dict[str, Library] = {}
+        for name, place in self._places.items():
+            settings = cfg.places[name].media if name in cfg.places else None
+            shelf = settings.ebooks if settings is not None else None
+            media = place.quieter
+            folder = [FolderSource(media.ebooks)] if media is not None and isinstance(media.ebooks, EbookShelf) else []
+            out[name] = library = Library([*shared, *folder])
+            tts = books.tts or (shelf.tts if shelf is not None else None)
+            if media is None or tts is None:
+                log.warning("books (%s): nothing is read aloud there; that takes a media section and books.tts or media.ebooks", name)
+                continue
+            voice, rate = books.voice or (shelf.voice if shelf is not None else None), shelf.sample_rate if shelf is not None else None
+            media.account_books = AccountShelf(library, synth_factory=functools.partial(
+                WyomingSynthesizer, tts.host, tts.port, voice=voice, **({"sample_rate": rate} if rate else {})))
+        return out
 
     def _who_can_be_reminded(self, cfg: HouseholdConfig) -> tuple[dict[str, str], dict[str, str]]:
         """Every name a person may be called by: ``(name -> as it is written, name -> the identity their connections have)``. Who is
@@ -2663,6 +2699,12 @@ class HouseholdBrain:
                 if speakers.config.music_backend != "none" and (p := speakers.check_music() or speakers.unchecked):
                     problems.append(f"media.music{tag}: {p}")
                 problems.extend(f"{p}{tag}" for p in speakers.check_books())
+        for library in list(self._libraries.values())[:1]:
+            try:
+                library.books()
+            except SourceUnavailable:
+                pass  # ``failed`` names them
+            problems.extend(f"books: {name} did not answer" for name in library.failed)
         for name in self._cfg.decisions.skill_order:
             if name not in self._skills:
                 problems.append(f"decisions.skill_order: unknown skill {name!r}")
@@ -2672,6 +2714,8 @@ class HouseholdBrain:
         for place in self._places.values():
             if place.quieter is not None:
                 await asyncio.to_thread(place.quieter.save_satellite_positions)
+                if place.quieter.account_books is not None:
+                    await asyncio.to_thread(place.quieter.account_books.flush)
                 place.quieter.close_timers()
         pools, self._quiet_pools = list(self._quiet_pools.values()), {}
         for pool in pools:
@@ -3697,10 +3741,12 @@ class HouseholdBrain:
             mark_may_leave_house=turn_may_leave_house,
         )
         assistant.seconds_left = lambda: turn_ends - time.monotonic()
-        if self._book_shelf is not None and not state.smoke:
+        library = self._libraries.get(place.name)
+        if library is not None and not state.smoke:
             media, here = place.media, place.quieter
+            caller = assistant.caller
             assistant.books_host = _BrainBooksHost(
-                _shelf=self._book_shelf, _policy=self._policy,
+                _shelf=library, _policy=self._policy,
                 speaker_profile=_policy_profile(decision), speaker_guest=decision.guest, speaker_child=decision.child,
                 speaker_voice_known=named, perhaps_the_tv=decision.perhaps_the_tv, private_turn=decision.private_turn or no_store,
                 speaker_is_owner=decision.person in self._book_owners,
@@ -3709,7 +3755,13 @@ class HouseholdBrain:
                 other_playback=media is not None and ((media.config.audiobooks and media.abs is not None) or media.ebooks is not None),
                 _playing_here=lambda: here is not None and (here.holds_book_here(asking_room)
                                                             or here.asked_here(asking_room, "stop", device_id=device.device_id) is not None),
+                player=AccountBookPlayer(media, caller) if media is not None and media.account_books is not None
+                and caller is not None and caller.can_play else None,
             )
+            assistant.may_hear_account_books = assistant.books_host.decide(BooksFacts(
+                assistant.books_host.speaker_profile, decision.guest, decision.child, named, decision.perhaps_the_tv,
+                assistant.books_host.private_turn, assistant.books_host.speaker_is_owner, assistant.books_host.owner_set,
+                assistant.books_host.other_adults)).allow
             assistant.skill_extra = {**assistant.skill_extra, "books": {"books_host": assistant.books_host}}
         if turn_programs is not None and self._background is not None:
             turn_programs.may_stop = functools.partial(self._background.of, timer_owner, state.session_id)

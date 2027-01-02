@@ -315,3 +315,32 @@ def test_what_else_was_asked_with_the_books_is_still_answered(
     assert len(hosted.requests) == 2 and not local.requests
     assert TITLE not in json.dumps(hosted.requests, default=str)
     assert [m["name"] for m in hosted.requests[1]["messages"] if m.get("role") == "tool"] == ["books", other]
+
+
+def _books_config(tmp_path: Path, books: dict[str, Any], **more: Any) -> Any:
+    raw = {"version": 1, "state_dir": str(tmp_path), "llm": {"url": "http://127.0.0.1:9", "model": "m"},
+           "ha": {"url": "http://127.0.0.1:9", "token": "t", "dry_run": True},
+           "devices": [{"device_id": "d", "token_sha256": _sha("t"), "user": "Alice", "ceiling": "adult"}], "books": books, **more}
+    return parse_config(raw, environ={"PW": "x"}).books
+
+
+def test_any_one_source_is_enough_for_books(tmp_path: Path) -> None:
+    folder = {"speakers": {"k": "media_player.k"}, "default_room": "k",
+              "ebooks": {"folder": str(tmp_path), "tts": {"host": "127.0.0.1", "port": 1}}}
+    house = {"media": folder}
+    assert _books_config(tmp_path, {"owner": "Alice"}, **house).url == ""
+    calibre = _books_config(tmp_path, {"calibre": "/library", "tts": {"host": "127.0.0.1", "port": 2}, "voice": "v"})
+    assert calibre.calibre == Path("/library") and calibre.tts.port == 2 and calibre.voice == "v"
+
+
+@pytest.mark.parametrize(("books", "problem"), [
+    ({"owner": "Alice"}, "needs a source"),
+    ({"user": "reader", "password_env": "PW"}, "books.url"),
+    ({"url": "http://127.0.0.1:9", "password_env": "PW"}, "books.user"),
+    ({"calibre": ""}, "books.calibre"),
+    ({"calibre": "/x", "tts": {"host": "h", "port": 0}}, "books"),
+    ({"calibre": "/x", "voice": ""}, "books.voice"),
+])
+def test_a_half_written_books_section_is_refused(tmp_path: Path, books: dict[str, Any], problem: str) -> None:
+    with pytest.raises(ValueError, match=problem):
+        _books_config(tmp_path, books)

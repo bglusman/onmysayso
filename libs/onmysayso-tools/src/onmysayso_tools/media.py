@@ -933,6 +933,7 @@ class MediaTool:
     abs: AbsClient | None = None
     spotify: SpotifyClient | None = None
     ebooks: EbookBackend | None = None
+    account_books: Any = None  # ``onmysayso_books.account.AccountShelf``: the owner's books, opened only through the books skill
     streams: StreamRegistry = field(default_factory=StreamRegistry)
     stream_opener: StreamOpener | None = None
     music_problem: str = ""  # why the music backend cannot work, once a check said so ("" = none known)
@@ -1058,6 +1059,8 @@ class MediaTool:
         """Revoke all stream grants and forget state for a disconnected satellite session."""
         self.streams.revoke_session(session_id)
         entity = f"{SATELLITE_PREFIX}{session_id}"
+        if self.account_books is not None and self._holds_account_book(entity):
+            self.account_books.keep(self._sat_ebooks[entity][0])
         with self._lock:
             self._clear_sat_locked(entity)
             self._sat_volume.pop(entity, None)
@@ -1068,7 +1071,7 @@ class MediaTool:
             said: str | None = None, about_books: bool = False, may_send_out: bool = False,
             followup_rooms: Iterable[str] = (), last_room: str | None = None,
             on_room: Callable[[str], None] | None = None, room_blocked: set[str] | None = None,
-            caller: CallerTarget | None = None) -> str:
+            caller: CallerTarget | None = None, may_hear_account_books: bool = False) -> str:
         """One call. Never raises; failures come back as text for the model to explain (no ids, no URLs, no tokens).
         ``may_play_audiobooks``: the turn is an identified adult's. The library and its saved place are the household's, so
         any other turn (a guest, a teen, nobody identified) cannot start or resume a book. Pausing or stopping a book an
@@ -1121,6 +1124,11 @@ class MediaTool:
                 return self._tag_followup(self._told(args, room, out), said)
             if action == "resume" and not may_play_audiobooks and self._holds_book(entity):
                 return REFUSED_BOOK
+            if not may_hear_account_books and self._holds_account_book(entity):
+                if action in ("resume", "next", "previous"):
+                    return REFUSED_BOOK
+                if action == "now_playing":
+                    return "A book is being read."
             if _is_satellite(entity) and action in ("stop", "pause", "resume", "volume"):
                 out = getattr(self, f"_{action}")(args, room, entity, actor=caller)
             else:
@@ -2318,9 +2326,11 @@ class MediaTool:
 
     def _start_ebook(self, item_id: str, title: str, room: str, entity: str, *,
                      caller: CallerTarget | None = None, chapter_index: int | None = None, goes_on: bool = False) -> str:
-        if self.ebooks is None:
+        account = self.account_books is not None and self.account_books.owns(item_id)
+        shelf: Any = self.account_books if account else self.ebooks
+        if shelf is None:
             return Untried("error: ebook reading is not turned on", "ebook reading is not turned on")
-        entry = self.ebooks.get(item_id)
+        entry = shelf.get(item_id)
         if entry is None:
             return Untried(f"No ebook with id {item_id!r}.", "I didn't find that ebook")
         label = spoken_title(entry.title or title)
@@ -2333,14 +2343,14 @@ class MediaTool:
                            f"I can read {label} aloud on a computer satellite, call, or web client")
         target = caller or self._sat_callers.get(entity)
         marks_key = f"{entity}:{self.monotonic():.6f}"
-        plan = getattr(self.ebooks, "chapter_plan", None)
+        plan = getattr(shelf, "chapter_plan", None)
         try:
             if callable(plan):
                 planned: tuple[int, int] = plan(entry, chapter_index=chapter_index, marks_key=marks_key)  # type: ignore[assignment]
                 ch_idx, total = planned
                 ctype = "audio/wav"
             else:
-                ctype, _chunks, ch_idx, total = self.ebooks.stream_chapter(entry, chapter_index=chapter_index)
+                ctype, _chunks, ch_idx, total = shelf.stream_chapter(entry, chapter_index=chapter_index)
         except Exception as e:  # noqa: BLE001
             if "protected" in str(e).lower() or "drm" in str(e).lower():
                 return Untried(f"error: {label} is copy-protected (DRM), so I cannot read it aloud.",
@@ -2357,24 +2367,26 @@ class MediaTool:
             return done_dur[0] is not None and _near_end(pos, done_dur[0])
 
         def open_ebook() -> StreamChunkSource:
-            assert self.ebooks is not None
             done_dur[0] = None
             try:
-                ct, ch_iter, _ci, _tot = self.ebooks.stream_chapter(
+                ct, ch_iter, _ci, _tot = shelf.stream_chapter(
                     entry, chapter_index=ch_idx, marks_key=marks_key, on_done=lambda d: done_dur.__setitem__(0, d)
                 )
             except TypeError:
-                ct, ch_iter, _ci, _tot = self.ebooks.stream_chapter(entry, chapter_index=ch_idx)
+                ct, ch_iter, _ci, _tot = shelf.stream_chapter(entry, chapter_index=ch_idx)
                 done_dur[0] = 0.0
             return IterableStreamSource(ch_iter, content_type=ct)
 
         def on_state(state: str, pos: float | None, _vol: int | None, _detail: str | None) -> None:
             is_end = state == "ended" and (done_dur[0] is None or done_dur[0] == 0.0 or chapter_ended(pos or 0.0))
-            if self.ebooks is not None and pos is not None:
-                try:
-                    self.ebooks.heard(item_id, ch_idx, pos, ended=is_end, marks_key=marks_key)
-                except TypeError:
-                    self.ebooks.heard(item_id, ch_idx, pos, ended=is_end)
+            if pos is not None:
+                if account:
+                    shelf.heard(item_id, ch_idx, pos, ended=is_end, marks_key=marks_key, paused=state != "playing")
+                else:
+                    try:
+                        shelf.heard(item_id, ch_idx, pos, ended=is_end, marks_key=marks_key)
+                    except TypeError:
+                        shelf.heard(item_id, ch_idx, pos, ended=is_end)
             if is_end and ch_idx + 1 < total and target is not None:
                 self._start_ebook(item_id, label, room, entity, caller=target, chapter_index=ch_idx + 1, goes_on=True)
 
@@ -2392,6 +2404,46 @@ class MediaTool:
                 self._books.pop(entity, None)
                 self._music.pop(entity, None)
         return out
+
+    # ------------------------------------------------------------------ the owner's books (books skill)
+    def _holds_account_book(self, entity: str) -> bool:
+        with self._lock:
+            held = self._sat_ebooks.get(entity)
+        return held is not None and self.account_books is not None and bool(self.account_books.owns(held[0]))
+
+    def account_book_here(self, caller: CallerTarget) -> tuple[str, str, str] | None:
+        """``(id, title, state)`` of the owner's book on the device that asks."""
+        grant = self.streams.active_for_session(caller.session_id)
+        if grant is None or grant.state in ("ended", "stopped", "error") or not self._holds_account_book(caller.entity):
+            return None
+        with self._lock:
+            held = self._sat_ebooks[caller.entity]
+        return held[0], held[1], grant.state
+
+    def control_account_book(self, caller: CallerTarget, action: str) -> None:
+        with self._lock:
+            self._sat_callers[caller.entity] = caller
+        self._sat_control(caller.entity, caller.room or "this device", action)
+
+    def read_account_book(self, item_id: str, title: str, author: str, *, caller: CallerTarget, restart: bool = False) -> str:
+        """Read this book aloud on the asking device. "" once it plays or may play, else what to tell."""
+        if self.account_books is None or not caller.can_play:
+            return "I can't play audio on this device."
+        self.account_books.prepare(item_id, title, author, restart=restart)  # a file that cannot be had raises, and is told
+        with self._lock:
+            self._sat_callers[caller.entity] = caller
+        out = self._start_ebook(item_id, title, caller.room or "this device", caller.entity, caller=caller)
+        return "" if isinstance(out, (Changed, Unsure)) else getattr(out, "spoken", "") or f"I couldn't start reading {title}."
+
+    def rewind_account_book(self, caller: CallerTarget, seconds: float) -> bool:
+        held = self.account_book_here(caller)
+        if held is None:
+            return False
+        self.account_books.back(held[0], seconds)
+        chapter = self.account_books.get_progress(held[0])["chapter_index"]
+        self._start_ebook(held[0], held[1], caller.room or "this device", caller.entity, caller=caller, chapter_index=chapter,
+                          goes_on=True)
+        return True
 
     # ------------------------------------------------------------------ audiobooks
     def _books_called(self, query: str, *, loose: bool) -> list[AbsBook]:

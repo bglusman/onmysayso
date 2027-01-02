@@ -23,6 +23,7 @@ from urllib.parse import urlsplit
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from onmysayso_books.shelf import ShelfConfig, parse_shelf
+from onmysayso_client.settings import Endpoint, endpoint
 from onmysayso_client.settings import on_house_network
 from onmysayso_memory.memory import MODES
 from onmysayso_programs.types import DEFAULT_LIMITS, ProgramLimits
@@ -77,7 +78,7 @@ _PROGRAMS_KEYS = frozenset({
     "background_s",
     "background_per_person",
 })
-_BOOKS_KEYS = frozenset({"url", "user", "password_env", "owner", "other_adults"})
+_BOOKS_KEYS = frozenset({"url", "user", "password_env", "owner", "other_adults", "calibre", "tts", "voice"})
 _WEATHER_KEYS = frozenset({"source", "place", "units"})
 
 
@@ -999,13 +1000,17 @@ def _parse_weather(raw: Any, *, section: str = "weather") -> WeatherConfig:
 
 @dataclass(frozen=True)
 class BooksConfig:
-    """Validated core ``books`` section for Booklore access (off when omitted)."""
+    """Validated core ``books`` section: the owner's books (off when omitted). The sources are a Booklore account (``url``), a
+    Calibre library folder (``calibre``) and the folder of ``media.ebooks``, each used when it is set."""
 
-    url: str
-    user: str
-    password: str = field(repr=False)
+    url: str = ""
+    user: str = ""
+    password: str = field(default="", repr=False)
     owner: str = ""  # whose account it is: the person of a device or attested account. Only they are answered from it
     other_adults: bool = False  # true: every identified grown-up is answered from it
+    calibre: Path | None = None
+    tts: Endpoint | None = None  # the Wyoming voice server that reads; absent: the one of ``media.ebooks``
+    voice: str | None = None
 
 
 @dataclass(frozen=True)
@@ -1428,34 +1433,50 @@ def _parse_people(raw: Any, *, known: set[str]) -> dict[str, PersonStyle]:
     return out
 
 
-def _parse_books(raw: Any, *, environ: Mapping[str, str], known: set[str]) -> BooksConfig | None:
+def _parse_books(raw: Any, *, environ: Mapping[str, str], known: set[str], has_folder: bool) -> BooksConfig | None:
     if raw is None:
         return None
     if not isinstance(raw, dict):
-        raise ValueError("books must be an object with url, user, and password_env")
+        raise ValueError("books must be an object")
     if extra := set(raw) - _BOOKS_KEYS:
         raise ValueError(f"unknown books config key(s): {sorted(extra)}")
     from onmysayso_books.place import PlaceConfigError, validate_server_url
 
-    raw_url = str(raw.get("url") or "").strip()
-    try:
-        url = validate_server_url(raw_url)
-    except PlaceConfigError as exc:
-        raise ValueError(f"books.url invalid: {exc}") from exc
-    user = str(raw.get("user") or "").strip()
-    if not user:
-        raise ValueError("books.user must be a non-empty string")
-    password_env = raw.get("password_env")
-    if not isinstance(password_env, str) or not password_env.strip():
-        raise ValueError("books.password_env must be an environment variable name")
-    password = _secret({"password_env": password_env}, "password", "password_env", name="books", environ=environ)
-    if not password:
-        raise ValueError("books.password_env must refer to a non-empty environment variable")
+    url = user = password = ""
+    if any(raw.get(k) is not None for k in ("url", "user", "password_env")):
+        try:
+            url = validate_server_url(str(raw.get("url") or "").strip())
+        except PlaceConfigError as exc:
+            raise ValueError(f"books.url invalid: {exc}") from exc
+        user = str(raw.get("user") or "").strip()
+        if not user:
+            raise ValueError("books.user must be a non-empty string")
+        password_env = raw.get("password_env")
+        if not isinstance(password_env, str) or not password_env.strip():
+            raise ValueError("books.password_env must be an environment variable name")
+        password = _secret({"password_env": password_env}, "password", "password_env", name="books", environ=environ)
+        if not password:
+            raise ValueError("books.password_env must refer to a non-empty environment variable")
+    calibre = raw.get("calibre")
+    if calibre is not None and not (isinstance(calibre, str) and calibre.strip()):
+        raise ValueError("books.calibre must be the folder of a Calibre library")
+    if not url and calibre is None and not has_folder:
+        raise ValueError("books needs a source: url, user and password_env (Booklore), calibre, or media.ebooks")
+    tts = None
+    if raw.get("tts") is not None:
+        errors: list[str] = []
+        tts = endpoint(raw, "tts", errors)
+        if errors:
+            raise ValueError(f"books: {errors[0]}")
+    voice = raw.get("voice")
+    if voice is not None and not (isinstance(voice, str) and voice.strip()):
+        raise ValueError("books.voice must be the name of a voice")
     owner = raw.get("owner", "")
     if not isinstance(owner, str) or ("owner" in raw and owner not in known):
         raise ValueError("books.owner must be the person of a device or attested account")
     return BooksConfig(url=url, user=user, password=password, owner=owner,
-                       other_adults=_bool(raw, "other_adults", False, name="books"))
+                       other_adults=_bool(raw, "other_adults", False, name="books"),
+                       calibre=Path(calibre).expanduser() if calibre is not None else None, tts=tts, voice=voice)
 
 
 def _parse_skills(raw: Any) -> dict[str, Any]:
@@ -1585,7 +1606,8 @@ def parse_config(
 
     everybody = {d.user for d in devices if d.user} | {a.person for d in devices for a in d.attested_accounts.values()}
     people = _parse_people(raw.get("people"), known=everybody)
-    books = _parse_books(raw.get("books"), environ=env, known=everybody)
+    books = _parse_books(raw.get("books"), environ=env, known=everybody, has_folder=any(
+        media is not None and media.ebooks is not None for media in (speakers, *(p.media for p in places.values()))))
     words = _parse_words(raw.get("words"), name="words")
     stt_hints = _parse_stt_hints(raw.get("stt_hints"))
     mcp = _parse_mcp(raw.get("mcp"), known=everybody, environ=env, places=places)
