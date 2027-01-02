@@ -455,6 +455,7 @@ class Form:
     claims_compound: Callable[[str], bool] | None = None
     stop_closes: bool = False  # a bare "stop" is about this form's question as well: nothing said later is an answer to it
     clear_on_other_turn: bool = False  # expire at the start of any turn that is not its answer, including early returns
+    reads_unpicked: bool = False  # the code step runs again when the decision model picks nothing or does not answer
     picked_only: bool = False  # runs only once the decision model picked the skill (or for its open question), never unasked
 
     def __post_init__(self) -> None:

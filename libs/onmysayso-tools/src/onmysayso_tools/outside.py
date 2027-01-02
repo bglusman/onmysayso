@@ -25,6 +25,8 @@ _ADDRESS = re.compile(r"(?:https?://)?(?:[\w-]+\.)+[^\W\d_]{2,}(?::\d+)?(?:[/?][
 _SPOKEN = ((re.compile(r"\s+(?:dot|period)\s+", re.IGNORECASE), "."), (re.compile(r"\s+(?:forward\s+)?slash\s+", re.IGNORECASE), "/"))
 _RECIPE_ID = re.compile(r"\d{1,10}")
 CLOSED = "I don't do anything else right after reading something from the web, so please ask me for that again"  # said aloud
+# For what no turn just read: the earlier words are still repeated, so it lasts and asking again does not help.
+CLOSED_STILL = "I don't do that while what I read from {} is still part of our talk, because others can write it"  # said aloud
 NOT_AN_ADDRESS = "refused: only an address that the person said, or that web_search returned in this turn, can be opened"
 WEB_MORE = "You may still open one of the addresses that web_search returned in this turn, with fetch_url."
 NOTHING_REMEMBERED = "Nothing relevant found in memory."
@@ -146,6 +148,12 @@ class TurnOutside:
         exact = next((address for k, address in said if k == key), None)
         found = exact or next((address for k, address in said if _loosely(k) == _loosely(key)), None)
         return None if found is None else _sendable(found)
+
+    def closed_line(self) -> str:
+        """What is said aloud when a change is refused because of what this turn holds."""
+        if self.sources and not self.sources & {"the web", "a recipe site"}:
+            return CLOSED_STILL.format(" and ".join(sorted(self.sources)))
+        return CLOSED
 
     def closes(self, name: str, *, leaves_house: bool) -> str | None:
         """Why this turn may not use the tool ``name``, whatever its arguments; None: it may, as far as this goes. ``leaves_house``: a call

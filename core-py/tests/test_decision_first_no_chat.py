@@ -114,6 +114,12 @@ PHRASE_TABLE: tuple[PhraseCase, ...] = (
     PhraseCase("lists", "lists", "tick off eggs on the shopping list"),
     PhraseCase("lists", "lists", "take bread off the shopping list"),
     PhraseCase("lists", "lists", "read the shopping list"),
+    # calendar, read only (calendar_query)
+    PhraseCase("calendar", "calendar", "what's on today"),
+    PhraseCase("calendar", "calendar", "what's on the calendar tomorrow"),
+    PhraseCase("calendar", "calendar", "do we have anything on this week"),
+    PhraseCase("calendar", "calendar", "what do I have on tomorrow"),
+    PhraseCase("calendar", "calendar", "any appointments today"),
     # books (books)
     PhraseCase("books", "books", "read me my book", xfail_reason=BOOKS_NOT_CONNECTED),
     PhraseCase("books", "books", "continue reading my book", xfail_reason=BOOKS_NOT_CONNECTED),
@@ -372,6 +378,10 @@ class _OfflineHomeHaAdapter:
     def restricted_names(self) -> list[tuple[str, str]]:
         return [(d.name, d.domain) for d in self.home.devices if d.domain in ("lock", "cover", "camera")]
 
+    def calendar_events(self, entity_id: str, start: str, end: str) -> list[dict[str, Any]]:
+        del entity_id, end
+        return [{"summary": "Swimming", "start": {"dateTime": start}, "end": {"dateTime": (dt.datetime.fromisoformat(start) + dt.timedelta(days=8)).isoformat()}}]
+
     def light_areas(self) -> dict[str, str]:
         return dict(self.home.device_rooms)
 
@@ -499,6 +509,7 @@ def _run_gateway_phrase(
         "books": {"url": "http://127.0.0.1:9", "user": "reader", "password_env": "BOOKS_TEST_PW"},
         "recipes": {"file": str(recipe_file)},
         "decisions": {"router": "gemini-decision-2"},
+        "skills": {"calendar": {"calendars": [{"entity": "calendar.family"}]}},
     }
     if case.read_first:
         raw["skills"] = {"web_lookup": {"read_first_result": True}}

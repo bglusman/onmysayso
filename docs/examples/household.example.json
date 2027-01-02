@@ -87,6 +87,7 @@
       "announce",
       "timers",
       "lights",
+      "calendar",
       "weather",
       "alarms",
       "reminders",

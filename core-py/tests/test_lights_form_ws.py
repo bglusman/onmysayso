@@ -592,7 +592,7 @@ def test_decisions_routes_and_target_picker_config_validation(tmp_path: Path) ->
     }
     default_cfg = parse_config(base).decisions
     assert default_cfg.router == "auto"
-    assert default_cfg.routes == ("announce", "books", "timers", "lights", "lists", "weather", "alarms", "reminders", "calculator", "media",
+    assert default_cfg.routes == ("announce", "books", "timers", "lights", "lists", "calendar", "weather", "alarms", "reminders", "calculator", "media",
                                   "clock", "memory", "web", "devices", "recipes", "listening", "learning", "game")
     assert default_cfg.target_picker == "model"
     assert parse_config({**base, "decisions": {"router": "gemini-decision-2", "routes": ["timers", "lights"], "target_picker": "exact"}}).decisions.target_picker == "exact"

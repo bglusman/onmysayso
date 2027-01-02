@@ -1544,11 +1544,18 @@ def test_review_3_clear_confirm_drops_on_other_turn_negations_non_yes_and_change
                     return _text_of(await s.until("reply.done"))
 
                 # 1. Negations keep items.
-                for idx, neg in enumerate(("no don't", "don't", "wait", "no wait", "hold on", "yes wait no don't")):
+                for idx, neg in enumerate(("no don't", "don't", "no wait", "yes wait no don't")):
                     await say(f"n-ask-{idx}", "clear the shopping list")
                     r = await say(f"n-ans-{idx}", neg)
                     assert "left everything" in r, (neg, r)
                     assert ha.write_ops() == []
+
+                # Asked to wait: nothing is cleared, and the question stays for the answer (test_talk_properties has the rest).
+                for idx, held in enumerate(("wait", "hold on")):
+                    await say(f"h-ask-{idx}", "clear the shopping list")
+                    assert await say(f"h-ans-{idx}", held) == "Okay.", held
+                    assert ha.write_ops() == []
+                    assert "left everything" in await say(f"h-no-{idx}", "no")
 
                 # 2. "ok", "okay", "on" must NOT clear (and drop the confirm so a following "yes" does nothing).
                 for idx, weak in enumerate(("ok", "okay", "on")):

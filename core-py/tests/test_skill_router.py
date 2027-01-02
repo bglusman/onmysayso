@@ -559,7 +559,7 @@ def test_decisions_config_validation() -> None:
     }
     default_decisions = parse_config(base).decisions
     assert default_decisions.router == "auto"
-    assert default_decisions.routes == ("announce", "books", "timers", "lights", "lists", "weather", "alarms", "reminders", "calculator", "media",
+    assert default_decisions.routes == ("announce", "books", "timers", "lights", "lists", "calendar", "weather", "alarms", "reminders", "calculator", "media",
                                         "clock", "memory", "web", "devices", "recipes", "listening", "learning", "game")
     assert default_decisions.local is None
     assert parse_config({**base, "decisions": {"router": "off"}}).decisions.router == "off"
@@ -2065,7 +2065,7 @@ def test_explicit_backend_missing_fails_startup_and_auto_selects_and_logs(
         )
     assert cfg_local.brain is not None and cfg_local.brain._skill_router is not None
     assert cfg_local.brain.router_features == (
-        "router_local", "router_announce", "router_books", "router_timers", "router_lights", "router_lists", "router_weather", "router_alarms", "router_reminders", "router_calculator", "router_media",
+        "router_local", "router_announce", "router_books", "router_timers", "router_lights", "router_lists", "router_calendar", "router_weather", "router_alarms", "router_reminders", "router_calculator", "router_media",
         "router_clock", "router_memory", "router_web", "router_devices", "router_recipes", "router_listening", "router_learning", "router_game")
     assert cfg_local.brain.smoke_router_feature() is None
     assert any(

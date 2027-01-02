@@ -9,6 +9,7 @@ from onmysayso_tools.alarm_skills import ALARM_SKILL, REMINDER_SKILL
 from onmysayso_tools.announce_skill import ANNOUNCE_SKILL
 from onmysayso_tools.books_skill import BOOKS_SKILL
 from onmysayso_tools.calculator_skill import CALCULATOR_SKILL
+from onmysayso_tools.calendar_skill import CALENDAR_SKILL, CalendarSettings, parse_calendar_settings
 from onmysayso_tools.light_skill import LIGHTS_SKILL, make_lights_skill
 from onmysayso_tools.list_skill import LISTS_SKILL, ListSettings, make_lists_skill, parse_list_settings
 from onmysayso_tools.media_skill import MEDIA_SKILL, parse_music_settings
@@ -28,6 +29,7 @@ BUILTIN_ROUTE_GROUPS: dict[str, tuple[Skill, ...]] = {
     "timers": TIMER_ROUTES,
     "lights": (LIGHTS_SKILL,),
     "lists": (LISTS_SKILL,),
+    "calendar": (CALENDAR_SKILL,),
     "weather": (WEATHER_SKILL,),
     "alarms": (ALARM_SKILL,),
     "reminders": (REMINDER_SKILL,),
@@ -47,9 +49,22 @@ BUILTIN_ROUTE_NAMES: tuple[str, ...] = tuple(BUILTIN_ROUTE_GROUPS)
 
 _SETTINGS_PARSERS: dict[str, Any] = {
     "lists": parse_list_settings,
+    "calendar": parse_calendar_settings,
     MEDIA_SKILL.name: parse_music_settings,
     WEB_SKILL.name: parse_web_settings,
 }
+
+
+def left_out_routes(names: Sequence[str], skill_settings: Mapping[str, Any] | None = None) -> tuple[str, ...]:
+    """Skills that are set up under ``skills`` and yet off, because ``decisions.routes`` does not name them."""
+    return tuple(n for n in ("calendar",) if n not in names and not unconfigured_routes((n,), skill_settings))
+
+
+def unconfigured_routes(names: Sequence[str], skill_settings: Mapping[str, Any] | None = None) -> frozenset[str]:
+    """Those of ``names`` that stay off because nothing has been set up for them: a calendar skill with no calendar."""
+    raw = skill_settings.get("calendar") if isinstance(skill_settings, Mapping) else None
+    settings = raw if isinstance(raw, CalendarSettings) else parse_calendar_settings(raw)
+    return frozenset(n for n in names if n == "calendar" and not settings.calendars)
 
 
 def equipped_routes(names: Sequence[str], places: Iterable[Any]) -> tuple[str, ...]:
