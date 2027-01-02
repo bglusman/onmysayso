@@ -61,8 +61,9 @@ async def test_a_half_read_book_is_read_on_this_computer_stopped_and_its_place_k
         assert " ".join(tts.said).startswith("Reading The Salt Almanac by C. Compass"), tts.said
         assert core.ha.requests == []  # on this computer, not in the living room
         room.speak(wake_and())
+        # The place is saved as soon as the book pauses to listen, which is before anything is said about stopping.
+        await until(lambda: "Stopped reading The Salt Almanac" in " ".join(tts.said), 20)
         await until(lambda: bool(booklore.saved), 20)
-        assert "Stopped reading The Salt Almanac" in " ".join(tts.said)
     finally:
         session.quit()
         await asyncio.wait_for(task, 10)
