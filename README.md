@@ -78,6 +78,9 @@ uv run onmysayso site init          # four questions; Enter takes the answer in 
 uv run onmysayso setup plan         # changes nothing; its last line is the command that installs, with sudo
 ```
 
+- **Talking to the web page.** The installer points the core at the speech recognition and voice it installed, so the page's
+  microphone works too; `onmysayso-core`'s `endpoint.py --check` says so. What is said goes to those two servers (on this computer).
+  (Not tried by us in a browser with sound.)
 - **The model.** With no address given, a small model (`Qwen3.5-0.8B`) is installed. It is for a first try only: it says "I'll set a timer" and sets none. On
   a 64-bit ARM processor it needs Debian 13, Ubuntu 24.04 or newer; `site init` says so. There, or for something better, first install
   [Ollama](https://ollama.com/download), run `ollama pull qwen3.5:2b`, and answer the question with `http://127.0.0.1:11434` and then
@@ -203,7 +206,7 @@ The repository uses Python 3.12 (`>=3.12,<3.13`) and `uv` pinned to `0.14.0` (`s
    - Local Mac satellite check: `uv run local-satellite check`
    - ESPHome satellite check: `uv run esphome-satellite check`
    - Matrix voice/chat bridge check: `uv run livekit-agent-matrix check`
-   - Post-deploy satellite smoke test: `uv run onmysayso verify --satellite <satellite.toml>`
+   - Post-deploy satellite smoke test: `uv run onmysayso verify --satellite <satellite.toml>` (for a satellite's gateway device; its `web_voice` line says whether the web page's microphone is on and its speech servers answer. Without a satellite, use `endpoint.py --config <household.json> --check`)
 
 ## Privacy facts before you speak to it
 
@@ -217,7 +220,7 @@ The repository uses Python 3.12 (`>=3.12,<3.13`) and `uv` pinned to `0.14.0` (`s
 | **Off the record** | "off the record" | Whether anything is saved: memory, the request log and the sound recording of that request. Companies whose services hear the words still get them, and it says so once. |
 | **Keep it at home** | "keep this at home" | Whether any outside service may have the words: no hosted chat or decision model, judge, web search, outside MCP server or memory kept by a company. It is also just for you. |
 
-"Keep this at home" works only with both a local decision model (`decisions.local`) and a local chat model (a private-capable `llm`), both at an address on your own network (`private_capable = true` on a company's model does not count); without them it answers that it cannot, and asks no model. Once something is kept at home, the rest of that conversation is answered at home too. It works in `core-py` only, not in the older programs below. It cannot hold back what already happened or what a device does: your `[stt]` server has heard the request before the core does (it says so when that server is known to be outside the house), your text-to-speech server speaks the reply, and a chat network keeps its own copy of a message. Planned: saying what "private" means the first time, setup telling you when "keep this at home" is not available, and standing rules for a person, a device or a subject such as health.
+"Keep this at home" works only with both a local decision model (`decisions.local`) and a local chat model (a private-capable `llm`), both at an address on your own network (`private_capable = true` on a company's model does not count); without them it answers that it cannot, and asks no model. Once something is kept at home, the rest of that conversation is answered at home too. It works in `core-py` only, not in the older programs below. It cannot hold back what already happened or what a device does: your `[stt]` server has heard the request before the core does (it says so when that server is known to be outside the house), a satellite's text-to-speech server speaks the reply (the core holds back only the web page's voice, and writes the answer, when its own voice server is outside the house), and a chat network keeps its own copy of a message. Planned: saying what "private" means the first time, setup telling you when "keep this at home" is not available, and standing rules for a person, a device or a subject such as health.
 
 - **What is recorded and logged**:
   - **Raw audio recording** (`ONMYSAYSO_RAW_AUDIO_DIR` + `ONMYSAYSO_RAW_AUDIO_ACCOUNT`, or `[recording]` in satellite config) is **off by default**. When enabled, it saves WAV files and `events.jsonl` locally for 7 days. Setting the account to `*` records **everyone in the room or call, including children and guests**. **Saying "off the record" takes that request and its reply out of the recording again** (silence is written over them, once the words are known); "private" and "keep this at home" do not. It goes by the words, not by a device's `default_mode`, and does not reach clips of a child's practice session: to be sure, turn recording off first.
