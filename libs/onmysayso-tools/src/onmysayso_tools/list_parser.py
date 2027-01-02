@@ -14,6 +14,7 @@ from dataclasses import dataclass
 from typing import Literal
 
 from onmysayso_tools.form import HandOn, parse_bool_text
+from onmysayso_tools.spoken_words import TAKEN_BACK_RE
 
 ListAction = Literal["add", "read", "check", "tick", "remove", "clear", "names", "undo", "make_list", "delete_list"]
 
@@ -217,6 +218,8 @@ def parse_list_turn(
         return HandOn("empty" if not raw else "compound_non_list")
     if not (cleaned := _clean(raw)):
         return HandOn("empty")
+    if TAKEN_BACK_RE.search(cleaned):  # "tick off milk, don't" ticked two things, one of them "don't"
+        return HandOn("negated")
     for pat, reason in _BLOCK_RES:
         if pat.search(cleaned):
             return HandOn(reason)
