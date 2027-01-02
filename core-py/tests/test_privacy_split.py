@@ -19,6 +19,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from household.brain import CANNOT_KEEP_HOME, UNSURE_WAKE_QUESTION
+from household.memory_view import MAX_HISTORY_TURNS
 from household.policy import decide_turn
 from test_gateway_ws import _text_of, _WSSession
 from test_skill_router import FakeDecisionClient, FakeLLM, _dice_registry, _make_app
@@ -164,8 +165,7 @@ def test_no_hosted_model_ever_sees_a_turn_kept_at_home_or_what_follows_it(tmp_pa
     assert "biopsy" not in house.hosted_saw() and "keep this at home" not in house.hosted_saw()
     assert house.hosted_decider.states == [] and house.hosted_decider.calls == []
     assert house.rows[f"keep this at home: {SECRET}"] == "person"
-    if hosted_chat:  # later turns may be answered outside again, without what was kept
-        assert house.hosted_llm.requests
+    assert house.hosted_llm.requests == [], "nothing later in this conversation is answered outside either"
 
 
 def test_what_was_kept_at_home_is_not_told_to_a_hosted_model_in_a_later_conversation(tmp_path: Path) -> None:
@@ -234,7 +234,7 @@ def test_who_may_not_use_hosted_models_still_may_not() -> None:
 
 
 def test_the_spoken_words() -> None:
-    assert keeps_at_home("Keep this at home: hello") and keeps_at_home("keep that at  home")
+    assert keeps_at_home("Keep this at home: hello") and keeps_at_home("keep that at  home") and keeps_at_home("keep it at home")
     assert not keeps_at_home("keep the dog at home")
     for text in ("just for me", "keep this at home", "private"):
         assert Privacy().phrase_mode(text) == "private", text
@@ -250,3 +250,58 @@ def test_a_private_matter_named_on_a_hosted_turn_is_stored_for_the_speaker_alone
     assert "Thursday" not in json.dumps(house.hosted_llm.requests)
     assert house.rows["when is my biopsy"] == "person"
     assert house.rows["tell me something nice"] == "household"
+
+
+@pytest.mark.parametrize("failure", [RuntimeError("model down"), TimeoutError()])
+def test_a_kept_turn_that_gets_no_reply_still_keeps_the_conversation_at_home(tmp_path: Path, failure: Exception) -> None:
+    house = House(tmp_path, room=True, hosted_chat=True, decisions={"addressed": "on"})
+    real, calls = house.local.chat, []
+
+    def fails_once(*args: Any, **kwargs: Any) -> Any:
+        calls.append(1)
+        if len(calls) == 1:
+            raise failure
+        return real(*args, **kwargs)
+
+    house.local.chat = fails_once
+    house.say(f"keep this at home: {SECRET}", "is that serious")
+    assert len(calls) == 2, "positive control: both turns asked the model at home"
+    assert house.hosted_llm.requests == [] and house.hosted_decider.states == [] and house.hosted_decider.calls == []
+
+
+def test_the_conversation_stays_at_home_after_the_kept_turn_has_left_the_window(tmp_path: Path) -> None:
+    house = House(tmp_path, room=True, hosted_chat=True, decisions={"addressed": "on"})
+    house.say(f"keep it at home: {SECRET}", *(f"tell me something nice {n}" for n in range(MAX_HISTORY_TURNS + 1)))
+    assert len(house.local.requests) == MAX_HISTORY_TURNS + 2
+    assert house.hosted_llm.requests == [] and house.hosted_decider.states == [] and house.hosted_decider.calls == []
+
+
+def test_a_refused_request_to_keep_at_home_is_not_repeated_to_a_hosted_model(tmp_path: Path) -> None:
+    house = House(tmp_path, hosted_chat=True, local_decisions=False)
+    replies = house.say(f"keep this at home: {SECRET}", "tell me something nice")
+    assert replies[0] == CANNOT_KEEP_HOME
+    assert house.hosted_llm.requests, "positive control: a hosted model answered the later turn"
+    assert "biopsy" not in house.hosted_saw()
+
+
+
+@pytest.mark.parametrize("kept", [False, True])
+def test_after_a_kept_turn_a_game_is_not_judged_or_reviewed_outside(tmp_path: Path, kept: bool) -> None:
+    house = House(tmp_path, room=True, hosted_chat=True)
+    judged, queued = [], []
+
+    class Judge:
+        disabled = False
+
+        def judge(self, previous: str, current: str, facts: dict) -> str:
+            judged.append(current)
+            return "ok"
+
+    house.brain._questions_judge = Judge()
+    house.brain.questions._review_sink = queued.append
+    first = [f"keep this at home: {SECRET}"] if kept else []
+    house.say(*first, "start solo game of questions now", "are you ready?", "do you like tea?")
+    assert bool(judged) is not kept
+    assert [game.local_only for game in house.brain.questions._games.values()] == [kept], "nor sent out for review later"
+    if kept:
+        assert queued == [] and house.hosted_llm.requests == []

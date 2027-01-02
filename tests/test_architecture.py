@@ -1600,6 +1600,7 @@ def test_decision_question_judge_is_behind_turn_hosted_gate():
     assert not _hosted_judge_unguarded(source)
     assert not _hosted_judge_unguarded("if decision.hosted_allowed:\n decision_judge.judge()")
     for seed in ("decision_judge.judge()", "if decision.hosted_allowed:\n pass\nelse:\n decision_judge.judge()",
+                 "if decision.hosted_allowed or other:\n decision_judge.judge()",
                  "if decision.decision_model_may_hear or other:\n decision_judge.judge()"):
         assert _hosted_judge_unguarded(seed)
 

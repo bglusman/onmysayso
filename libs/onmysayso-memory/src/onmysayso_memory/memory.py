@@ -49,12 +49,13 @@ MODES = ("normal", "private", "off_the_record")  # least to most restrictive
 DEFAULT_PHRASES: dict[str, tuple[str, ...]] = {
     # "Just for me": who in the household may hear it. "Keep this at home" is at least that, for every reader of these phrases.
     "private": ("just for me", "keep this private", "keep that private", "keep it private", "private", "privately",
-                "keep this at home", "keep that at home"),
+                "keep this at home", "keep that at home",
+                "keep it at home"),
     "off_the_record": ("off the record",),
 }
 GUEST = "guest"
 # "Keep this at home": no hosted model may see the words. Not a mode: it says nothing about saving or about who may hear.
-KEEP_HOME_PHRASES = ("keep this at home", "keep that at home")
+KEEP_HOME_PHRASES = ("keep this at home", "keep that at home", "keep it at home")
 
 
 @dataclass

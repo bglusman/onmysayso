@@ -811,7 +811,10 @@ class HouseholdAgent(Agent):
             unsure_whose=bool(getattr(self.memory, "unsure_whose", False)),
             zone_can_store=zone_can_store,
         )
-        use_hosted = models.use_hosted and not decision.kept_home  # also against a household's own model_route rule
+        # Also against a household's own model_route rule.
+        use_hosted = models.use_hosted and not decision.kept_home and not decision.after_kept_home
+        if decision.after_kept_home and (mark := getattr(self.memory, "mark_private", None)) is not None:
+            mark()  # a memory query built from this prompt must not leave the house either
         private_warning = models.private_warning
         mem_reads_facts = MemoryReadsFacts(use_hosted=use_hosted, viewer_local=models.viewer_local)
         mem_reads = unwrap_decision(
@@ -857,11 +860,12 @@ class HouseholdAgent(Agent):
             mark_private = getattr(self.memory, "mark_private", None)
             if mark_private is not None:  # a memory query built from this prompt must not leave the house either
                 mark_private()
-            if game is not None:  # before any path that can end, start or play the game
-                game = replace(game, local_only=True, review_allowed=False, review_refusal=(
-                    "Cloud review is unavailable while this conversation holds private content."))
-                self.assistant.questions = game
-                review_notice, asked_review = game.keep_local()
+        # Before any path that can end, start or play the game: its moves must not be sent out for review.
+        if game is not None and (holds_private or decision.kept_home or decision.after_kept_home):
+            game = replace(game, local_only=True, review_allowed=False, review_refusal=(
+                "Cloud review is unavailable while this conversation holds private content."))
+            self.assistant.questions = game
+            review_notice, asked_review = game.keep_local()
         forgetting: ForgetRequest | None = getattr(self.assistant, "forgetting", None)
         mcp: TurnMcp | None = getattr(self.assistant, "mcp", None)
         # A plain "stop" is for the game being played or the learning mode first, and then for what runs in the background. A
@@ -3407,8 +3411,9 @@ class HouseholdBrain:
         grown_ups_only = decision.child and not self._cfg.questions_allow_children  # not offered, described or started
         room_questions = (
             RoomQuestions(self.questions, device.device_id, conn_room, attested_acct,
-                          review_allowed=decision.profile == ProfileName.ADULT and decision.allows(Cap.HOSTED_MODELS),
-                          hosted=self._hosted_llm is not None)
+                          review_allowed=(decision.profile == ProfileName.ADULT and decision.allows(Cap.HOSTED_MODELS)
+                                          and not history.has_kept_home()),
+                          hosted=self._hosted_llm is not None and not history.has_kept_home())
             if not state.smoke and rec is not None and rec.gateway and isinstance(conn_room, str) and conn_room
             and attested_acct and not decision.private_turn and not decision.guest and not grown_ups_only else None
         )
@@ -3467,6 +3472,10 @@ class HouseholdBrain:
             decision = replace(decision, kept_home=True)
             if (mark_private := getattr(memory_view, "mark_private", None)) is not None:
                 mark_private()
+            if (self._local_llm is not None and self._llm_private_capable
+                    and getattr(self._skill_router, "local_client", None) is not None):
+                history.keep_at_home()  # before anything can fail or be cut short; where it is refused, nothing changes
+        decision = replace(decision, after_kept_home=history.has_kept_home())
         turn_ends = time.monotonic() + self._cfg.turn_deadline_s
         turn_mcp = TurnMcp(self._mcp, before=change_before[1] if change_before is not None and change_before[0] == history_key else None,
                            seconds_left=lambda: turn_ends - time.monotonic(), stopped=cancel.is_set,
@@ -3951,7 +3960,7 @@ class HouseholdBrain:
                     addressed=addr_rec,
                     tainted=turn_tainted,
                     voice_known=named,
-                    may_leave_house=False if turn_tainted else turn_may_leave_house,
+                    may_leave_house=False if turn_tainted or decision.after_kept_home else turn_may_leave_house,
                     satellite=turn_satellite,
                     turn_input=turn_input,
                     guest=guest,
@@ -3986,7 +3995,7 @@ class HouseholdBrain:
                         user_text=text, reply_text=kept(said, note), said_by=agent_user,
                         visibility=turn_visibility(), no_store=no_store, guest=guest, devices=turn_log.devices,
                         storable=mem_keep.may_log, refused=decide_keep(zone_can_store=zone_can_store).zone_refuses,
-                        private_turn=decision.private_turn, core_private_reply=turn_log.core_private_reply, kept_home=decision.kept_home))
+                        private_turn=decision.private_turn, core_private_reply=turn_log.core_private_reply))
             elif (outcome == "cancelled" and still_valid() and not chunks and not acting and turn_source != "followup"
                   and rec is not None and rec.gateway and (listening_mode is not None or reply_max_words is not None)  # a voice call
                   and forgetting.asked is None and not forgetting.gone):
@@ -3995,7 +4004,7 @@ class HouseholdBrain:
                 history.add(HistoryTurn(
                     user_text=text, reply_text=kept("", WENT_ON), said_by=agent_user, visibility=turn_visibility(), no_store=no_store,
                     guest=guest, storable=mem_keep.may_log, refused=decide_keep(zone_can_store=zone_can_store).zone_refuses,
-                    private_turn=decision.private_turn, core_private_reply=turn_log.core_private_reply, kept_home=decision.kept_home))
+                    private_turn=decision.private_turn, core_private_reply=turn_log.core_private_reply))
             if not finished and worker.is_alive() and not loop.is_closed():
                 await asyncio.to_thread(worker.join, 0.15)
 
@@ -4090,7 +4099,6 @@ class HouseholdBrain:
             at=time.monotonic(),
             private_since=(turn_log.private_since or time.monotonic()) if turn_log.private_context else None,
             mark_tainted=turn_log.mark_tainted or turn_log.core_private_reply,
-            kept_home=decision.kept_home,
         )
         if not (turn_log.mark_turn and turn_log.mark_skip_memory):
             history.add(completed)

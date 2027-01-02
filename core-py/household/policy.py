@@ -129,7 +129,7 @@ class TurnDecision:
     @property
     def hosted_allowed(self) -> bool:
         """A hosted model may see this turn: nothing private in it, not a guest, and the caps include hosted models."""
-        return not self.kept_home and unwrap_decision(
+        return not (self.kept_home or self.after_kept_home) and unwrap_decision(
             (self.dispatcher.decide if self.dispatcher is not None else decide)(
                 "hosted_allowed",
                 HostedAllowedFacts(
@@ -155,7 +155,7 @@ class TurnDecision:
     @property
     def decision_model_may_pick(self) -> bool:
         """As ``hosted_allowed``, for what a skill asks later, which may carry what earlier turns filled in."""
-        return self.hosted_allowed and not self.after_kept_home
+        return self.hosted_allowed
 
     @property
     def logs_text(self) -> bool:

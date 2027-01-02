@@ -52,7 +52,6 @@ class HistoryTurn:
     seen_by: EndpointKey | None = None  # the LLM endpoint that was already sent user_text and reply_text
     private_since: float | None = None  # when the private matter it belongs to was last named; turns beside it take that time over
     mark_tainted: bool = False  # True when private content beyond a person's own normal turns touched this turn
-    kept_home: bool = False  # the speaker asked for it to be kept at home
 
 
 def _event(t: HistoryTurn, session_id: str, kind: str, text: str) -> Event:
@@ -64,6 +63,7 @@ class ConnectionHistory:
 
     def __init__(self, max_turns: int = MAX_HISTORY_TURNS) -> None:
         self._turns: deque[HistoryTurn] = deque(maxlen=max_turns)
+        self._kept_home = False
 
     def __len__(self) -> int:
         return len(self._turns)
@@ -98,7 +98,12 @@ class ConnectionHistory:
         return any(turn.no_store for turn in self._turns)
 
     def has_kept_home(self) -> bool:
-        return any(turn.kept_home for turn in self._turns)
+        return self._kept_home
+
+    def keep_at_home(self) -> None:
+        """Something in this conversation was to be kept at home. It stays so for the whole conversation: also when that turn
+        failed or was cut short, and after it has left the window, since what is said and answered later may repeat it."""
+        self._kept_home = True
 
     def just_offered_books(self) -> bool:
         return bool(self._turns) and self._turns[-1].offered_books
