@@ -475,6 +475,8 @@ class CallAccountPicker:
             and known is not None
             and (known.why == "between_two" or len(known.between) >= 2)
             and bool(known.between)
+            # without the wake phrase nothing but the sound speaks for the caller, so it must be enough like one of the two
+            and (known.resembles or not followup)
         )
         unk_ceiling = (
             default_speaker.ceiling
