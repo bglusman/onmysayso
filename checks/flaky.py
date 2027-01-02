@@ -1000,6 +1000,29 @@ def _git_show_optional(base: str, rel: str, root: Path) -> str | None:
     return run.stdout if run.returncode == 0 else None
 
 
+def _build_compiled(wt: Path, env_dir: Path) -> None:
+    """Build the libraries with a compiled module (maturin) in ``wt``, from its own sources.
+
+    A fresh worktree holds no build output, so its tests could not import them. The environment is a throwaway:
+    ``uv sync`` leaves the module next to the library's sources, which is where base collection looks.
+    """
+    for project in sorted(wt.glob("libs/*/pyproject.toml")):
+        data = tomllib.loads(project.read_text(encoding="utf-8"))
+        if data.get("build-system", {}).get("build-backend") != "maturin":
+            continue
+        name = data["project"]["name"]
+        build = subprocess.run(
+            ["uv", "sync", "--locked", "--quiet", "--package", name, "--python", sys.executable],
+            cwd=wt,
+            env={**os.environ, "UV_PROJECT_ENVIRONMENT": str(env_dir)},
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if build.returncode != 0:
+            raise RuntimeError(f"building {name} in the base worktree failed: {build.stderr.strip()[-2000:]}")
+
+
 @contextmanager
 def _base_worktree(ref: str, root: Path) -> Iterator[Path]:
     with tempfile.TemporaryDirectory(prefix="flaky-base-") as tmp:
@@ -1014,6 +1037,7 @@ def _base_worktree(ref: str, root: Path) -> Iterator[Path]:
         if add.returncode != 0:
             raise RuntimeError(f"git worktree add failed for {ref}: {add.stderr.strip()}")
         try:
+            _build_compiled(wt, Path(tmp) / "venv")
             yield wt
         finally:
             subprocess.run(
