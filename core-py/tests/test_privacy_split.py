@@ -23,6 +23,8 @@ from household.brain import NO_MODEL_FOR_PRIVATE, CANNOT_KEEP_HOME, UNSURE_WAKE_
 from household.config import LLMEndpoint, endpoint_is_private_capable
 from household.memory_view import MAX_HISTORY_TURNS
 from household.request_log import RequestLog
+from household.llm import CancelHandle
+from household.skill_router import SkillRouter, pick_listed
 from household.policy import decide_turn
 from test_gateway_ws import _text_of, _WSSession
 from test_skill_router import FakeDecisionClient, FakeLLM, _dice_registry, _make_app
@@ -428,3 +430,13 @@ def test_a_hyphen_is_heard_like_a_space(tmp_path: Path, words: str) -> None:
 def test_a_comma_does_not_hide_keep_this_at_home(words: str) -> None:
     assert keeps_at_home(words)
     assert not keeps_at_home("keep the dog. At home it is quiet")
+
+
+@pytest.mark.parametrize("private_in_talk", [False, True])
+def test_a_pick_from_a_fixed_list_is_not_asked_of_a_hosted_model_once_something_private_is_in_the_talk(private_in_talk: bool) -> None:
+    client = FakeDecisionClient(scores={"solo": 0.99, "none": 0.01})
+    turn = replace(decide_turn(ceiling="adult", user="Alice", mode="normal", guest_hint=False), context_private=private_in_talk)
+    assert turn.decision_model_may_hear, "its words alone may go"
+    pick_listed(SkillRouter(client), "let us play", {"solo": "one player"}, "Which?", decision=turn, cancel=CancelHandle(),
+                remaining_s=5.0)
+    assert bool(client.calls) is not private_in_talk
