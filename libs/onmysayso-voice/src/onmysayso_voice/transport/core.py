@@ -873,7 +873,7 @@ class VoiceCore:
             set_room(self._on_household_notify)
         self._tell("ready")
         if callable(learn := getattr(self._brain, "learn_device_mode", None)):
-            self._keep(learn())  # until it has answered, a device's sound is not recorded
+            self._keep(cast(Callable[[], Coroutine[Any, Any, None]], learn)())  # until it has answered, a device's sound is not recorded
         try:
             async for stream in transport.streams():
                 t = asyncio.create_task(self._serve(transport, stream))

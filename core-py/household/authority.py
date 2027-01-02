@@ -749,7 +749,7 @@ def _checked_dispatch(
                 ctx.assistant.core_private_reply = True
             spoken = safe_speak(skill, result)
             if result.private and result.status is SkillStatus.OK and (heard := getattr(ctx.assistant, "private_said", None)) is not None:
-                heard.append(spoken)  # the words for a person, also when a program asked for them
+                heard.append(spoken)  # the words for a person, whoever asked for them
             return skill_result_outcome(skill, result, spoken)
         return f"error: unknown tool {name!r}"
     cap = cap_for_tool(name)

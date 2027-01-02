@@ -605,6 +605,20 @@ _POLITE = frozenset("please can could would will you i want d like let s us me w
                     "assistant right".split())
 
 
+def _meant_to_be_heard(assistant: Any, turn_log: _TurnLog, facts: TurnFacts, *, went_on: bool, said_already: bool) -> list[str]:
+    """What is said of a step that read something private, in place of the model: what the skills say to a person, and what
+    changed, failed or went on in the core's words. Never a result as the model would get it. ``said_already``: the step's
+    own spoken results cover what it changed and could not do."""
+    lines = [s.strip() for s in getattr(assistant, "private_said", ())]
+    if not said_already:
+        turn_log.must_hear = turn_log.must_hear or bool(facts.failed or facts.lookup_failed)
+        begun = [c for c in facts.changed if c.said == STARTED_TOO]
+        lines += [facts.report() or facts.changed_report(skip=begun), facts.lookup_report()]
+    if went_on and not facts.failed:
+        lines.append(STARTED)
+    return lines
+
+
 def all_answered(command: str, results: Sequence[Heard]) -> bool:
     """Whether every word of ``command`` belongs to what was done. One left over may be a second wish, or how it was wanted: then the
     model is asked, as always, whether something is left."""
@@ -1999,14 +2013,9 @@ class HouseholdAgent(Agent):
                         line = str(dout).strip()
                         if line:
                             spoken_parts.append(line)
-                if private_here:  # only what is meant to be heard: never a tool's result as the model would get it
-                    spoken_parts += [s.strip() for s in getattr(self.assistant, "private_said", ())]
-                    if not direct_outs:  # a program: what it changed or could not do, in the core's words
-                        turn_log.must_hear = turn_log.must_hear or bool(facts.failed or facts.lookup_failed)
-                        begun = [c for c in facts.changed if c.said == STARTED_TOO]
-                        spoken_parts += [facts.report() or facts.changed_report(skip=begun), facts.lookup_report()]
-                    if prog is not None and prog.started and not facts.failed:
-                        spoken_parts.append(STARTED)
+                if private_here:
+                    spoken_parts += _meant_to_be_heard(self.assistant, turn_log, facts, went_on=prog is not None and bool(prog.started),
+                                                      said_already=bool(direct_outs))
                 if spoken_parts:
                     yield from out_loud(" ".join(filter(None, dict.fromkeys(spoken_parts))), first=True)
                 break
