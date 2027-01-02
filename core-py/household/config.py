@@ -284,6 +284,9 @@ class DeviceRecord:
     token_sha256: bytes = field(repr=False)
     user: str | None
     ceiling: str
+    # "normal", "private" or "off_the_record". The setting does more than the words said aloud: everything from this device is
+    # treated that way AND kept from the extra online models (``hosted``, the online decision model). Spoken "private" means
+    # only "just for me" and spoken "off the record" only "save nothing". The main ``llm`` gets the words either way.
     default_mode: str = "normal"
     gateway: bool = False
     attested_accounts: Mapping[str, AttestedAccount] = field(default_factory=dict)
