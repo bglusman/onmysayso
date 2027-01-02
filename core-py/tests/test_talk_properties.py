@@ -551,3 +551,109 @@ def test_talk_in_place_of_an_answer_changes_nothing(opener: str, said: str) -> N
     with house() as h:
         h.say(opener, wants)
         assert h.changed_by(said, wants, source="followup") == [], said
+
+
+def labels(h: House) -> list[str]:
+    return [r[0] for r in h.home.brain.timers._db.execute("SELECT label FROM timers WHERE kind = 'reminder' AND label != 'water the plants'")]
+
+
+WAIT_IN_THE_WORDS = [
+    "tell Theo to hold on",
+    "tell Theo to hold on to the receipt",
+    "ask Theo to wait",
+    "tell Theo to just wait",
+    "tell Theo to wait a second",
+    "tell Theo to wait a minute",
+    "tell Theo to hang on",
+    "sit and wait",
+    "ask about the wait",
+    "hold on",
+    "wait",
+]
+
+
+@pytest.mark.parametrize("order", ["remind me at 5 pm to {w}", "remind me to {w} at 5 pm"])
+@pytest.mark.parametrize("words", WAIT_IN_THE_WORDS)
+def test_hold_on_and_wait_in_a_reminder_are_kept_word_for_word(words: str, order: str) -> None:
+    with house() as h:
+        reply = h.say(order.format(w=words), REMINDER)
+        assert labels(h) == [words.lower()], reply
+        assert words.lower() in reply
+
+
+@pytest.mark.parametrize(
+    "first, then",
+    [
+        ("remind me at 5:30 to ask Theo to wait", ["pm"]),
+        ("remind me tomorrow to ask Theo to wait", ["5 pm"]),
+        ("remind me at 5 pm to ask Theo to wait on my birthday", ["tomorrow"]),
+    ],
+)
+def test_such_words_are_kept_through_a_question(first: str, then: list[str]) -> None:
+    with house() as h:
+        h.say(first, REMINDER)
+        for said in then:
+            h.say(said, REMINDER, source="followup")
+        assert len(labels(h)) == 1 and labels(h)[0].startswith("ask theo to wait"), labels(h)
+
+
+# Each leaves a question; with it what answers it, and the command that answer is part of.
+QUESTIONS_OF_OURS = {
+    **{o: (a, OPENER_WANTS[o]) for o, a in OPENERS.items()},
+    "remind me at 5:30 to call Theo": ("pm", REMINDER),
+    "remind me tomorrow to call Theo": ("5 pm", REMINDER),
+}
+WAITS = ["hold on", "wait", "wait a second", "Hang on a minute.", "um, hold on please", "yes, hold on", "just a sec", "give me a moment", "wait, hold on"]
+# These begin like a "hold on" and say something else: none is an answer, and none keeps the question for one.
+NOT_A_WAIT = ["hold on to that", "wait, what did you say?", "she said hold on", "hold on, I'm on the phone", "wait for me, yes?"]
+
+
+@pytest.mark.parametrize("held", WAITS)
+@pytest.mark.parametrize("opener", QUESTIONS_OF_OURS)
+def test_a_hold_on_keeps_our_question_open_and_does_nothing(opener: str, held: str) -> None:
+    answer, command = QUESTIONS_OF_OURS[opener]
+    with house() as h:
+        h.say(opener, command)
+        before = h.home.state()
+        assert h.say(held, command, source="followup") == "Okay."
+        assert h.home.state() == before
+        assert h.changed_by(answer, command, source="followup"), "the question was not kept"
+
+
+@pytest.mark.parametrize("opener", QUESTIONS_OF_OURS)
+def test_a_hold_on_starts_the_time_for_the_answer_again(opener: str) -> None:
+    answer, command = QUESTIONS_OF_OURS[opener]
+    now = [1000.0]
+    with house() as h:
+        h.home.brain._form_store._clock = lambda: now[0]
+        h.say(opener, command)
+        now[0] += 45
+        h.say("hold on", command, source="followup")
+        now[0] += 45  # longer than one question is kept, counted from the asking
+        assert h.changed_by(answer, command, source="followup")
+
+
+@pytest.mark.parametrize("opener", QUESTIONS_OF_OURS)
+def test_a_hold_on_does_not_keep_a_question_for_ever(opener: str) -> None:
+    _, command = QUESTIONS_OF_OURS[opener]
+    now = [1000.0]
+    with house() as h:
+        store = h.home.brain._form_store
+        store._clock = lambda: now[0]
+        h.say(opener, command)
+        h.say("hold on", command, source="followup")
+        now[0] += 59
+        assert any(store.peek(k) for k in list(store._entries))
+        now[0] += 2
+        assert not any(store.peek(k) for k in list(store._entries))
+
+
+@pytest.mark.parametrize("remark", NOT_A_WAIT)
+@pytest.mark.parametrize("opener", QUESTIONS_OF_OURS)
+def test_a_remark_that_starts_like_a_hold_on_is_no_answer(opener: str, remark: str) -> None:
+    _, command = QUESTIONS_OF_OURS[opener]
+    with house() as h:
+        h.say(opener, command)
+        before = h.home.state()
+        assert h.say(remark, command, source="followup") != "Okay.", remark
+        assert h.home.state() == before, remark
