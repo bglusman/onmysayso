@@ -355,6 +355,8 @@ class Skill:
     llm: SkillLlm | None = field(default=None, kw_only=True)
     decision_model: bool | None = field(default=None, kw_only=True)
     direct_reply: bool = field(default=False, kw_only=True)
+    # Its target tool answers and asks in plain text: such a result changed nothing and is kept as it is.
+    plain_result_looks: bool = field(default=False, kw_only=True)
     # Its answer is what a person who is to think first was going to work out: not run on a turn that asks them to.
     gives_away: bool = field(default=False, kw_only=True)
 
@@ -370,7 +372,7 @@ class Skill:
             raise ValueError(f"skill {self.name!r}: cap must be a Cap")
         if not isinstance(self.parameters, Mapping) or self.parameters.get("type") != "object":
             raise ValueError(f"skill {self.name!r}: parameters must be a JSON Schema object")
-        for flag_name in ("changes", "egress", "allow_private", "allow_guest", "allow_child", "retry_on_miss", "may_be_private", "direct_reply"):
+        for flag_name in ("changes", "egress", "allow_private", "allow_guest", "allow_child", "retry_on_miss", "may_be_private", "direct_reply", "plain_result_looks"):
             if not isinstance(getattr(self, flag_name), bool):
                 raise ValueError(f"skill {self.name!r}: {flag_name} must be boolean")
         if self.tool is not None:

@@ -52,7 +52,7 @@ from onmysayso_tools.skill_spec import Asker
 from onmysayso_tools.ha import OFFICE_LIGHT, OFFICE_LIGHTS, WEATHER_ENTITY, HaClient, HaError
 from onmysayso_tools.ha import Device as HomeDevice
 from onmysayso_tools.audiobookshelf import AbsClient
-from onmysayso_tools.builtin_routes import load_builtin_routes
+from onmysayso_tools.builtin_routes import equipped_routes, load_builtin_routes, place_skill_extra
 from onmysayso_tools.form import OPEN_FORM_TTL_S, FormKey, FormStore, HandOnCounter
 from onmysayso_tools.home import HOME_TOOL, NO_HOME_PROMPT, NO_HOME_REPLY, HomeTool, asks_home_control
 from onmysayso_tools.media import CallerTarget, HEARD_AFTER_S, MEDIA_TOOL, MediaTool, say_stopped
@@ -1323,6 +1323,12 @@ class HouseholdAgent(Agent):
                 socratic, command, starting=socratic_starting, in_play=game is not None and game.active(),
                 dispatcher=decision.dispatcher)
             self.assistant.thinking_first = bool(ask_first_line)
+            routed_out: list[str] = []
+
+            def note_routed(name: str, args: dict[str, Any], out: str) -> None:
+                routed_out.append(out)
+                note_devices(name, args, out)
+
             if not busy and not route_blocked and not switch_out and not (review_notice and asked_review):
                 routed = run_routed_skill(
                     command,
@@ -1336,7 +1342,7 @@ class HouseholdAgent(Agent):
                     on_tool=on_tool,
                     turn_log=turn_log,
                     remaining_s=t0 + deadline_s - time.perf_counter(),
-                    on_result=note_devices,
+                    on_result=note_routed,
                     prefetched=pending_route,
                     form_store=getattr(self.assistant, "form_store", None),
                     form_handons=getattr(self.assistant, "form_handons", None),
@@ -1352,6 +1358,13 @@ class HouseholdAgent(Agent):
                 if cancel.is_set() or not still_valid():
                     raise TurnCancelled("turn cancelled")
                 if routed is not None:
+                    if getattr(self.assistant, "pending_offer", None) is not None:
+                        turn_log.must_hear = True
+                    # As after the model's own call: a speaker asked for few words says nothing about what is heard.
+                    elif (getattr(self.assistant, "reply_max_words", None) is not None and routed_out
+                          and isinstance(routed_out[-1], Heard)):
+                        turn_log.heard_instead = routed
+                        return
                     yield routed
                     return
                 if (
@@ -2235,6 +2248,7 @@ class HouseholdBrain:
     def _init_skill_router(self, cfg: HouseholdConfig, *, decision_client: Any = None, local_decision_client: Any = None) -> None:
         dec = cfg.decisions
         active_routes = tuple(r for r in dec.routes if r != "books" or cfg.books is not None)
+        active_routes = equipped_routes(active_routes, (cfg, *cfg.places.values()))
         if "books" in dec.routes and cfg.books is None:
             log.info("books: off (no books server configured)")
             if "books" in self._skills:
@@ -3541,7 +3555,7 @@ class HouseholdBrain:
             announce_host=announce_host,
             skill_extra={"announce": {"room_aliases": place_aliases, "known_rooms": known_rooms, "known_people": known_people,
                                       "another_voice": voice is not None and voice.how == "none" and voice.why in ("not_alike", "between_two")},
-                         "weather": place.weather.as_dict()},
+                         "weather": place.weather.as_dict(), **place_skill_extra(place)},
             said=text,
             about_books=is_about_books(history.last_texts(2)),
             books_offered=history.just_offered_books(),

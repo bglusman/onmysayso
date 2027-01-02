@@ -707,7 +707,7 @@ def _dispatch_chosen(
             on_result(target_name, call_args, result.value)
         elif chosen.changes and result.status is SkillStatus.OK:
             turn_log.acted_on = ()
-        if result.status is SkillStatus.FAILED:
+        if result.status is SkillStatus.FAILED or (chosen.tool is not None and result.status is SkillStatus.REFUSED):
             turn_log.must_hear = True
         if result.private:
             _mark_private_reply(turn_log, ctx)
@@ -721,7 +721,8 @@ def _dispatch_chosen(
             turn_log.running = None
             return result, ""
         spoken = safe_speak(chosen, result)
-        if chosen.tool is not None and isinstance(result.value, (Outcome, Looked)):
+        if chosen.tool is not None and (isinstance(result.value, (Outcome, Looked))
+                                        or chosen.plain_result_looks and isinstance(result.value, str)):
             turn_log.facts.add(target_name, call_args, result.value)
         elif chosen.changes and result.status in (SkillStatus.OK, SkillStatus.FAILED):
             turn_log.facts.add(target_name, call_args, skill_result_outcome(chosen, result, spoken))
@@ -780,8 +781,9 @@ def _execute_form_skill(
     if chosen.tool is not None:
         offered = target_offered_names(chosen.tool, ctx, decision=decision)
         extra = dict(target_context(chosen.tool, ctx, decision=decision))
-    elif isinstance(skill_extra := getattr(ctx.assistant, "skill_extra", None), Mapping):
-        extra = dict(skill_extra.get(chosen.name, ())) if isinstance(skill_extra.get(chosen.name), Mapping) else {}
+    if isinstance(skill_extra := getattr(ctx.assistant, "skill_extra", None), Mapping):
+        if isinstance(own := skill_extra.get(chosen.name), Mapping):
+            extra.update(own)
     extra["just_about"] = just_about
     skill_settings = getattr(ctx.assistant, "skill_settings", None)
     if isinstance(skill_settings, Mapping) and chosen.name in skill_settings:

@@ -328,7 +328,16 @@ def say_stopped(out: str) -> str:
 
 
 class BookOffer(str):
-    """A result that lists audiobooks to choose from: only right after one does "pick one" mean a book."""
+    """A result that lists audiobooks to choose from: only right after one does "pick one" mean a book.
+
+    ``said``: what may be said aloud where the text is instructions to the chat model."""
+
+    said = ""
+
+    def __new__(cls, text: str, said: str = "") -> BookOffer:
+        out = super().__new__(cls, text)
+        out.said = said
+        return out
 
 
 def changes(args: Mapping[str, Any]) -> bool:
@@ -977,6 +986,10 @@ class MediaTool:
 
     def schema(self) -> dict[str, Any]:
         return media_schema(self.config, ebooks=self.ebooks is not None)
+
+    def skill_context(self) -> dict[str, Any]:
+        """What the skill that reads requests for this tool needs to know of it."""
+        return {"media_rooms": (*self.config.speakers, *self.config.aliases), "media_audiobooks": bool(self.config.audiobooks)}
 
     def check_books(self) -> list[str]:
         """What stands in the way of a book, for ``endpoint.py --check`` (read-only calls)."""
@@ -2452,7 +2465,8 @@ class MediaTool:
         if not hits and (near := self.abs.search(query.rpartition(" by ")[0]) if " by " in query else []):
             return BookOffer("No book by that author, but there is this; ask if it is the one, then call again with kind=audiobook and "
                              "its item_id: " + json.dumps([{"item_id": h.item_id, "title": spoken_title(h.title), "author": h.author}
-                                                  for h in near[:3]]))
+                                                  for h in near[:3]]),
+                             f"I have no book by that author, but there is {_listed(near[:3])}. Shall I play it?")
         if not hits:
             return Untried(f"No audiobook matching {query!r}. Use suggest_audiobooks to say which books there are.",
                            "I didn't find that audiobook", among="I didn't find {n} of those audiobooks",
@@ -2465,7 +2479,8 @@ class MediaTool:
         exact = [h for h in hits if _is_called(h, query)]
         if len(hits) > 1 and len(exact) != 1:
             return BookOffer("Several audiobooks match; ask which one, then call again with kind=audiobook and its item_id: "
-                             + json.dumps([{"item_id": h.item_id, "title": spoken_title(h.title), "author": h.author} for h in hits[:3]]))
+                             + json.dumps([{"item_id": h.item_id, "title": spoken_title(h.title), "author": h.author} for h in hits[:3]]),
+                             f"Several audiobooks match: {_listed(hits[:3])}. Which one?")
         chosen = exact[0] if exact else hits[0]
         return self._start_book(chosen.item_id, spoken_title(chosen.title), room, entity, elsewhere=elsewhere,
                                 room_ask=room_ask, caller=caller)
