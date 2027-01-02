@@ -84,6 +84,7 @@ def _server(work: Path, rtt_s: float, accepted: list[None]) -> Iterator[int]:
                    check=True, capture_output=True)
     model = ThreadingHTTPServer(("127.0.0.1", 0), _Model)
     context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    context.minimum_version = ssl.TLSVersion.TLSv1_2
     context.load_cert_chain(cert, key)
     model.socket = context.wrap_socket(model.socket, server_side=True)
     threading.Thread(target=model.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True).start()
