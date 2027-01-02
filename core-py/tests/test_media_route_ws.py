@@ -12,7 +12,7 @@ from typing import Any
 
 import pytest
 from onmysayso_tools.audiobookshelf import AbsBook
-from onmysayso_tools.builtin_routes import equipped_routes
+from onmysayso_tools.builtin_routes import equipped_routes, validate_skill_settings
 from onmysayso_tools.media_skill import parse_media_request, speak_media
 from onmysayso_tools.outcome import Changed, Untried
 from onmysayso_tools.skill_spec import SkillResult, SkillStatus
@@ -20,7 +20,7 @@ from onmysayso_tools.skill_spec import SkillResult, SkillStatus
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from test_media_room_572 import KID, LIVING, SAM, _FakeNoul, _GatewayRig
+from test_media_room_572 import KID, LIVING, SAM, _after_tool, _call, _FakeNoul, _GatewayRig
 
 ROOMS = ("living room", "kitchen", "sonos")
 BOOKS = [AbsBook(item_id="b1", title="Dune", author="An Author")]
@@ -157,10 +157,10 @@ def _services(rig: _GatewayRig) -> list[str]:
 
 
 @pytest.mark.parametrize(("said", "service"), [
-    ("play Blue Horizon", "play_media"),
+    ("play Blue Horizon by Drift", "play_media"),
     ("hey can you put Blue Horizon by Drift on", None),
-    ("I'd like to hear Blue Horizon", "play_media"),
-    ("listen to Blue Horizon on the sonos", "play_media"),
+    ("I'd like to hear Blue Horizon by Drift", "play_media"),
+    ("listen to Blue Horizon by Drift on the sonos", "play_media"),
     ("pause the music", "media_pause"),
     ("pause it please", "media_pause"),
     ("stop the music", "media_stop"),
@@ -261,7 +261,7 @@ def test_a_child_is_never_sent_to_a_hosted_decision_model(tmp_path: Path) -> Non
 def test_a_voice_without_web_rights_gets_no_music_search_but_may_pause(tmp_path: Path) -> None:
     async def case(rig: _GatewayRig) -> None:
         await rig.identify(SAM, room="living room")
-        reply = await rig.say("play Blue Horizon", acct=SAM, room="living room", reply_max_words=None)
+        reply = await rig.say("play Blue Horizon by Drift", acct=SAM, room="living room", reply_max_words=None)
         assert reply == "Sorry, no music search may leave the house on this turn."
         assert rig.ha.search_count() == 0 and rig.ha.posts == []
         rig.ha.states[LIVING] = {"state": "playing", "attributes": {}}
@@ -276,7 +276,7 @@ def test_a_private_turn_is_never_offered_the_media_skill(tmp_path: Path) -> None
 
     async def case(rig: _GatewayRig) -> None:
         await rig.identify(room="living room")
-        await rig.say("play Blue Horizon", room="living room", mode="private")
+        await rig.say("play Blue Horizon by Drift", room="living room", mode="private")
         assert rig.ha.posts == [] and rig.ha.search_count() == 0
 
     _rig_case(tmp_path, case, picker=_Picker(), local=local)
@@ -286,7 +286,7 @@ def test_a_private_turn_is_never_offered_the_media_skill(tmp_path: Path) -> None
 def test_when_the_decision_model_says_none_the_chat_model_has_the_turn(tmp_path: Path) -> None:
     async def case(rig: _GatewayRig) -> None:
         await rig.identify(room="living room")
-        await rig.say("play Blue Horizon", room="living room")
+        await rig.say("play Blue Horizon by Drift", room="living room")
         assert rig.llm.calls and rig.ha.posts == []
 
     _rig_case(tmp_path, case, picker=_Picker("none"))
@@ -312,7 +312,7 @@ def test_a_house_without_speakers_offers_no_music_to_the_decision_model() -> Non
 def test_without_a_decision_model_code_alone_does_not_act(tmp_path: Path) -> None:
     async def case(rig: _GatewayRig) -> None:
         await rig.identify(room="living room")
-        await rig.say("play Blue Horizon", room="living room")
+        await rig.say("play Blue Horizon by Drift", room="living room")
         assert rig.llm.calls and rig.ha.posts == []
 
     _rig_case(tmp_path, case, picker=None)
@@ -321,7 +321,7 @@ def test_without_a_decision_model_code_alone_does_not_act(tmp_path: Path) -> Non
 def test_a_question_about_the_room_is_answered_by_yes_without_the_chat_model(tmp_path: Path) -> None:
     async def case(rig: _GatewayRig) -> None:
         await rig.identify(room="office")
-        reply = await rig.say("play Blue Horizon", room="office")
+        reply = await rig.say("play Blue Horizon by Drift", room="office")
         assert "Shall I play" in reply and rig.ha.posts == []
         await rig.say("yes", room="office")
         assert _services(rig) == ["play_media"] and rig.llm.calls == []
@@ -332,7 +332,93 @@ def test_a_question_about_the_room_is_answered_by_yes_without_the_chat_model(tmp
 def test_a_speaker_asked_for_few_words_says_nothing_about_what_is_heard(tmp_path: Path) -> None:
     async def case(rig: _GatewayRig) -> None:
         await rig.identify(room="living room")
-        assert await rig.say("play Blue Horizon", room="living room", reply_max_words=40) == ""
+        assert await rig.say("play Blue Horizon by Drift", room="living room", reply_max_words=40) == ""
         assert _services(rig) == ["play_media"] and rig.llm.calls == []
 
     _rig_case(tmp_path, case, picker=_Picker())
+
+
+ALONE = {"music": {"without_chat_model": True}}
+
+
+@pytest.mark.parametrize("said", ["play Blue Horizon", "play the song Blue Horizon", "play Blue Horizon in the living room"])
+@pytest.mark.parametrize("skills", [None, ALONE], ids=["default", "alone"])
+def test_a_song_without_an_artist_has_the_chat_model_unless_the_household_says_not(
+        tmp_path: Path, said: str, skills: dict[str, Any] | None) -> None:
+    async def case(rig: _GatewayRig) -> None:
+        await rig.identify(room="living room")
+        await rig.say(said, room="living room")
+        if skills is None:
+            assert rig.llm.calls and rig.ha.posts == [] and rig.ha.search_count() == 0
+        else:
+            assert rig.llm.calls == [] and _services(rig) == ["play_media"]
+
+    _rig_case(tmp_path, case, picker=_Picker(), skills=skills)
+
+
+@pytest.mark.parametrize("skills", [None, ALONE], ids=["default", "alone"])
+def test_a_name_nothing_is_found_for_has_the_chat_model_unless_the_household_says_not(
+        tmp_path: Path, skills: dict[str, Any] | None) -> None:
+    async def case(rig: _GatewayRig) -> None:
+        await rig.identify(room="living room")
+        reply = await rig.say("play Zyx by Qvw", room="living room", reply_max_words=None)
+        assert rig.ha.search_count() and rig.ha.posts == []
+        if skills is None:
+            assert rig.llm.calls and "nothing by that name" not in reply
+        else:
+            assert reply == "Sorry, Music Assistant has nothing by that name." and rig.llm.calls == []
+
+    _rig_case(tmp_path, case, picker=_Picker(), skills=skills, catalog={"tracks": []})
+
+
+def test_the_chat_model_corrects_a_name_and_only_its_result_is_told(tmp_path: Path) -> None:
+    def llm(messages: list[dict[str, Any]]) -> list[tuple[str, Any]]:
+        if _after_tool(messages):
+            return [("text", "Playing it.")]
+        return [_call("media", {"action": "play", "kind": "music", "query": "Blue Horizon by Drift"})]
+
+    async def case(rig: _GatewayRig) -> None:
+        await rig.identify(room="living room")
+        reply = await rig.say("play Zyx by Qvw", room="living room", reply_max_words=None)
+        assert _services(rig) == ["play_media"]
+        assert "Sorry" not in reply and "nothing by that name" not in reply
+
+    async def run() -> None:
+        rig = _GatewayRig(tmp_path, llm, noul=_Picker())
+        search = rig.ha._req
+
+        def req(method: str, path: str, body: dict[str, Any] | None = None) -> Any:
+            if "music_assistant/search" in path and "zyx" in str((body or {}).get("name")).lower():
+                rig.ha.reads.append((path, body or {}))
+                return {"changed_states": [], "service_response": {"tracks": []}}
+            return search(method, path, body)
+
+        rig.ha._req = req  # type: ignore[method-assign]
+        try:
+            await case(rig)
+        finally:
+            await rig.close()
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("skills", [None, ALONE], ids=["default", "alone"])
+def test_an_audiobook_that_is_not_there_has_the_chat_model_unless_the_household_says_not(
+        tmp_path: Path, skills: dict[str, Any] | None) -> None:
+    async def case(rig: _GatewayRig) -> None:
+        await rig.identify(room="living room")
+        reply = await rig.say("play the audiobook Zyx", room="living room", reply_max_words=None)
+        assert rig.abs is not None and rig.abs.started == []
+        if skills is None:
+            assert rig.llm.calls
+        else:
+            assert reply == "Sorry, I didn't find that audiobook." and rig.llm.calls == []
+
+    _rig_case(tmp_path, case, picker=_Picker(), skills=skills, books=list(BOOKS))
+
+
+def test_the_music_setting_is_off_by_default_and_checked_at_start() -> None:
+    assert validate_skill_settings({"music": {}}) == {"music": {"without_chat_model": False}}
+    for bad in ({"without_chat_model": "yes"}, {"alone": True}, True):
+        with pytest.raises(ValueError, match="skills.music"):
+            validate_skill_settings({"music": bad})

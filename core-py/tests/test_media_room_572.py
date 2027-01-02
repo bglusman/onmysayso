@@ -217,6 +217,7 @@ class _GatewayRig:
         noul: _FakeNoul | None = None,
         programs: dict[str, Any] | None = None,
         zones: bool = False,
+        skills: dict[str, Any] | None = None,
     ) -> None:
         sp = speakers if speakers is not None else {"living room": LIVING, "kitchen": KITCHEN}
         accounts = {
@@ -250,6 +251,8 @@ class _GatewayRig:
             raw["decisions"] = {"router": "gemini-decision-2", "addressed": "on"}
         if programs is not None:
             raw["programs"] = programs
+        if skills is not None:
+            raw["skills"] = skills
         if zones:
             tmp_path.mkdir(parents=True, exist_ok=True)
             pfile = tmp_path / "people.toml"

@@ -13,8 +13,8 @@ from typing import Any
 
 from onmysayso_tools.media import BookOffer
 from onmysayso_tools.form import Field, FieldType, Form, FormTurnCall, FormTurnOutcome, HandOn, Ready, parse_number_text
-from onmysayso_tools.music_kinds import kind_asked
-from onmysayso_tools.outcome import Failed
+from onmysayso_tools.music_kinds import kind_asked, may_be_a_title
+from onmysayso_tools.outcome import Failed, Untried
 from onmysayso_tools.skill_spec import Skill, SkillLlm, SkillResult
 from onmysayso_voice.speakerid.access import Cap
 
@@ -152,6 +152,39 @@ def parse_media_request(text: str, *, rooms: tuple[str, ...] = (), audiobooks: b
     return _control(said, rooms) or _play(said, rooms, audiobooks)
 
 
+ALONE = "without_chat_model"  # ``skills.music``: answer these two without the chat model as well; off by default
+
+
+def parse_music_settings(raw: Any) -> dict[str, bool]:
+    if raw is None:
+        return {ALONE: False}
+    if not isinstance(raw, Mapping):
+        raise ValueError("skills.music must be an object")
+    if extra := set(raw) - {ALONE}:
+        raise ValueError(f"unknown skills.music key(s): {sorted(extra)}")
+    if not isinstance(value := raw.get(ALONE, False), bool):
+        raise ValueError(f"skills.music.{ALONE} must be true or false")
+    return {ALONE: value}
+
+
+def _alone(settings: object) -> bool:
+    return isinstance(settings, Mapping) and settings.get(ALONE) is True
+
+
+def _song_without_artist(args: Mapping[str, Any], said: str) -> bool:
+    """A title that may be a song, with nobody named: the chat model knows who is best known for it."""
+    query = str(args.get("query") or "")
+    if args["action"] != "play" or args.get("kind") != "music" or args.get("media_type") not in (None, "track"):
+        return False
+    if query == "music" or re.search(r"\bby\b", query, re.I):
+        return False
+    return not kind_asked(query, said) or may_be_a_title(query)
+
+
+def _hands_back(result: SkillResult, settings: Mapping[str, Any]) -> bool:
+    return isinstance(result.value, Untried) and result.value.nothing_by_name and not _alone(settings)
+
+
 def _run_media_turn(call: FormTurnCall) -> FormTurnOutcome | None:
     # Code alone does not decide that words are about music ("play a game"): the decision model picks this skill first.
     if call.open_only or call.decision_client is None:
@@ -161,7 +194,12 @@ def _run_media_turn(call: FormTurnCall) -> FormTurnOutcome | None:
         return HandOn("no_speakers_here", mine=False)
     args = parse_media_request(call.text, rooms=rooms, audiobooks=bool(call.ctx.extra.get("media_audiobooks")))
     # Not ``mine``: what follows is what would have followed had this skill not been picked.
-    return HandOn("not_a_plain_media_request", mine=False) if args is None else Ready(args)
+    if args is None:
+        return HandOn("not_a_plain_media_request", mine=False)
+    if (call.ctx.extra.get("media_fills_artist") and not _alone(call.ctx.extra.get("skill_settings"))
+            and _song_without_artist(args, call.text)):
+        return HandOn("song_without_artist", mine=False)
+    return Ready(args)
 
 
 def _sentence(text: str) -> str:
@@ -207,6 +245,7 @@ MEDIA_SKILL = Skill(
     allow_child=True,
     form=MEDIA_FORM,
     plain_result_looks=True,
+    hands_back=_hands_back,
     llm=SkillLlm.SOMETIMES,
     decision_model=True,
 )

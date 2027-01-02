@@ -667,6 +667,15 @@ def _mark_private_reply(turn_log: Any, ctx: ToolContext) -> None:
         mp()
 
 
+def _handed_back(chosen: Skill, result: SkillResult, ctx: ToolContext) -> bool:
+    """The skill found that the turn had better go on without it; nothing was changed, so nothing is kept of the call."""
+    if chosen.hands_back is None:
+        return False
+    settings = getattr(ctx.assistant, "skill_settings", None)
+    own = settings.get(chosen.name) if isinstance(settings, Mapping) else None
+    return chosen.hands_back(result, own if isinstance(own, Mapping) else {})
+
+
 def _dispatch_chosen(
     chosen: Skill,
     args: Mapping[str, Any],
@@ -696,6 +705,10 @@ def _dispatch_chosen(
     finally:
         with guard:
             on_tool(False)
+    if _handed_back(chosen, result, ctx):
+        with guard:
+            turn_log.running = None
+        return result, ""
     with guard:
         turn_log.offered_tools = turn_log.offered_tools | {target_name}
         turn_log.route["via"] = "decision"
@@ -907,7 +920,7 @@ def _execute_form_skill(
         turn_log=turn_log,
         on_result=on_result,
     )
-    if cancel.is_set() or not still_valid():
+    if cancel.is_set() or not still_valid() or _handed_back(chosen, result, ctx):
         return False, None
     return True, _format_spoken_with_flags(chosen, result, spoken, ctx, hide_title=hide_title, announce_kind=announce_kind)
 

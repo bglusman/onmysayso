@@ -355,6 +355,9 @@ class Skill:
     llm: SkillLlm | None = field(default=None, kw_only=True)
     decision_model: bool | None = field(default=None, kw_only=True)
     direct_reply: bool = field(default=False, kw_only=True)
+    # True of a result: say nothing and let the turn go on as if the skill had not been picked. Only for a call that changed
+    # nothing; it gets the result and the household's settings for this skill.
+    hands_back: Callable[[SkillResult, Mapping[str, Any]], bool] | None = field(default=None, kw_only=True)
     # Its target tool answers and asks in plain text: such a result changed nothing and is kept as it is.
     plain_result_looks: bool = field(default=False, kw_only=True)
     # Its answer is what a person who is to think first was going to work out: not run on a turn that asks them to.

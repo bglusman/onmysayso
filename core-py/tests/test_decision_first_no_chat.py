@@ -140,7 +140,7 @@ PHRASE_TABLE: tuple[PhraseCase, ...] = (
         xfail_reason="reminder_leading_dont_negated",
     ),
     # music and audiobooks (media); more phrasings are in test_media_route_ws.py
-    PhraseCase("media", "music", "play Blue Horizon"),
+    PhraseCase("media", "music", "play Blue Horizon by Drift"),
     PhraseCase("media", "music", "pause the music"),
     PhraseCase("media", "music", "stop the radio"),
     PhraseCase("media", "music", "skip this song"),

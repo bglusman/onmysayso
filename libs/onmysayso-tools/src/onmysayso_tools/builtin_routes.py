@@ -11,7 +11,7 @@ from onmysayso_tools.books_skill import BOOKS_SKILL
 from onmysayso_tools.calculator_skill import CALCULATOR_SKILL
 from onmysayso_tools.light_skill import LIGHTS_SKILL, make_lights_skill
 from onmysayso_tools.list_skill import LISTS_SKILL, ListSettings, make_lists_skill, parse_list_settings
-from onmysayso_tools.media_skill import MEDIA_SKILL
+from onmysayso_tools.media_skill import MEDIA_SKILL, parse_music_settings
 from onmysayso_tools.skill_spec import Skill
 from onmysayso_tools.timer_routes import TIMER_ROUTES
 from onmysayso_tools.weather_skill import WEATHER_SKILL
@@ -35,6 +35,7 @@ BUILTIN_ROUTE_NAMES: tuple[str, ...] = tuple(BUILTIN_ROUTE_GROUPS)
 
 _SETTINGS_PARSERS: dict[str, Any] = {
     "lists": parse_list_settings,
+    MEDIA_SKILL.name: parse_music_settings,
 }
 
 
