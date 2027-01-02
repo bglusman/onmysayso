@@ -14,9 +14,10 @@ from typing import Callable
 
 import numpy as np
 
-MODELS = ("redimnet2_b3", "redimnet2_b6", "campplus", "wespeaker_resnet34", "ecapa")
+MODELS = ("redimnet2_b3", "redimnet2_b6", "campplus", "wespeaker_resnet34", "wespeaker_campp", "ecapa")
 SHERPA = {"campplus": "3dspeaker_speech_campplus_sv_en_voxceleb_16k.onnx",
-          "wespeaker_resnet34": "wespeaker_en_voxceleb_resnet34.onnx"}
+          "wespeaker_resnet34": "wespeaker_en_voxceleb_resnet34.onnx",
+          "wespeaker_campp": "wespeaker_en_voxceleb_CAM++.onnx"}  # the files of sherpa-models; not all are run by sherpa-onnx
 
 
 def vendor_dir() -> Path:
@@ -53,7 +54,7 @@ def load_embedder(model: str, num_threads: int = 1) -> Callable[[np.ndarray], np
         raise ValueError(f"unknown model {model!r}; expected one of {MODELS}")
     _require(model)
     v = vendor_dir()
-    if model in SHERPA:
+    if model == "campplus":
         import sherpa_onnx
 
         cfg = sherpa_onnx.SpeakerEmbeddingExtractorConfig(
@@ -66,24 +67,29 @@ def load_embedder(model: str, num_threads: int = 1) -> Callable[[np.ndarray], np
             s.input_finished()
             return np.array(sx.compute(s))
         return run
-    if model == "ecapa":
+    if model == "ecapa" or model in SHERPA:
+        # The WeSpeaker models. sherpa-onnx hands them sound they were not trained on (no mean normalization), which makes
+        # strangers and members of the household sound alike, so their features are made here.
+        path = v / "wespeaker-ecapa" / "voxceleb_ECAPA512.onnx" if model == "ecapa" else v / "sherpa-models" / SHERPA[model]
+        window = "povey" if model == "ecapa" else "hamming"  # hamming is what WeSpeaker uses; ecapa was measured with povey
         try:
             import kaldi_native_fbank as knf
             import onnxruntime as ort
         except ImportError as exc:
             raise ImportError(
-                "kaldi-native-fbank and onnxruntime are required for the ecapa embedder; "
+                f"kaldi-native-fbank and onnxruntime are required for the {model} embedder; "
                 "install onmysayso-voice[ecapa]"
             ) from exc
 
         so = ort.SessionOptions()
         so.intra_op_num_threads = num_threads
-        sess = ort.InferenceSession(str(v / "wespeaker-ecapa" / "voxceleb_ECAPA512.onnx"), so,
+        sess = ort.InferenceSession(str(path), so,
                                     providers=["CPUExecutionProvider"])
 
         def run(x: np.ndarray) -> np.ndarray:
             o = knf.FbankOptions()
             o.frame_opts.dither, o.frame_opts.samp_freq, o.mel_opts.num_bins = 0.0, 16000, 80
+            o.frame_opts.window_type = window
             fb = knf.OnlineFbank(o)
             fb.accept_waveform(16000, (np.asarray(x, dtype=np.float32) * 32768.0).tolist())
             fb.input_finished()
