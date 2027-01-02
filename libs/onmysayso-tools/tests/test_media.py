@@ -7,9 +7,10 @@ from typing import Any
 
 import pytest
 
-from onmysayso_tools.audiobookshelf import AbsClient, AbsError
+from onmysayso_tools.audiobookshelf import AbsBook, AbsClient, AbsError, AbsPlayback
 from onmysayso_tools.ha import AllowlistError, HaClient, HaError, check_media, http_reason
-from onmysayso_tools.media import _PLAIN, REFUSED_BOOK, Found, MediaConfig, MediaTool, TvSource, parse_tv
+from onmysayso_tools.media import _PLAIN, REFUSED_BOOK, ConfirmAsk, Found, MediaConfig, MediaTool, TvSource, parse_tv
+from onmysayso_tools.music_kinds import kind_asked
 from onmysayso_voice.transport.wake_gate import PLAIN_STOP_PAUSE
 from onmysayso_tools.outcome import Changed, Failed, Heard, Malformed, Untried
 
@@ -2541,3 +2542,265 @@ def test_audiobook_start_checks_stop_and_second_play_survives_late_first_return(
         assert SOUNDBAR in t_d._music and t_d._music[SOUNDBAR].title == "Second"
     finally:
         t_d.close_timers()
+
+
+# ------------------------------------------------------------------------------------------- a kind of music, and books
+
+KINDS = [
+    ("jazz", "play some jazz", "jazz"), ("jazz", "play jazz", "jazz"), ("some jazz", "play some jazz", "jazz"),
+    ("jazz music", "put on jazz music", "jazz"), ("classical", "play classical", "classical"),
+    ("classical music", "play some classical music", "classical"), ("the blues", "play the blues", "blues"),
+    ("hip-hop", "play hip-hop", "hip hop"), ("drum and bass", "play drum and bass", "drum and bass"),
+    ("R&B", "play some R&B", "r and b"), ("rock and roll", "play rock and roll", "rock and roll"),
+    ("heavy metal", "play heavy metal", "heavy metal"), ("lo-fi", "play some lo-fi", "lo fi"),
+    ("country", "play country", "country"), ("dinner music", "play dinner music", "dinner"),
+    ("relaxing music", "play relaxing music", "relaxing"), ("something relaxing", "play something relaxing", "relaxing"),
+    ("chill tunes", "play chill tunes", "chill"), ("sad songs", "play sad songs", "sad"),
+    ("love songs", "play love songs", "love"), ("workout music", "play workout music", "workout"),
+    ("Christmas music", "play Christmas music", "christmas"), ("some xmas songs", "play some xmas songs", "christmas"),
+    ("party playlist", "play a party playlist", "party"), ("80s", "play the 80s", "80s"),
+    ("80's music", "play 80's music", "80s"), ("the eighties", "play the eighties", "80s"),
+    ("90s hits", "play 90s hits", "90s"), ("sixties rock", "play some sixties rock", "60s rock"),
+    ("relaxing piano", "play relaxing piano", "relaxing piano"),
+]
+TITLES = [
+    ("Jazz", "play the song Jazz"), ("Jazz", "play a song called Jazz"), ("Jazz", "play the album Jazz"),
+    ("Blues", "play the band Blues"), ("Happy", "play Happy"), ("Christmas", "play Christmas"), ("Party", "play Party"),
+    ("All That Jazz", "play All That Jazz"), ("Jazz FM", "play Jazz FM"), ("Jazz by Quill Harbor", "play Jazz by Quill Harbor"),
+    ("Miles Davis", "play Miles Davis"), ("some music", "play some music"), ("Dance Monkey", "play Dance Monkey"),
+]
+
+
+@pytest.mark.parametrize(("query", "said", "kind"), KINDS)
+def test_a_kind_of_music_is_told_from_a_title(query: str, said: str, kind: str) -> None:
+    assert kind_asked(query, said) == kind
+
+
+@pytest.mark.parametrize(("query", "said"), TITLES)
+def test_a_title_stays_a_title(query: str, said: str) -> None:
+    assert kind_asked(query, said) == ""
+
+
+def catalogue(*playlists: str, radio: tuple[str, ...] = ()) -> dict[str, list[dict[str, Any]]]:
+    return {"tracks": [ma_hit("Jazz", ("Quill Harbor",), uri="x://song")],
+            "playlists": [ma_hit(n, uri=f"x://list-{i}") for i, n in enumerate(playlists)],
+            "radio": [ma_hit(n, uri=f"x://radio-{i}") for i, n in enumerate(radio)]}
+
+
+def ask(t: Any, query: str, said: str, **args: Any) -> Any:
+    return t.run({"action": "play", "kind": "music", "query": query, **args}, said=said)
+
+
+@pytest.mark.parametrize("mtype", [None, "track", "artist"])
+def test_some_jazz_plays_a_playlist_not_the_song_called_jazz(mtype: str | None) -> None:
+    t, ha = tool(AnswersHA(ma_catalog=catalogue("Porch Songs", "Evening Jazz")))
+    assert ask(t, "jazz", "play some jazz", media_type=mtype) == "Playing Evening Jazz on the living room speaker."
+    assert played(ha) == ["x://list-1"]
+
+
+def test_a_station_will_do_when_there_is_no_playlist() -> None:
+    t, ha = tool(AnswersHA(ma_catalog=catalogue("Porch Songs", radio=("Jazz FM",))))
+    ask(t, "jazz", "play some jazz")
+    assert played(ha) == ["x://radio-0"]
+
+
+def test_the_song_jazz_still_plays_the_song() -> None:
+    t, ha = tool(AnswersHA(ma_catalog=catalogue("Evening Jazz")))
+    ask(t, "Jazz", "play the song Jazz", media_type="track")
+    assert played(ha) == ["x://song"]
+
+
+def test_with_no_playlist_the_song_of_that_name_is_only_offered() -> None:
+    t, ha = tool(AnswersHA(ma_catalog=catalogue("Porch Songs")))
+    out = ask(t, "jazz", "play some jazz")
+    assert isinstance(out, ConfirmAsk) and "There is a song called Jazz by Quill Harbor" in out
+    assert played(ha) == []
+    t.run(out.confirm[1], may_send_out=True)
+    assert played(ha) == ["x://song"]
+
+
+def test_with_nothing_of_the_kind_the_nearest_name_is_not_played() -> None:
+    t, ha = tool(AnswersHA(ma_catalog={"tracks": [ma_hit("Dinner Bell", ("Quill Harbor",))], "playlists": [ma_hit("Porch Songs")]}))
+    assert "no dinner playlist" in ask(t, "dinner music", "play dinner music")
+    assert played(ha) == []
+
+
+def test_a_book_called_jazz_is_not_started_for_a_kind_of_music() -> None:
+    t, ha = tool(AnswersHA(ma_catalog=catalogue("Evening Jazz")), Shelf([AbsBook("b1", "Jazz", "Ada Vale")]))
+    t.run({"action": "play", "kind": "music", "query": "jazz"}, said="play jazz", may_play_audiobooks=True)
+    assert played(ha) == ["x://list-0"]
+
+
+@pytest.mark.parametrize("known_first", [True, False])
+def test_songs_by_an_artist_whose_name_is_inside_a_better_known_one(known_first: bool) -> None:
+    longer = [ma_hit("Lantern Club", uri="x://longer")]
+    exact = [ma_hit("Lantern", uri="x://exact")]
+    artists = [{**a, "media_type": "artist", "artists": []} for a in (longer + exact if known_first else exact + longer)]
+    songs = [ma_hit(f"Song {i}", ("Lantern Club",)) for i in range(3)] + [ma_hit("Dusk", ("Lantern",)), ma_hit("Dawn", ("Lantern",))]
+    t, ha = tool(AnswersHA(ma_catalog={"artists": artists, "tracks": songs}))
+    t.run({"action": "play", "query": "some songs", "from": "Lantern"})
+    assert played(ha) == ["x://exact"]
+
+
+# ------------------------------------------------------------------------------------------- books
+
+OTHER_SONG = {"tracks": [ma_hit("Salt Road Waltz", ("Quill Harbor",), uri="x://waltz")]}
+
+
+class Shelf:
+    """An Audiobookshelf that finds the books whose title contains what is searched."""
+
+    def __init__(self, books: list[Any]) -> None:
+        self.books, self.started = books, []  # type: ignore[var-annotated]
+
+    def search(self, query: str) -> list[Any]:
+        return [b for b in self.books if query.lower() in b.title.lower()]
+
+    def start(self, item_id: str, title: str = "") -> AbsPlayback:
+        self.started.append(item_id)
+        return AbsPlayback(item_id, title, "http://abs.example/book.mp3", 0.0, 0.0, 3600.0)
+
+
+def books(*titles: str, catalogue: dict[str, Any] = OTHER_SONG) -> tuple[Any, Any, Any]:
+    shelf = Shelf([AbsBook(f"b{i}", title, "Ada Vale") for i, title in enumerate(titles)])
+    t, ha = tool(AnswersHA(ma_catalog=catalogue), shelf)
+    return t, ha, shelf
+
+
+def listen(t: Any, query: str, said: str, **kw: Any) -> Any:
+    return t.run({"action": "play", "kind": "music", "query": query}, said=said, may_play_audiobooks=True, **kw)
+
+
+@pytest.mark.parametrize("said", ["play the audiobook Salt Road", "play Salt Road as an audiobook"])
+def test_the_audiobook_that_is_not_there_never_becomes_a_song(said: str) -> None:
+    t, ha, _ = books("Green Lamp", catalogue={"tracks": [ma_hit("Salt Road", ("Quill Harbor",))]})
+    assert "No audiobook matching" in listen(t, "Salt Road", said)
+    assert played(ha) == [] and ha.posts == []
+
+
+def test_the_audiobook_word_needs_the_right_to_books() -> None:
+    t, ha, shelf = books("Salt Road")
+    out = t.run({"action": "play", "kind": "music", "query": "Salt Road"}, said="play the audiobook Salt Road")
+    assert out.startswith("refused") and ha.posts == [] and shelf.started == []
+
+
+def test_the_audiobook_word_elsewhere_in_the_sentence_leaves_the_music_alone() -> None:
+    t, ha, _ = books("Green Lamp")
+    listen(t, "Salt Road Waltz", "stop the audiobook and play Salt Road Waltz")
+    assert played(ha) == ["x://waltz"]
+
+
+def test_part_of_a_books_title_offers_the_book_and_starts_no_other_song() -> None:
+    t, ha, shelf = books("The Keeper of the Salt Road")
+    out = listen(t, "salt road", "listen to salt road")
+    assert isinstance(out, ConfirmAsk) and "audiobook called The Keeper of the Salt Road" in out
+    assert played(ha) == [] and shelf.started == []
+    t.run(out.confirm[1], may_play_audiobooks=True)
+    assert shelf.started == ["b0"]
+
+
+def test_a_song_of_that_very_name_still_plays_beside_a_longer_book_title() -> None:
+    t, ha, _ = books("The Keeper of the Salt Road", catalogue={"tracks": [ma_hit("Salt Road", ("Quill Harbor",), uri="x://song")]})
+    listen(t, "salt road", "listen to salt road")
+    assert played(ha) == ["x://song"]
+
+
+@pytest.mark.parametrize("title", ["My House", "Rock Me", "The Rock", "My Country"])
+def test_a_title_with_my_me_or_the_in_it_plays_the_title(title: str) -> None:
+    word = next(w for w in title.lower().split() if w not in ("my", "me", "the"))
+    results = {"tracks": [ma_hit(title, ("Quill Harbor",), uri="x://song")], "playlists": [ma_hit(f"{word} evenings", uri="x://list")]}
+    t, ha = tool(AnswersHA(ma_catalog=results))
+    ask(t, title, f"play {title}", media_type="track")
+    assert played(ha) == ["x://song"]
+
+
+@pytest.mark.parametrize("query", ["the blues", "my workout music"])
+def test_with_no_title_of_exactly_those_words_it_is_still_a_kind(query: str) -> None:
+    kind = "blues" if "blues" in query else "workout"
+    results = {"tracks": [ma_hit(kind.title(), ("Quill Harbor",), uri="x://song")], "playlists": [ma_hit(f"{kind} mix", uri="x://list")]}
+    t, ha = tool(AnswersHA(ma_catalog=results))
+    ask(t, query, f"play {query}")
+    assert played(ha) == ["x://list"]
+
+
+@pytest.mark.parametrize("said", ["stop the music and play Happy", "turn off the radio and play Happy",
+                                  "no more songs from that, play Happy"])
+def test_music_elsewhere_in_the_sentence_does_not_make_a_title_a_mood(said: str) -> None:
+    assert kind_asked("Happy", said) == ""
+
+
+@pytest.mark.parametrize("said", ["stop that and play some happy", "play happy music"])
+def test_the_words_next_to_it_make_it_a_mood(said: str) -> None:
+    assert kind_asked("happy", said) == "happy"
+
+
+@pytest.mark.parametrize(("query", "said"), [
+    ("Jazz", "play the Jazz song"), ("Blues", "put on the Blues album"), ("the Blues", "play the Blues album"),
+    ("the Jazz song", ""), ("Happy", "play that Happy track"),
+])
+def test_the_jazz_song_and_the_blues_album_are_names(query: str, said: str) -> None:
+    assert kind_asked(query, said) == ""
+
+
+def test_an_unknown_namesake_does_not_beat_the_famous_artist() -> None:
+    artists = [{**ma_hit(n, uri=f"x://{n.split()[0]}"), "media_type": "artist", "artists": []} for n in ("Wren", "Tobias Wren")]
+    songs = [ma_hit(f"Song {i}", ("Tobias Wren",)) for i in range(3)] + [ma_hit("Demo", ("Wren",))]
+    t, ha = tool(AnswersHA(ma_catalog={"artists": artists, "tracks": songs}))
+    t.run({"action": "play", "query": "some songs", "from": "Wren"})
+    assert played(ha) == ["x://Tobias"]
+
+
+def test_plex_requests_are_not_taken_over_by_part_of_a_books_title() -> None:
+    ha = FakeHA()
+    shelf = Shelf([AbsBook("b0", "The Keeper of the Salt Road", "Ada Vale")])
+    plex = MediaTool(ha, cfg(audiobooks=True, music_backend="plex", plex_library="Music"), shelf)
+    out = listen(plex, "salt road", "listen to salt road", may_send_out=True, room_hint="living room")
+    assert not isinstance(out, ConfirmAsk) and shelf.started == []
+    assert any(p.endswith("play_media") and "salt road" in d["media_content_id"] for p, d in ha.posts)
+
+
+# ------------------------------------------------------------------------------------------- titles that look like a kind
+
+
+@pytest.mark.parametrize("playlist", [True, False])
+@pytest.mark.parametrize("suffix", [" (feat. Vee)", " - Remastered 2011", " (Remastered)"])
+@pytest.mark.parametrize("title", ["My House", "The Rock", "Rock Me"])
+def test_a_version_of_the_title_is_offered_not_taken_for_a_kind(title: str, suffix: str, playlist: bool) -> None:
+    word = "house" if "House" in title else "rock"
+    results = {"tracks": [ma_hit(title + suffix, ("Quill Harbor",), uri="x://song")],
+               "playlists": [ma_hit(f"{word} evenings", uri="x://list")] if playlist else []}
+    t, ha = tool(AnswersHA(ma_catalog=results))
+    out = ask(t, title, f"play {title}")
+    assert isinstance(out, ConfirmAsk) and f"Did you mean {title + suffix}" in out
+    assert played(ha) == []
+    t.run(out.confirm[1], may_send_out=True)
+    assert played(ha) == ["x://song"]
+
+
+@pytest.mark.parametrize("suffix", [" (feat. Vee)", " - Remastered 2011", " (Remastered)"])
+def test_spotify_offers_a_version_of_the_title(suffix: str) -> None:
+    class OneSong:
+        def find(self, query: str, media_type: str | None = None) -> Found:
+            if media_type == "playlist":
+                return Found("playlist", "house evenings", "", ("spotify:playlist:1",), False)
+            return Found("track", "My House" + suffix, "Quill Harbor", ("spotify:track:1",), False)
+
+    sp = MediaTool(FakeHA(), cfg(music_backend="spotify"), spotify=OneSong())  # type: ignore[arg-type]
+    out = sp.run({"action": "play", "kind": "music", "query": "My House"}, said="play My House", may_send_out=True)
+    assert isinstance(out, ConfirmAsk) and "My House" + suffix in out
+
+
+@pytest.mark.parametrize("namesakes", [1, 2])
+def test_songs_by_a_name_go_to_the_artist_with_far_more_songs(namesakes: int) -> None:
+    artists = [{**ma_hit(n, uri=f"x://{n.split()[0]}"), "media_type": "artist", "artists": []} for n in ("Wren", "Tobias Wren")]
+    songs = [ma_hit(f"Song {i}", ("Tobias Wren",)) for i in range(6)] + [ma_hit(f"Demo {i}", ("Wren",)) for i in range(namesakes)]
+    t, ha = tool(AnswersHA(ma_catalog={"artists": artists, "tracks": songs}))
+    t.run({"action": "play", "query": "songs", "from": "Wren"})
+    assert played(ha) == ["x://Tobias"]
+
+
+def test_a_song_called_pop_song_plays_beside_a_pop_playlist() -> None:
+    results = {"tracks": [ma_hit("Pop Song", ("Quill Harbor",), uri="x://song")], "playlists": [ma_hit("pop now", uri="x://list")]}
+    t, ha = tool(AnswersHA(ma_catalog=results))
+    ask(t, "Pop Song", "play Pop Song")
+    assert played(ha) == ["x://song"]

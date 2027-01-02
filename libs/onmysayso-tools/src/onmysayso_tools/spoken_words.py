@@ -13,3 +13,6 @@ _SAID_AGAIN_RE = re.compile(r"\b(?:(the)(?:,?\s+\1)+|(the|a|and|we|i|to|(?<!it )
 
 def without_stutter(text: str) -> str:
     return _SAID_AGAIN_RE.sub(lambda m: m.group(1) or m.group(2), STARTED_AGAIN_RE.sub("", text))
+
+# A request taken back in its last words, after a pause. Without the pause the words may be its own ("tell Theo never mind").
+TAKEN_BACK_RE = re.compile(r"[.,;!?]\s*(?:(?:no|oh|actually)[,\s]+)*(?:never\s*mind|don'?t(?:\s+do\s+(?:that|it))?)[.!\s]*$", re.I)

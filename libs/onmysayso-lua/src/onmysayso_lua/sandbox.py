@@ -6,7 +6,7 @@ never load the C extension.
 
 from __future__ import annotations
 
-from collections.abc import Callable, Iterator, Mapping
+from collections.abc import Callable, Iterable, Iterator, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass
 from typing import Any, cast
@@ -61,7 +61,8 @@ def _lifted_memory(
 # - Locks the shared string metatable to the safe string subset only
 # - Builds an allowlist-only sandbox_env (no os/io/debug/package/coroutine/load*/pcall/xpcall/raw*/_G/python)
 # - Clears dangerous root globals on this fresh VM as defense-in-depth
-# - Returns closures to load a text chunk and run it (either directly or via init + decide) under debug.sethook
+# - Returns closures to load a text chunk and run it (either directly or via init + decide) under debug.sethook,
+#   and one to make reading an unknown name from a table an error
 _BOOTSTRAP_LUA = """
 return function(host_funcs, hook_interval, chunk_name, null_val)
     local _load = load
@@ -73,6 +74,7 @@ return function(host_funcs, hook_interval, chunk_name, null_val)
     local _select = select
     local _concat = table.concat
     local _pairs = pairs
+    local _setmetatable = setmetatable
 
     local safe_string = {
         len = string.len,
@@ -226,7 +228,18 @@ return function(host_funcs, hook_interval, chunk_name, null_val)
         return with_hook(max_steps, decide_fn, facts)
     end
 
-    return load_chunk, run_chunk, run_init, run_decide
+    -- Reading a name that is not in ``known`` is an error instead of nil. A script has no ``setmetatable`` to undo it.
+    local function strict_table(t, known, what)
+        return _setmetatable(t, {
+            __index = function(_, key)
+                if known[key] then return nil end
+                _error("unknown " .. what .. " '" .. _tostring(key) .. "'", 2)
+            end,
+            __metatable = false,
+        })
+    end
+
+    return load_chunk, run_chunk, run_init, run_decide, strict_table
 end
 """
 
@@ -274,6 +287,7 @@ class LuaVM:
     _run_chunk: Any
     _run_init: Any
     _run_decide: Any
+    _strict_table: Any
     _on_memory_limit: Callable[[str], BaseException]
     null: Any
 
@@ -282,6 +296,11 @@ class LuaVM:
         """Temporarily lift the VM memory cap around bounded host->Lua conversion."""
         with _lifted_memory(self.lua, self._total_limit, self._on_memory_limit):
             yield
+
+    def strict_table(self, table: Any, known: Iterable[str], what: str) -> Any:
+        """Make reading a name outside ``known`` an error in ``table``; a known name without a value still reads nil.
+        Call it with the memory cap lifted (``lifted_memory`` or inside a host function)."""
+        return self._strict_table(table, self.lua.table_from(dict.fromkeys(known, True)), what)
 
     def _call_guarded(self, fn: Callable[..., Any], *args: Any, source: str | None = None) -> Any:
         self._pending_source[0] = source
@@ -414,7 +433,7 @@ def create_vm(
     # Pass host_funcs as a native Lua table so Lua table lookup does not trigger attribute_filter.
     with _lifted_memory(lua, total_limit, mem_err_fn):
         lua_host_table = lua.table_from(wrapped_host_funcs)
-    load_chunk_fn, run_chunk_fn, run_init_fn, run_decide_fn = bootstrap(
+    load_chunk_fn, run_chunk_fn, run_init_fn, run_decide_fn, strict_table_fn = bootstrap(
         lua_host_table, effective_interval, chunk_name, _LUA_NULL,
     )
 
@@ -432,6 +451,7 @@ def create_vm(
         _run_chunk=run_chunk_fn,
         _run_init=run_init_fn,
         _run_decide=run_decide_fn,
+        _strict_table=strict_table_fn,
         _on_memory_limit=mem_err_fn,
         null=_LUA_NULL,
     )

@@ -426,3 +426,20 @@ def test_hint_words_are_judged_by_where_the_core_sends_the_sound(
                 await cfg.brain.shutdown()
 
     asyncio.run(go())
+
+
+@pytest.mark.parametrize(("language", "said"), [(None, "three"), ("German", "3:00")])
+def test_times_are_written_out_only_for_a_core_that_answers_in_english(tmp_path: Path, language: str | None, said: str) -> None:
+    async def go() -> None:
+        async with Speech(heard="meet at 3:00 PM") as servers:
+            app, cfg, _llm = _core(tmp_path, **({"language": language} if language else {}), **_sections(servers))
+            await cfg.brain.startup()
+            try:
+                async with _WSSession(app) as s:
+                    await _hello(s, "web-rina")
+                    await _talk(s)
+                    assert said in " ".join(servers.said), servers.said
+            finally:
+                await cfg.brain.shutdown()
+
+    asyncio.run(go())

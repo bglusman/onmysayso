@@ -79,9 +79,10 @@ class WyomingSpeech:
                                     names=names, terms=terms, client_factory=self._client_factory)
         return await CarefulTranscriber(server).transcribe(pcm)
 
-    async def speak(self, pieces: AsyncIterator[str]) -> AsyncGenerator[tuple[int, bytes]]:
+    async def speak(self, pieces: AsyncIterator[str], *, english: bool = True) -> AsyncGenerator[tuple[int, bytes]]:
         """The reply, as it arrives, clause by clause: 16-bit mono PCM, each chunk with the rate the server says it is at.
-        The ``sample_rate`` setting is a satellite's, whose speaker is opened before the server answers; here it is not used."""
+        The ``sample_rate`` setting is a satellite's, whose speaker is opened before the server answers; here it is not used. ``english``: as on a satellite, times
+        are written out in English words only for a core that answers in English."""
         assert self._tts is not None
         voice = WyomingSynthesizer(self._tts.endpoint.host, self._tts.endpoint.port, voice=self._tts.voice,
                                    sample_rate=self._tts.sample_rate, accept_server_format=True,
@@ -89,14 +90,15 @@ class WyomingSpeech:
         clauses = Clauses()
         async for piece in pieces:
             for clause in clauses.feed(piece):
-                async for chunk in self._say(voice, clause):
+                async for chunk in self._say(voice, clause, english=english):
                     yield chunk
         for clause in clauses.rest():
-            async for chunk in self._say(voice, clause):
+            async for chunk in self._say(voice, clause, english=english):
                 yield chunk
 
-    async def _say(self, voice: WyomingSynthesizer, clause: str) -> AsyncGenerator[tuple[int, bytes]]:
-        if text := spoken_times(plain_speech(clause)).strip():
+    async def _say(self, voice: WyomingSynthesizer, clause: str, *, english: bool) -> AsyncGenerator[tuple[int, bytes]]:
+        said = plain_speech(clause)
+        if text := (spoken_times(said) if english else said).strip():
             async for chunk in voice.synthesize_pcm(text):
                 assert voice.audio_format is not None  # set by the AudioStart that came before any sound
                 rate, channels, _width = voice.audio_format
