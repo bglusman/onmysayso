@@ -229,7 +229,21 @@ def test_core_answer_with_holding_phrase_uses_300ms_gap_and_marks_note() -> None
 # ------------------------------------------------------------------ 3. End of a run in real time
 
 
-def test_realtime_run_waits_for_core_answer_and_queue_and_marks_cap() -> None:
+def _clock_of_its_own(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Time passes only by sleeping, so a real-time run cannot be late: on a slow machine (coverage) the run was marked
+    ``clock_lag`` and stopped before it reached what the test is about."""
+    now = [1000.0]
+    real_sleep = asyncio.sleep
+
+    async def sleep(seconds: float, *args: Any) -> Any:
+        now[0] += seconds
+        return await real_sleep(0, *args)
+
+    monkeypatch.setattr(time, "monotonic", lambda: now[0])
+    monkeypatch.setattr(asyncio, "sleep", sleep)
+
+
+def test_realtime_run_waits_for_core_answer_and_queue_and_marks_cap(monkeypatch: pytest.MonkeyPatch) -> None:
     class CapEngine:
         name = "cap-eng"
         abilities = Abilities(True, True, True, True)
@@ -258,6 +272,7 @@ def test_realtime_run_waits_for_core_answer_and_queue_and_marks_cap() -> None:
 
     case = BenchCase("c_cap", "request", (SpeechSpan("hi", 100.0, 40.0),), speech_end_ms=140.0, tail_ms=200.0)
     # Cap at 600 ms while a 4 s burst is still queued -> capped=True, played ends at ~600 ms.
+    _clock_of_its_own(monkeypatch)
     _, ctx, meas = asyncio.run(run_case(case, lambda s: CapEngine(), realtime=True, silence_stop_ms=200.0, max_run_ms=600.0))
     assert ctx.capped is True
     assert meas.samples["speech_end_to_first_audio_ms"].status == "ok"
