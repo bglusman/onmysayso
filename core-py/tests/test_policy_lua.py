@@ -37,6 +37,7 @@ from household import policy_engine as pe  # noqa: E402
 from onmysayso_tools.alarm_skills import AlarmStopFacts, RemindOthersFacts  # noqa: E402
 from onmysayso_tools.books_skill import BooksFacts  # noqa: E402
 from onmysayso_tools.list_skill import ListAccessFacts  # noqa: E402
+from onmysayso_tools.calendar_skill import CalendarAccessFacts  # noqa: E402
 from household.brain import build_household_config  # noqa: E402
 from household.config import load_config  # noqa: E402
 from household.decisions import (  # noqa: E402
@@ -527,6 +528,8 @@ _ROUND_TRIP_CASES: list[tuple[str, Any]] = [
     ("alarm_stop", AlarmStopFacts("child", own=False, perhaps_the_tv=False, woke=True, snooze=False, quieted=1)),
     ("books", BooksFacts("adult", speaker_guest=False, speaker_child=False, speaker_voice_known=True, perhaps_the_tv=False, private_turn=False,
                         speaker_is_owner=True, owner_set=True, other_adults=False)),
+    ("calendar_access", CalendarAccessFacts("adult", lowered=False, guest=False, perhaps_the_tv=False, shared_room=True,
+                                            voice_sure=True, personal=True, own=True, private=False)),
     ("list_access", ListAccessFacts("adult", lowered=False, guest=False, perhaps_the_tv=False, action="read")),
     ("remind_others", RemindOthersFacts("adult", lowered=False, guest=False, child=False, private_turn=False, perhaps_the_tv=False)),
 ]

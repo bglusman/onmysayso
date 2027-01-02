@@ -1445,7 +1445,7 @@ def _load_speaker_embedder(model: str, num_threads: int) -> tuple[Callable[[np.n
         weights = vendor / "sherpa-models" / speaker_embedders.SHERPA[model]
         if not weights.is_file():
             raise FileNotFoundError("speaker_weights_missing")
-        server = "sherpa-onnx"
+        server = "sherpa-onnx" if model == "campplus" else "onnxruntime"
     elif model == "ecapa":
         weights = vendor / "wespeaker-ecapa" / "voxceleb_ECAPA512.onnx"
         if not weights.is_file():

@@ -107,7 +107,7 @@ def build_core(cfg: Config, environ: Mapping[str, str] | None = None, *, room: s
             from pathlib import Path
 
             from onmysayso_voice.speakerid.embedders import ModelMissing, load_embedder
-            from onmysayso_voice.speakerid.policy import ProfileStore
+            from onmysayso_voice.speakerid.policy import ProfileStore, relearn_notice
             from onmysayso_voice.speakerid.turn_check import WindowTurnChecker
 
             if not cfg.core.voice_model or not cfg.core.voice_profiles:
@@ -115,18 +115,22 @@ def build_core(cfg: Config, environ: Mapping[str, str] | None = None, *, room: s
             try:
                 import numpy as np
 
-                profiles = ProfileStore.load(Path(cfg.core.voice_profiles).expanduser())
+                embed = load_embedder(cfg.core.voice_model)
+                profiles = ProfileStore.load(Path(cfg.core.voice_profiles).expanduser(), reads=getattr(embed, "front_end", ""))
+                if profiles.ignored:
+                    raise ConfigError(f"could not load core voice checker: {relearn_notice(len(profiles.ignored))}")
                 if not profiles.roles:
                     raise ValueError("no enrolled profiles")
                 if any(label not in profiles.roles for label in cfg.core.voice_labels.values()):
                     raise ValueError("configured voice label is not enrolled")
-                embed = load_embedder(cfg.core.voice_model)
                 # Check model/profile compatibility at startup, before accepting calls.
                 probe = np.random.default_rng(0).normal(0, .02, 32000)
                 if not all(math.isfinite(score) for score in profiles.scores(embed(probe)).values()):
                     raise ValueError("invalid voice profile scores")
                 checker = WindowTurnChecker(embed, profiles, voice_labels=cfg.core.voice_labels)
-            except ModelMissing as exc:
+            except ConfigError:
+                raise
+            except (ModelMissing, ImportError) as exc:
                 raise ConfigError(f"could not load core voice checker: {exc}") from exc
             except Exception as exc:  # fail closed if the local model or profiles cannot load
                 raise ConfigError(f"could not load core voice checker ({type(exc).__name__})") from exc

@@ -2180,6 +2180,7 @@ wake = [
 
 [package.dev-dependencies]
 dev = [
+    { name = "kaldi-native-fbank" },
     { name = "pytest" },
 ]
 
@@ -2202,7 +2203,10 @@ requires-dist = [
 provides-extras = ["mlx", "mlx-audio", "ecapa", "redimnet", "wake"]
 
 [package.metadata.requires-dev]
-dev = [{ name = "pytest", specifier = ">=8" }]
+dev = [
+    { name = "kaldi-native-fbank", specifier = ">=1.23.3" },
+    { name = "pytest", specifier = ">=8" },
+]
 
 [[package]]
 name = "onnxruntime"

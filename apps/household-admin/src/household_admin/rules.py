@@ -73,6 +73,11 @@ def _mistake(**facts: Any) -> dict[str, Any]:
             "private_turn": False, "no_store": False, "count_today": 0, "room": "kitchen", "place": "home", **facts}
 
 
+def _calendar(**changed: Any) -> dict[str, Any]:
+    return {"profile": "adult", "lowered": False, "guest": False, "perhaps_the_tv": False, "shared_room": False,
+            "voice_sure": True, "personal": False, "own": False, "private": False, **changed}
+
+
 RULES: tuple[Rule, ...] = (
     Rule("unsure_wake", "Not sure it was meant", "It heard something like its name, and is not sure that it was meant. What now?",
          "It asks “did you mean me?” when it is in doubt, and stays silent when it was most likely not meant.",
@@ -155,6 +160,13 @@ RULES: tuple[Rule, ...] = (
          "Only the grown-up whose book account it is, known by voice, on an ordinary turn; other grown-ups too where the household allows it. Nobody else, and nothing that may be the television.",
          (("Maya asks for the book", _books()), ("Jonas, another grown-up", _books(speaker_is_owner=False)), ("Theo, a child", _books(speaker_profile="child", speaker_child=True)), ("A guest", _books(speaker_profile="guest", speaker_guest=True)),
           ("A voice nobody knows", _books(speaker_profile="unknown", speaker_voice_known=False)), ("Perhaps the television", _books(perhaps_the_tv=True)))),
+    Rule("calendar_access", "Who may hear a calendar", "Somebody asks what is on today, tomorrow or this week. Read this calendar to them?",
+         "The household's calendars to adults, teens and children. A person's calendar only to that person, recognized by this turn's own voice or device, and one marked private not in a shared room. Nothing to guests, unknown voices, lowered turns, or anything that may be the television.",
+         (("Maya hears the family calendar", _calendar()), ("Maya, surely, asks for her own", _calendar(personal=True, own=True)),
+          ("The voice may not be Maya's", _calendar(personal=True, own=True, voice_sure=False)), ("Theo asks for Maya's", _calendar(profile="child", personal=True)),
+          ("Maya's private one in the kitchen", _calendar(personal=True, own=True, private=True, shared_room=True)), ("A guest", _calendar(profile="guest", guest=True))),
+         (Choice("household_only", "Never read a person's own calendar", "Only the household's calendars are read.",
+                 'function decide(facts)\n    if facts.personal then\n        return { allowed = false }\n    end\n    return delegate("builtin", facts)\nend\n'),)),
     Rule("list_access", "Who may read or change lists", "Somebody asks to read, add to, tick off, remove from, clear, or undo on a shopping or to-do list. Allow it?",
          "Adults and teens may do everything on lists; children may read, add, and undo (never remove, tick, or clear). Guests, unknown voices, lowered turns, and anything that may be the television are refused.",
          (("Maya reads a list", {"profile": "adult", "lowered": False, "guest": False, "perhaps_the_tv": False, "action": "read"}),
