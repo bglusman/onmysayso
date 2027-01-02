@@ -13,4 +13,4 @@ def test_benchmarking_docs_example_uses_real_prompt_and_six_stages():
     assert "all six stages" in doc.lower()
     assert "--chat-cases core" in doc
     assert "--chat-cases base" not in doc
-    assert "core-chat-v3.json" in doc
+    assert "core-chat-v4.json" in doc

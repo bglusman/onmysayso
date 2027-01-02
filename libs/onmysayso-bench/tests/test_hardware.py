@@ -724,7 +724,8 @@ def test_the_results_table_generator_works(tmp_path: Path):
     assert "Server mem (GB, typed)" in out_md
     assert "| partial |" in out_md
     assert "| 1 |" in out_md
-    assert not re.search(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b", out_md)
+    # the project's own public address, in the submission guide, is the one exception
+    assert not re.search(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b", out_md.replace("hello@onmysayso.org", ""))
 
 
 def test_product_wyoming_clients_and_speaker_embedder_delegation(monkeypatch):
@@ -838,7 +839,7 @@ def test_chat_stage_uses_core_snapshot_by_default_and_fingerprints(monkeypatch):
         model_info_fn=lambda *_a: {},
     )
     assert st["status"] == "ok"
-    assert st["case_set_version"] == "chat-core-v3"
+    assert st["case_set_version"] == "chat-core-v4"
     assert st["extra"]["snapshot_version"] == hardware.chat_snapshot.CURRENT_CHAT_SNAPSHOT
     assert re.fullmatch(r"[0-9a-f]{16}", st["fingerprint"])
     assert "You are SaySo" in captured[0]["system"]

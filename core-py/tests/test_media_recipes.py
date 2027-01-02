@@ -20,6 +20,7 @@ from onmysayso_memory.memory import LogMemory, MemoryPolicy
 from onmysayso_tools.ha import HaClient
 from onmysayso_tools.media import MEDIA_TOOL, MediaConfig, MediaTool, TvSource, _Playing
 from onmysayso_tools.outcome import Heard
+from onmysayso_tools.outside import plain
 from onmysayso_tools.recipes import RECIPE_TOOL, RecipeTool
 from onmysayso_tools.spotify import SpotifyClient
 from onmysayso_tools.tools import ToolContext
@@ -180,7 +181,7 @@ def test_a_recipe_turn_reads_through_the_real_dispatch_path(tmp_path):
     ctx = _ctx(tmp_path, None, recipes, [])
     dec = decide_turn(ceiling="adult", user="Alice", mode="normal", guest_hint=False)
     out = dispatch_tool(RECIPE_TOOL, {"action": "search", "query": "arrabiata"}, ctx, decision=dec)
-    assert json.loads(out)["results"][0]["name"] == "Penne Arrabiata"
+    assert json.loads(plain(out))["results"][0]["name"] == "Penne Arrabiata"
 
 
 def test_prompt_and_skill_listing_mention_a_skill_only_when_it_is_offered():
