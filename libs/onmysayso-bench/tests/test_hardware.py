@@ -839,7 +839,7 @@ def test_chat_stage_uses_core_snapshot_by_default_and_fingerprints(monkeypatch):
         model_info_fn=lambda *_a: {},
     )
     assert st["status"] == "ok"
-    assert st["case_set_version"] == "chat-core-v3"
+    assert st["case_set_version"] == "chat-core-v4"
     assert st["extra"]["snapshot_version"] == hardware.chat_snapshot.CURRENT_CHAT_SNAPSHOT
     assert re.fullmatch(r"[0-9a-f]{16}", st["fingerprint"])
     assert "You are SaySo" in captured[0]["system"]
