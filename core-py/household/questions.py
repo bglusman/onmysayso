@@ -284,6 +284,29 @@ def _means_to_join(normalized: str, text: str, game: _Game) -> bool:
         text.strip().endswith("?") or _QUESTION.match(text.strip()))
 
 
+# Requests to begin that ``RoomQuestions.command`` reads itself, as normalized.
+_BY_CODE_START = ("start the game of questions", "let s play the game of questions", "lets play the game of questions",
+          "play the game of questions", "start game of questions", "play questions",
+          "start the question game", "let s play questions", "lets play questions",
+          "let s play a game of questions", "lets play a game of questions", "can we play a game of questions",
+          "can we play the game of questions", "game of questions")
+_BY_CODE_SOLO = ("play the question game with me", "play the game of questions with me", "start a solo game of questions")
+_BY_CODE_PAIR = ("play the game of questions with two people on this device",
+          "play a game of questions with two people on this device",
+          "play the game of questions with two people on this phone",
+          "play a game of questions with two people on this phone",
+          "start a two player game of questions on this device",
+          "start a two player game of questions on this phone",
+          "play questions with two people on this device",
+          "play questions with two people on this phone")
+_BY_CODE_PAIR_NOW = ("start a two player game of questions on this device now",
+                 "start a two player game of questions on this phone now",
+                 "play the game of questions with two people on this phone now",
+                 "play the game of questions with two people on this device now")
+_BY_CODE_NOW = ("start the game of questions now", "just play the game of questions", "skip the rules and play",
+          "start directly", "skip the rules", "let s just play", "lets just play")
+
+
 def is_invitation(text: str) -> bool:
     """Recognize a direct invitation that serves as the first solo question."""
     return invitation_in(text) is not None
@@ -1410,6 +1433,8 @@ class RoomQuestions:
         """The game knows what ``text`` is without asking a model for the speaker's intent."""
         if is_stop(text) or control_in(text) is not None:
             return True
+        if self.phase() is None and self.opens_by_code(text):
+            return True
         words = _plain(text)
         if self.games.rules_read((self.device, self.room)) and words in (_NOT_YET | _NOT_READY):
             return True
@@ -1453,6 +1478,12 @@ class RoomQuestions:
                                   solo=action in ("solo", "solo_now"), shared=action in ("shared", "shared_now"),
                                   direct=action in ("start_now", "solo_now", "shared_now"),
                                   local_only=self.local_only)
+
+    def opens_by_code(self, text: str) -> bool:
+        """Whether ``command`` knows how to begin from ``text`` without a model saying what was meant."""
+        n = _normalize(text)
+        return _shared_start(n) or any(n in known for known in (
+            _BY_CODE_START, _BY_CODE_SOLO, _BY_CODE_PAIR, _BY_CODE_PAIR_NOW, _BY_CODE_NOW))
 
     def command(self, text: str, judge: Judge | None = None, opponent: Opponent | None = None,
                 guard: Callable[[], None] = lambda: None, intent: str | None = None) -> str | None:
@@ -1509,26 +1540,6 @@ class RoomQuestions:
             choice = {"choose_solo": "One with SaySo", "choose_shared": "Two on this phone",
                       "choose_two_device": "Two on separate devices"}[intent]
             return self.games.lobby((self.device, self.room), self.player, choice)
-        starts = ("start the game of questions", "let s play the game of questions", "lets play the game of questions",
-                  "play the game of questions", "start game of questions", "play questions",
-                  "start the question game", "let s play questions", "lets play questions",
-                  "let s play a game of questions", "lets play a game of questions", "can we play a game of questions",
-                  "can we play the game of questions", "game of questions")
-        solos = ("play the question game with me", "play the game of questions with me", "start a solo game of questions")
-        shared = ("play the game of questions with two people on this device",
-                  "play a game of questions with two people on this device",
-                  "play the game of questions with two people on this phone",
-                  "play a game of questions with two people on this phone",
-                  "start a two player game of questions on this device",
-                  "start a two player game of questions on this phone",
-                  "play questions with two people on this device",
-                  "play questions with two people on this phone")
-        shared_direct = ("start a two player game of questions on this device now",
-                         "start a two player game of questions on this phone now",
-                         "play the game of questions with two people on this phone now",
-                         "play the game of questions with two people on this device now")
-        direct = ("start the game of questions now", "just play the game of questions", "skip the rules and play",
-                  "start directly", "skip the rules", "let s just play", "lets just play")
         key = (self.device, self.room)
         if self.local_only:
             with self.games._lock:
@@ -1553,8 +1564,8 @@ class RoomQuestions:
                 game.exchanges.clear()
             return "Review withdrawn. No further exchanges will be sent."
         if self.games.active(key):
-            if normalized in shared or normalized in shared_direct or _shared_start(normalized):
-                return self.run({"action": "shared_now" if normalized in shared_direct or normalized.endswith(" now")
+            if normalized in _BY_CODE_PAIR or normalized in _BY_CODE_PAIR_NOW or _shared_start(normalized):
+                return self.run({"action": "shared_now" if normalized in _BY_CODE_PAIR_NOW or normalized.endswith(" now")
                                  else "shared"})
             if _plain(text) in _SCORE:
                 return self.run({"action": "status"})
@@ -1589,18 +1600,18 @@ class RoomQuestions:
             if not self.review_allowed:
                 return self.review_refusal
             return self.games.control(key, self.player, "start", solo=True, review=True)
-        if normalized in solos:
+        if normalized in _BY_CODE_SOLO:
             return self.run({"action": "solo"})
-        if normalized in shared_direct:
+        if normalized in _BY_CODE_PAIR_NOW:
             return self.run({"action": "shared_now"})
-        if normalized in shared or _shared_start(normalized):
+        if normalized in _BY_CODE_PAIR or _shared_start(normalized):
             return self.run({"action": "shared_now" if normalized.endswith(" now") else "shared"})
         if normalized in ("what is the game of questions", "explain the game of questions",
                           "tell me about the game of questions"):
             return GAME_DESCRIPTION + " " + _RULES
-        if normalized in starts:
+        if normalized in _BY_CODE_START:
             return self.run({"action": "start"})
-        if normalized in direct:
+        if normalized in _BY_CODE_NOW:
             return self.run({"action": "start_now"})
         if normalized in ("play the game of questions with me now", "start solo game of questions now"):
             return self.run({"action": "solo_now"})
