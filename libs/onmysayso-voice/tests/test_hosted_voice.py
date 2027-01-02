@@ -345,3 +345,14 @@ def test_with_no_local_voice_going_on_does_not_say_the_notice_again() -> None:
     t, core, _local, service = call(Marked([(LONG, True)]), ("tell me", "go on"), at_home=False, reply_target_words=40)
     hear(t, core, lambda n: len(service.asked) >= n, times=2)
     assert " ".join(service.asked).count("couldn't keep this reply at home") == 1
+
+
+@pytest.mark.parametrize("at_home", [True, False])
+def test_until_the_core_says_it_marks_the_voice_at_home_says_everything(at_home: bool) -> None:
+    class Unmarking(Marked):
+        core_marks_pieces = False
+
+    t, core, local, service = call(Unmarking([("All is well.", False)]), at_home=at_home)
+    used, unused = (local.said, service.asked) if at_home else (service.asked, local.said)
+    hear(t, core, lambda _n: used)
+    assert used == ["All is well."] and unused == []  # hosted alone speaks everything, with nothing said about it

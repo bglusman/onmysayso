@@ -2461,6 +2461,9 @@ class VoiceCore:
                     if pieces is not None and not part.strip():
                         continue
                     voice = self._tts.synthesize_pcm
+                    # A core that does not mark what is to stay home leaves everything to the voice at home, where there is one.
+                    if not getattr(self._brain, "core_marks_pieces", True):
+                        voice = getattr(self._tts, "synthesize_at_home", None) or voice
                     keep = stays_home() or whole_kept
                     if keep is not None and hasattr(self._tts, "synthesize_at_home"):  # a hosted voice is set up
                         at_home = getattr(self._tts, "synthesize_at_home")  # noqa: B009 - a plain synthesizer has none

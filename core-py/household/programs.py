@@ -297,7 +297,8 @@ class GoesOn:
     asked: str
     assistant: Callable[[], Any]  # the tools' surroundings without what belongs to the turn
     decide: Callable[[], TurnDecision | None]  # what the person may do now; None: it is no longer sure who they are
-    stays_home: bool = False  # the turn was kept at home: so is what is told of it later
+    # Whether what is told of it later stays home, asked then of the tools' surroundings that the program read with.
+    stays_home: Callable[[Any], bool] = lambda _assistant: False
 
 
 def lowered(asked: TurnDecision, now: TurnDecision | None) -> TurnDecision | None:
@@ -550,7 +551,8 @@ class TurnPrograms:
             return self._wait(event, seconds) if job.later is None else event.is_set() or self._sleep(event, seconds)
 
         def tell(text: str) -> None:
-            if on.stays_home:
+            # The turn's surroundings too: a call that was under way when the program went on notes there what it read.
+            if any(on.stays_home(c.assistant) for c in (ctx, job.later) if c is not None):
                 on.programs.tell(on.device, on.owner, text, stays_home=True)
             else:
                 on.programs.tell(on.device, on.owner, text)

@@ -238,3 +238,30 @@ def test_wire_transport_updates_already_created_client_before_connect() -> None:
             await brain.close()
 
     asyncio.run(run())
+
+
+@pytest.mark.parametrize("marks", [True, False])
+def test_a_hosted_voice_is_told_whether_the_core_marks(marks: bool) -> None:
+    class Core(_FakeWS):
+        async def send_str(self, raw: str) -> None:
+            await super().send_str(raw)
+            if marks and json.loads(raw).get("type") == "hello":
+                ok = self._q.get_nowait()
+                assert ok is not None
+                self._q.put_nowait(ok | {"features": ["speaker_attestation", "stays_home"]})
+
+    class Session(_FakeSession):
+        async def ws_connect(self, *_a: Any, **_kw: Any) -> _FakeWS:
+            return Core(self.hellos)
+
+    async def run() -> None:
+        brain = CoreBrain(CoreConfig("ws://127.0.0.1:1/ws", "d1", "T"), "tok", session=Session())  # type: ignore[arg-type]
+        brain.declare_hosted_voice()
+        try:
+            assert brain.core_marks_pieces is False  # before any hello.ok
+            await brain._client_for("alice").read_mode()
+            assert brain.core_marks_pieces is marks
+        finally:
+            await brain.close()
+
+    asyncio.run(run())

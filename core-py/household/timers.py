@@ -87,8 +87,14 @@ def speaks_hosted(conn: object) -> bool:
     return m.HOSTED_SPEECH in ((getattr(conn, "caps", None) or {}).get(m.SPEECH) or ())
 
 
+def _set_private(conn: object) -> bool:
+    """Whether the device on ``conn`` is set to private or off the record: by its settings, or as its last turn said."""
+    return (getattr(conn, "standing_mode", False) is True
+            or getattr(getattr(conn, "device", None), "default_mode", "normal") not in ("normal", None))
+
+
 def _mark(conn: object, *, keep: bool) -> bool | None:
-    return True if keep and speaks_hosted(conn) else None
+    return True if (keep or _set_private(conn)) and speaks_hosted(conn) else None
 
 
 def _entry_notify(kind: str, tid: int, due: float, text: str) -> m.Notify:

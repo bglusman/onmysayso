@@ -354,6 +354,9 @@ class Connection:
                       *(["debug_log"] if getattr(self.cfg.brain, "saves_requests", False) else []),
                       *(["announce_ha_only"] if getattr(self.cfg.brain, "announce_ha_only", False) else []),
                       *newcomers,
+                      # Only to a client with a hosted voice, which keeps to the voice at home without it.
+                      *(["stays_home"] if getattr(self.cfg.brain, "marks_stays_home", False)
+                        and m.HOSTED_SPEECH in ((hello.capabilities or {}).get(m.SPEECH) or ()) else []),
                       *getattr(self.cfg.brain, "router_features", ()),
                       *smoke_router]
             if dev.gateway else None,
@@ -676,7 +679,7 @@ class Connection:
                 guest=state[1], child=state[2], speaker=speaker, privacy_hint=hint,
             )
             if result:
-                await self.send_msg(m.ReplyText(turn_id, 0, result))
+                await self.send_msg(m.ReplyText(turn_id, 0, result, stays_home=True if isinstance(result, KeptHomeText) else None))
             self.reply_turn = None
             tf = getattr(self.cfg.brain, "take_turn_flags", None)
             ga, pr = tf(speaker.account, turn_id) if tf else (False, False)

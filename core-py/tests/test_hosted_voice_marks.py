@@ -9,22 +9,32 @@ import asyncio
 import sys
 import time
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+from call_rig import Call
 from onmysayso_protocol import messages as m
+from onmysayso_voice.speakerid.access import Cap
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from household.brain import CANNOT_KEEP_HOME, HouseholdBrain
 from household.config import parse_config
 from household.decisions import HostedVoiceFacts, decide, unwrap_decision
+from household.programs import STARTED
+from household.skill_spec import Skill, SkillRegistry, SkillResult, SkillStatus
 from household.timers import DeviceTimers, PersistentTimerScheduler
 from test_context_private import SECRET, House, ScriptedModel, say
 from test_everyday_skills_together import KAEL, _Conn
 from test_gateway_ws import _WSSession as _GatewaySession
 from test_privacy_split import Decider
 from test_privacy_split import House as PrivacyHouse
+from test_background_programs import prog, run
+from test_hello_room import _make_endpoint, _StubHA, _StubLLM
 from web_client.server import KeptHomeText
 
 
@@ -377,3 +387,141 @@ def test_an_announcement_is_marked_when_it_was_to_stay_home(tmp_path: Path, call
             await brain.shutdown()
 
     asyncio.run(case())
+
+
+# ------------------------------------------------------------------ what a program reads after its turn
+
+def _private_skill(*, private: bool) -> SkillRegistry:
+    return SkillRegistry([Skill(
+        name="diary", description="A record.", examples=("diary",), read_args=lambda _t: None,
+        run=lambda _a, _c: SkillResult(SkillStatus.OK, "zqdiary", private=private), speak=lambda r: str(r.value),
+        cap=Cap.LOCAL_ANSWER, direct_reply=False, changes=False, egress=False, allow_private=True, allow_guest=True,
+        allow_child=True)])
+
+
+def _declare_hosted_voice(monkeypatch: pytest.MonkeyPatch) -> None:
+    send = Call._send
+
+    async def declaring(self: Call, obj: dict[str, Any]) -> None:
+        if obj.get("type") == "hello":
+            obj = obj | {"capabilities": obj["capabilities"] | DECLARED}
+        await send(self, obj)
+
+    monkeypatch.setattr(Call, "_send", declaring)
+
+
+@pytest.mark.parametrize("private", [False, True])
+def test_what_a_program_reads_after_its_turn_is_marked_when_it_is_private(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, private: bool,
+) -> None:
+    _declare_hosted_voice(monkeypatch)
+
+    async def case(h: Any) -> None:
+        h.brain._skills = _private_skill(private=private)
+        assert await h.call.say("tell me later") == STARTED
+        await h.tick(300)
+        note = await h.heard()
+        assert "zqdiary" in note["text"] and (note.get("stays_home") is True) is private, note
+
+    run(tmp_path, {"tell me later": prog('sleep(300)\nprint(call("diary", {}))')}, case)
+
+
+@pytest.mark.parametrize("private", [False, True])
+def test_a_timer_set_after_a_private_record_was_read_rings_at_home(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, private: bool,
+) -> None:
+    _declare_hosted_voice(monkeypatch)
+
+    async def case(h: Any) -> None:
+        h.brain._skills = _private_skill(private=private)
+        await h.call.say("set it")
+        note = await h.heard(5.0)
+        assert (note.get("stays_home") is True) is private, note
+
+    code = 'call("diary", {})\ncall("set_timer", {seconds = 1, label = "pasta"})'
+    run(tmp_path, {"set it": prog(code)}, case)
+
+
+# ------------------------------------------------------------------ a device that is set to private
+
+class _SetPrivate(_Conn2):
+    def __init__(self, how: str) -> None:
+        super().__init__()
+        if how == "its settings":
+            self.device = SimpleNamespace(default_mode="private")
+        elif how == "its last turn":
+            self.standing_mode = True
+
+
+@pytest.mark.parametrize("how", ["not at all", "its settings", "its last turn"])
+def test_what_reaches_a_device_set_to_private_is_marked(tmp_path: Path, how: str) -> None:
+    async def case() -> None:
+        conn = _SetPrivate(how)
+        sched = PersistentTimerScheduler(tmp_path / "t.sqlite", may_say_hosted=lambda: True)
+        sched.start(asyncio.get_running_loop())
+        await sched.register_connection("d1", conn, owner=lambda: "alice", room="office")
+        sched.tell("d1", "alice", "It is done.")
+        ring = sched.set_entry("d1", kind="reminder", due_epoch=time.time(), label="call the clinic", owner="alice")
+        await sched._try_fire(ring)
+        sched.queue_room_announcement("d1", conn, "office", "Dinner.", asker_device_id="d2", asker_owner="bea", stays_home=False)
+        for _ in range(200):
+            if len(conn.sent) == 3:
+                break
+            await asyncio.sleep(0.01)
+        await sched.shutdown()
+        assert [n.stays_home is True for n in conn.sent] == [how != "not at all"] * 3, conn.sent
+
+    asyncio.run(case())
+
+
+# ------------------------------------------------------------------ the game's line after a silence
+
+@pytest.mark.parametrize("hosted", [True, False])
+def test_the_line_after_a_silence_in_a_game_is_marked_when_it_is_to_stay_home(tmp_path: Path, hosted: bool) -> None:
+    room, account = "!GAME_ROOM:example.org", "@alice:example.org"
+    llm, ha = _StubLLM(), _StubHA()
+    app, cfg, _, _ = _make_endpoint(tmp_path, llm, ha, work_room=room)
+    cfg.brain._hosted_voice = lambda **_: hosted
+
+    async def case() -> None:
+        try:
+            async with _WSSession(app) as session:
+                await session.send({"type": "hello", "protocol": 1, "device_id": "matrix-gw", "token": "gw-tok",
+                                    "client_kind": "satellite", "room": room, "capabilities": DECLARED})
+                assert "stays_home" in (await session.recv())["features"]
+                await session.send({"type": "speaker.identify", "account": account, "score": None, "method": "account"})
+                assert (await session.recv())["state"] == "identified"
+                cfg.brain.questions.control(("matrix-gw", room), account, "start", solo=True, direct=True)
+                await session.send({"type": "turn.start", "turn_id": "silence", "input": "game_timeout",
+                                    "speaker": {"account": account}})
+                said = [f for f in await session.until("reply.done") if isinstance(f, dict) and f.get("type") == "reply.text"]
+                assert [f.get("stays_home") is True for f in said] == [not hosted], said
+        finally:
+            await cfg.brain.shutdown()
+
+    try:
+        asyncio.run(case())
+    finally:
+        llm.stop()
+        ha.stop()
+
+
+def test_only_a_client_with_a_hosted_voice_is_told_that_the_core_marks(tmp_path: Path) -> None:
+    room = "!GAME_ROOM:example.org"
+    llm, ha = _StubLLM(), _StubHA()
+    app, cfg, _, _ = _make_endpoint(tmp_path, llm, ha, work_room=room)
+
+    async def case() -> None:
+        for kind, told in ((_GatewaySession, True), (_GatewaySession, False)):
+            async with kind(app) as s:
+                await s.send({"type": "hello", "protocol": 1, "device_id": "matrix-gw", "token": "gw-tok",
+                              "client_kind": "satellite", "room": room, **({"capabilities": DECLARED} if told else {"capabilities": {}})})
+                hello = await s.recv()
+                assert ("stays_home" in hello["features"]) is told, hello
+        await cfg.brain.shutdown()
+
+    try:
+        asyncio.run(case())
+    finally:
+        llm.stop()
+        ha.stop()

@@ -757,6 +757,8 @@ def _checked_dispatch(
             result = dispatch_skill(skill, args, ctx, decision=decision, still_valid=still_valid)
             if result.private and result.status is not SkillStatus.REFUSED:  # a refusal holds nothing of the list
                 ctx.assistant.core_private_reply = True
+                if (timers := getattr(ctx.assistant, "timers", None)) is not None:
+                    timers.stays_home = True  # what is set from here on may be worded from it
             spoken = safe_speak(skill, result)
             if result.private and result.status is SkillStatus.OK and (heard := getattr(ctx.assistant, "private_said", None)) is not None:
                 heard.append(spoken)  # the words for a person, whoever asked for them

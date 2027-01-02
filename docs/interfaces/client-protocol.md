@@ -317,6 +317,9 @@ connection both are false.
   the most a voice-introduced person counts as. It ends in `_manage` (`"voice_newcomers_teen_manage"`) when
   `gateway.voice_newcomers_can_manage` is on. A satellite counts a newcomer as no more than that when it decides and speaks. From a
   server that sends neither it limits nothing itself, and lets nobody introduced by voice introduce, change or forget others.
+  `"stays_home"` is added for a client that declares a hosted voice (`capabilities.speech`): this server marks every piece and line
+  that is to stay home. Until a server says it, that client speaks everything with its voice at home, where it has one, since an
+  older server marks nothing.
   Until a first `hello.ok` has arrived, a satellite counts a newcomer as a child. Update satellites together with the core: an
   older one accepts at most 16 features and does not read these two-in-one names.
 - `version`: optional `{"commit": "<7-40 lowercase hex sha or 'unknown'>", "date": "<YYYY-MM-DD>"}` (`date` optional).

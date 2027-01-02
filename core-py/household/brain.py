@@ -2101,6 +2101,8 @@ def _close_zone_resources(registry: ZoneRegistry, policies: dict[str, MemoryPoli
 
 
 class HouseholdBrain:
+    marks_stays_home = True  # every line that is to stay home is sent marked, and hello.ok says so
+
     """Real in-process brain hook plugged into ``web_client.server.Config.brain``."""
 
     _device_rooms: Mapping[str, str] = {}  # from the seed file, read with the memory settings, before the home is set up
@@ -3322,7 +3324,10 @@ class HouseholdBrain:
             self._turn_flags[(speaker.account, turn_id)] = flags
             while len(self._turn_flags) > 64:
                 self._turn_flags.pop(next(iter(self._turn_flags)))
-        return result
+        keep = (speaker.account in state.kept_home or rec.default_mode != "normal" or privacy_hint in MODES[1:]
+                or getattr(conn, "standing_mode", False) is True
+                or not self._hosted_voice(caps=decision.access.caps.value, guest=decision.guest, notice=False))
+        return KeptHomeText(result) if result and keep and speaks_hosted(conn) else result
 
     async def reply(
         self,
@@ -3848,7 +3853,10 @@ class HouseholdBrain:
             def assistant_later() -> _AssistantAdapter:
                 """The tools without what belongs to this turn. Its timers are set at once: no turn is left to publish them."""
                 out = copy.copy(assistant)
-                out.timers = DeviceTimers(self.timers, device.device_id, timer_owner, quiet=timer_quiet, tz_name=place.timezone)
+                kept = TurnKept(stays_home=turn_kept.stays_home or assistant.core_private_reply, heard=turn_kept.heard)
+                out.timers = DeviceTimers(self.timers, device.device_id, timer_owner, quiet=timer_quiet, tz_name=place.timezone, kept=kept)
+                if out.announce_host is not None:
+                    out.announce_host = replace(out.announce_host, _stays_home=lambda: not_for_hosted() or later_stays_home(out))
                 out.programs = out.questions = out.listening = out.forgetting = out.mcp = out.pending_before = out.pending_offer = None
                 out.room_blocked, out.seconds_left = set(), None
                 return out
@@ -3869,8 +3877,12 @@ class HouseholdBrain:
                     dispatcher=self._policy,
                 )
 
+            def later_stays_home(tools: Any) -> bool:
+                """The turn's own reasons, and what was read since: a private record, or words left to stay home."""
+                return stays_home() or bool(tools.core_private_reply or getattr(tools.timers, "read_kept", False))
+
             turn_programs.goes_on = GoesOn(self._background, owner=timer_owner, session=state.session_id, device=device.device_id,
-                                           stays_home=keeps_home,
+                                           stays_home=later_stays_home,
                                            asked=text, assistant=assistant_later, decide=decide_now)
         agent = HouseholdAgent(
             hosted=self._hosted_llm,

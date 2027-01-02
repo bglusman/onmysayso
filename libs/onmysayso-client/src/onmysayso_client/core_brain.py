@@ -206,6 +206,7 @@ class _CoreClient:
         self._stt_host = stt_host.strip() if isinstance(stt_host, str) and stt_host.strip() else None
         self._on_stt_hints = on_stt_hints
         self.speaks_hosted = False  # this client says what it is given with a hosted voice
+        self.on_marks: Callable[[bool], None] = lambda _marks: None  # told by each hello.ok whether the core marks
         self.english_replies = True  # the core's answer language, from hello.ok
         self.stt_names: tuple[str, ...] = ()
         self.stt_terms: tuple[str, ...] = ()
@@ -386,6 +387,7 @@ class _CoreClient:
                             "a problem heard here cannot be replayed (%s and %s=%s turn it on)", DIR_ENV, ACCOUNT_ENV, EVERYONE)
             self.core_saves_requests = saves
             self.knows_voice_sessions = "voice_session" in features
+            self.on_marks("stays_home" in features)
             self.keeps_no_sound = data.get("mode") == "off_the_record"
             self.knows_smoke_check = "smoke_check" in features
             self.announce_ha_only = "announce_ha_only" in features
@@ -1181,6 +1183,10 @@ class CoreBrain:
         for client in self._clients.values():
             client.url_playing(state)
 
+    # Whether the core marks what is to stay home. Until its hello.ok says so, a hosted voice says nothing that one at
+    # home can say.
+    core_marks_pieces = False
+
     def declare_hosted_voice(self) -> None:
         """Said to the core on each connection made from now on: without it nothing is marked as staying home."""
         self.speaks_hosted = True
@@ -1297,6 +1303,7 @@ class CoreBrain:
                 ),
             )
             client.speaks_hosted = self.speaks_hosted
+            client.on_marks = lambda marks: setattr(self, "core_marks_pieces", marks)
             self._clients[account_key] = client
 
             def connected(client: _CoreClient = client) -> None:
