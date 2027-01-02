@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import http.server
 import json
+import ssl
 import sys
 import threading
+import urllib.parse
 from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
@@ -16,7 +18,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from household.brain import HouseholdBrain
 from household.config import HouseholdConfig, parse_config
-from household.llm import CancelHandle
+from household.llm import AbortableOpenAIToolChat, CancelHandle
 from household.request_log import TurnTrace
 
 WANTS: dict[str, Any] = {"headers": {"x-session": "one"}, "body": {"reasoning_effort": None, "thinking": {"type": "disabled"}}}
@@ -86,3 +88,19 @@ def test_a_saved_request_is_the_one_that_was_sent(tmp_path: Path, server: tuple[
     handle.trace = trace
     list(client.chat([{"role": "user", "content": "hi"}], [], cancel=handle))
     assert json.loads(trace.calls[0].body) == seen["body"]
+
+
+def test_https_model_calls_share_one_context_that_verifies_like_a_fresh_default():
+    def open_to(base: str):
+        client = AbortableOpenAIToolChat("m", base)
+        return client._open_connection(urllib.parse.urlsplit(client.base))._context
+
+    first, second = open_to("https://one.example.com"), open_to("https://two.example.com:8443")
+    assert first is second
+
+    fresh = ssl.create_default_context()
+    assert first.check_hostname and first.verify_mode == ssl.CERT_REQUIRED
+    for setting in ("check_hostname", "verify_mode", "verify_flags", "options", "protocol", "minimum_version", "maximum_version"):
+        assert getattr(first, setting) == getattr(fresh, setting), setting
+    assert first.cert_store_stats() == fresh.cert_store_stats()
+    assert first.get_ca_certs() == fresh.get_ca_certs()
