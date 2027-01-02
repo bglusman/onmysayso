@@ -19,7 +19,7 @@ import time
 import uuid
 from pathlib import Path
 from collections import Counter, deque
-from collections.abc import AsyncIterator, Awaitable, Callable, Collection, Coroutine
+from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, Collection, Coroutine
 from dataclasses import dataclass, field, replace
 from typing import Any, NewType, Protocol, cast
 
@@ -2394,8 +2394,8 @@ class VoiceCore:
                         if chunk and not checked:
                             checked = True
                             if not held and (held := gated and await waits(ask)):
-                                if callable(close := getattr(sound, "aclose", None)):
-                                    await close()
+                                if isinstance(sound, AsyncGenerator):
+                                    await sound.aclose()
                                 ask, sound = None, self._tts.synthesize_pcm(WAITING_TEXT)
                                 continue
                         if chunk and self._play_start is None:
