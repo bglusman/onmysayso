@@ -34,7 +34,6 @@ from test_gateway_ws import _WSSession as _GatewaySession
 from test_privacy_split import Decider
 from test_privacy_split import House as PrivacyHouse
 from test_background_programs import prog, run
-from test_hello_room import _make_endpoint, _StubHA, _StubLLM
 from web_client.server import KeptHomeText
 
 
@@ -472,56 +471,3 @@ def test_what_reaches_a_device_set_to_private_is_marked(tmp_path: Path, how: str
         assert [n.stays_home is True for n in conn.sent] == [how != "not at all"] * 3, conn.sent
 
     asyncio.run(case())
-
-
-# ------------------------------------------------------------------ the game's line after a silence
-
-@pytest.mark.parametrize("hosted", [True, False])
-def test_the_line_after_a_silence_in_a_game_is_marked_when_it_is_to_stay_home(tmp_path: Path, hosted: bool) -> None:
-    room, account = "!GAME_ROOM:example.org", "@alice:example.org"
-    llm, ha = _StubLLM(), _StubHA()
-    app, cfg, _, _ = _make_endpoint(tmp_path, llm, ha, work_room=room)
-    cfg.brain._hosted_voice = lambda **_: hosted
-
-    async def case() -> None:
-        try:
-            async with _WSSession(app) as session:
-                await session.send({"type": "hello", "protocol": 1, "device_id": "matrix-gw", "token": "gw-tok",
-                                    "client_kind": "satellite", "room": room, "capabilities": DECLARED})
-                assert "stays_home" in (await session.recv())["features"]
-                await session.send({"type": "speaker.identify", "account": account, "score": None, "method": "account"})
-                assert (await session.recv())["state"] == "identified"
-                cfg.brain.questions.control(("matrix-gw", room), account, "start", solo=True, direct=True)
-                await session.send({"type": "turn.start", "turn_id": "silence", "input": "game_timeout",
-                                    "speaker": {"account": account}})
-                said = [f for f in await session.until("reply.done") if isinstance(f, dict) and f.get("type") == "reply.text"]
-                assert [f.get("stays_home") is True for f in said] == [not hosted], said
-        finally:
-            await cfg.brain.shutdown()
-
-    try:
-        asyncio.run(case())
-    finally:
-        llm.stop()
-        ha.stop()
-
-
-def test_only_a_client_with_a_hosted_voice_is_told_that_the_core_marks(tmp_path: Path) -> None:
-    room = "!GAME_ROOM:example.org"
-    llm, ha = _StubLLM(), _StubHA()
-    app, cfg, _, _ = _make_endpoint(tmp_path, llm, ha, work_room=room)
-
-    async def case() -> None:
-        for kind, told in ((_GatewaySession, True), (_GatewaySession, False)):
-            async with kind(app) as s:
-                await s.send({"type": "hello", "protocol": 1, "device_id": "matrix-gw", "token": "gw-tok",
-                              "client_kind": "satellite", "room": room, **({"capabilities": DECLARED} if told else {"capabilities": {}})})
-                hello = await s.recv()
-                assert ("stays_home" in hello["features"]) is told, hello
-        await cfg.brain.shutdown()
-
-    try:
-        asyncio.run(case())
-    finally:
-        llm.stop()
-        ha.stop()

@@ -293,6 +293,8 @@ class _BrainAnnounceHost:
 class _AssistantAdapter:
     """Minimal ``assistant`` surface expected by ``onmysayso_tools.tools``."""
 
+    later_kept: TurnKept | None = None  # a program that went on: what its own timers note
+
     def __init__(
         self,
         timers: DeviceTimers,
@@ -3846,6 +3848,7 @@ class HouseholdBrain:
             mark_satellite=turn_satellite,
             mark_may_leave_house=turn_may_leave_house,
         )
+        turn_kept.read_private = lambda: assistant.core_private_reply
         assistant.seconds_left = lambda: turn_ends - time.monotonic()
         if turn_programs is not None and self._background is not None:
             turn_programs.may_stop = functools.partial(self._background.of, timer_owner, state.session_id)
@@ -3853,7 +3856,8 @@ class HouseholdBrain:
             def assistant_later() -> _AssistantAdapter:
                 """The tools without what belongs to this turn. Its timers are set at once: no turn is left to publish them."""
                 out = copy.copy(assistant)
-                kept = TurnKept(stays_home=turn_kept.stays_home or assistant.core_private_reply, heard=turn_kept.heard)
+                out.later_kept = kept = TurnKept(stays_home=turn_kept.stays_home, heard=turn_kept.heard,
+                                                  read_private=lambda: bool(out.core_private_reply or assistant.core_private_reply))
                 out.timers = DeviceTimers(self.timers, device.device_id, timer_owner, quiet=timer_quiet, tz_name=place.timezone, kept=kept)
                 if out.announce_host is not None:
                     out.announce_host = replace(out.announce_host, _stays_home=lambda: not_for_hosted() or later_stays_home(out))
@@ -3879,7 +3883,7 @@ class HouseholdBrain:
 
             def later_stays_home(tools: Any) -> bool:
                 """The turn's own reasons, and what was read since: a private record, or words left to stay home."""
-                return stays_home() or bool(tools.core_private_reply or getattr(tools.timers, "read_kept", False))
+                return stays_home() or bool(tools.core_private_reply or (getattr(tools, "later_kept", None) or turn_kept).heard)
 
             turn_programs.goes_on = GoesOn(self._background, owner=timer_owner, session=state.session_id, device=device.device_id,
                                            stays_home=later_stays_home,

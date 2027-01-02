@@ -1302,6 +1302,7 @@ class TurnKept:
 
     stays_home: bool = False
     heard: bool = False
+    read_private: Callable[[], bool] = lambda: False  # a private record read since: what is set after may be worded from it
 
 
 class DeviceTimers:
@@ -1394,7 +1395,7 @@ class DeviceTimers:
 
     @property
     def stays_home(self) -> bool:
-        return self._turn_kept.stays_home
+        return bool(self._turn_kept.stays_home or self._turn_kept.read_private())
 
     @stays_home.setter
     def stays_home(self, value: bool) -> None:

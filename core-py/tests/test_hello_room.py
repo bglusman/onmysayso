@@ -16,6 +16,7 @@ from typing import Any
 from urllib.parse import urlsplit
 
 import pytest
+from onmysayso_protocol import messages as m
 from web_client.server import Config, create_app
 
 HERE = Path(__file__).resolve().parent
@@ -414,6 +415,61 @@ def test_gateway_game_timeout_scores_silence_and_non_gateway_is_denied(tmp_path:
                 assert (await session.recv())["code"] == "bad_message"
         finally:
             await cfg.brain.shutdown()
+
+    try:
+        asyncio.run(case())
+    finally:
+        llm.stop()
+        ha.stop()
+
+
+# ------------------------------------------------------------------ what a client with a hosted voice is sent
+
+HOSTED_VOICE = {m.SPEECH: [m.HOSTED_SPEECH]}
+
+@pytest.mark.parametrize("hosted", [True, False])
+def test_the_line_after_a_silence_in_a_game_is_marked_when_it_is_to_stay_home(tmp_path: Path, hosted: bool) -> None:
+    room, account = "!GAME_ROOM:example.org", "@alice:example.org"
+    llm, ha = _StubLLM(), _StubHA()
+    app, cfg, _, _ = _make_endpoint(tmp_path, llm, ha, work_room=room)
+    cfg.brain._hosted_voice = lambda **_: hosted
+
+    async def case() -> None:
+        try:
+            async with _WSSession(app) as session:
+                await session.send({"type": "hello", "protocol": 1, "device_id": "matrix-gw", "token": "gw-tok",
+                                    "client_kind": "satellite", "room": room, "capabilities": HOSTED_VOICE})
+                assert "stays_home" in (await session.recv())["features"]
+                await session.send({"type": "speaker.identify", "account": account, "score": None, "method": "account"})
+                assert (await session.recv())["state"] == "identified"
+                cfg.brain.questions.control(("matrix-gw", room), account, "start", solo=True, direct=True)
+                await session.send({"type": "turn.start", "turn_id": "silence", "input": "game_timeout",
+                                    "speaker": {"account": account}})
+                said = [f for f in await session.until("reply.done") if isinstance(f, dict) and f.get("type") == "reply.text"]
+                assert [f.get("stays_home") is True for f in said] == [not hosted], said
+        finally:
+            await cfg.brain.shutdown()
+
+    try:
+        asyncio.run(case())
+    finally:
+        llm.stop()
+        ha.stop()
+
+
+def test_only_a_client_with_a_hosted_voice_is_told_that_the_core_marks(tmp_path: Path) -> None:
+    room = "!GAME_ROOM:example.org"
+    llm, ha = _StubLLM(), _StubHA()
+    app, cfg, _, _ = _make_endpoint(tmp_path, llm, ha, work_room=room)
+
+    async def case() -> None:
+        for told in (True, False):
+            async with _WSSession(app) as s:
+                await s.send({"type": "hello", "protocol": 1, "device_id": "matrix-gw", "token": "gw-tok",
+                              "client_kind": "satellite", "room": room, **({"capabilities": HOSTED_VOICE} if told else {"capabilities": {}})})
+                hello = await s.recv()
+                assert ("stays_home" in hello["features"]) is told, hello
+        await cfg.brain.shutdown()
 
     try:
         asyncio.run(case())
