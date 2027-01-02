@@ -21,6 +21,7 @@ from typing import TYPE_CHECKING, Any, assert_never
 
 from onmysayso_programs.schema import PROGRAM_TOOL, program_schema
 from onmysayso_programs.types import ProgramLimits
+from onmysayso_protocol import messages as m
 from onmysayso_tools.home import FORECAST_TOOL, HOME_CONTROL_TOOLS, HOME_TOOL, NO_HOME_REPLY, HomeTool
 from onmysayso_tools.media import MEDIA_TOOL, BookOffer, MediaTool
 from onmysayso_tools.media import changes as media_changes
@@ -848,3 +849,14 @@ def select_turn_models(
         prompt_is_hosted=outcome.prompt_is_hosted,
         private_warning=private_warning,
     )
+
+
+def carried_confirm_assumed(decision: TurnDecision, voice: m.SpeakerVoice | None) -> bool:
+    """True when a turn's voice must not answer yes to an open confirmation under ``carried_yes`` policy."""
+    from household.decisions import CarriedYesFacts, decide, unwrap_decision
+
+    if not m.voice_is_assumed(voice) or voice is None:
+        return False
+    facts = CarriedYesFacts(how=voice.how, alike=voice.alike is True, kind="confirm")
+    res = decision.dispatcher.decide("carried_yes", facts) if decision.dispatcher is not None else decide("carried_yes", facts)
+    return not unwrap_decision(res).allow

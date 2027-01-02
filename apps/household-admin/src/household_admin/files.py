@@ -215,7 +215,9 @@ def _set_line(lines: list[str], section: str, key: str, value: Any) -> None:
         if value is not None:
             lines += ["", f"[{section}]", f"{_toml_key(key)} = {_toml_value(value)}"]
         return
-    end = next((i for i in range(start + 1, len(lines)) if re.match(r"\s*\[\[?[A-Za-z_\"]", lines[i])), len(lines))
+    # a line of a list that goes over several lines can look like the head of the next section: then what is before it is not whole
+    end = next((i for i in range(start + 1, len(lines)) if re.match(r"\s*\[\[?[A-Za-z_\"]", lines[i])
+                and _parses("\n".join(lines[start:i]))), len(lines))
     entry = re.compile(rf"\s*{re.escape(_toml_key(key))}\s*=")
     at = next((i for i in range(start + 1, end) if entry.match(lines[i])), None)
     if at is None:

@@ -204,6 +204,39 @@ def test_the_settings_reach_the_picker(tmp_path, monkeypatch):
     assert (picker._joined.threshold, picker._joined.margin) == (0.8, 0.3)
 
 
+def test_people_who_sound_alike_are_named_in_the_settings_and_reach_the_picker(tmp_path, monkeypatch):
+    monkeypatch.setattr(people, "load_embedder", lambda model: lambda x: x)
+    store = ProfileStore()
+    store.enroll("alex", Role.ADULT, [np.array([1.0, 0.0])])
+    store.enroll("kid", Role.ADULT, [np.array([0.0, 1.0])])
+    store.save(tmp_path / "v.npz")
+
+    def at(**more):
+        return config(people=PEOPLE["people"] | {"profiles": str(tmp_path / "v.npz"), **more})
+
+    assert at().people.sounds_alike == () and people.load_picker(at().people)._picker._sounds_alike == ()
+    named = at(sounds_alike=[["alex", "kid"]])
+    assert people.load_picker(named.people)._picker._sounds_alike == ({"alex", "kid"},)
+    assert "Known to sound alike: alex and kid." in named.who_line() and "sound alike" not in at().who_line()
+
+
+@pytest.mark.parametrize("wrong", ["alex", ["alex", "kid"], [["alex"]], [["alex", "alex"]], [["alex", "nobody"]], [["alex", 3]], [[["alex"], "kid"]]])
+def test_a_mistake_in_who_sounds_alike_is_said(wrong):
+    with pytest.raises(ConfigError, match="sounds_alike must be a list of groups"):
+        config(people=PEOPLE["people"] | {"sounds_alike": wrong})
+
+
+@pytest.mark.parametrize("theirs", [ALEX, KID])
+def test_who_sounds_alike_is_refused_when_unknown_voices_count_as_somebody(theirs):
+    """Else a turn of one that is not clear would be on the other's account, or a third one's, with their history."""
+    shared = PEOPLE["people"] | {"unknown": theirs, "accounts": {"alex": ALEX, "kid": KID, "sam": "kitchen-sam"}}
+    assert config(people=shared).people.unknown == theirs  # allowed by itself, and with an empty list
+    assert config(people=shared | {"sounds_alike": []}).people.sounds_alike == ()
+    who = "alex" if theirs == ALEX else "kid"
+    with pytest.raises(ConfigError, match=f"sounds_alike needs an unknown account that is nobody's: '{theirs}' is also the account of {who}"):
+        config(people=shared | {"sounds_alike": [["alex", "sam"]]})
+
+
 async def test_a_session_tells_enrolled_voices_apart_by_itself(tmp_path, monkeypatch):
     monkeypatch.setattr(people, "load_embedder", lambda model: lambda x: np.array([1.0, 0.0] if np.abs(x).max() > 0.3 else [0.0, 1.0]))
     store = ProfileStore()
