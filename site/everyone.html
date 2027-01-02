@@ -3,13 +3,13 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
-<meta name="description" content="Accessibility for people who stutter, use a speech device or have an accent: what works in On My Say-So today, what does not, and what comes first.">
-<title>Accessibility: On My Say-So</title>
+<meta name="description" content="Accessibility for people who stutter, use a speech device or have an accent: what works in On My Say-So today, what doesn't, and what comes first.">
+<title>Accessibility: when voice assistants fail you</title>
 <link rel="canonical" href="https://onmysayso.org/everyone.html">
 <meta property="og:type" content="website">
 <meta property="og:site_name" content="On My Say-So">
-<meta property="og:title" content="Accessibility: On My Say-So">
-<meta property="og:description" content="Accessibility for people who stutter, use a speech device or have an accent: what works in On My Say-So today, what does not, and what comes first.">
+<meta property="og:title" content="Accessibility: when voice assistants fail you">
+<meta property="og:description" content="Accessibility for people who stutter, use a speech device or have an accent: what works in On My Say-So today, what doesn't, and what comes first.">
 <meta property="og:url" content="https://onmysayso.org/everyone.html">
 <link rel="stylesheet" href="style.css">
 </head>
@@ -18,33 +18,33 @@
 <header class="head hush"><div class="wrap">
     <nav aria-label="Main">
       <a class="mark big" href="index.html">On My <span>Say-So</span></a>
-      <div class="links"><a href="skills.html">What it does</a><a href="rules.html">Who may do what</a><a href="privacy.html">What leaves the house</a><a href="setup.html">What you need</a><a href="admin.html">In a browser</a><a href="build.html">Teach it</a><a href="everyone.html" aria-current="page">Accessibility</a><a href="https://github.com/bglusman/onmysayso">GitHub</a></div>
+      <div class="links"><a href="skills.html">What it does</a><a href="rules.html">Who may do what</a><a href="privacy.html">What leaves the house</a><a href="setup.html">What you need</a><a href="admin.html">In a browser</a><a href="build.html">Teach it</a><a href="everyone.html" aria-current="page">When it fails you</a><a href="https://github.com/bglusman/onmysayso">GitHub</a></div>
     </nav>
-    <h1 class="big">Accessibility: if voice assistants often fail you</h1>
-    <p class="lead">Maybe an assistant cuts you off when you pause, stumbles on your accent or a stutter, or ignores the voice of your speech device. Ours does some of that too.</p>
+    <h1 class="big">Accessibility: when voice assistants fail you</h1>
+    <p class="lead">Maybe an assistant cuts you off when you pause, stumbles on your accent or a stutter, or ignores the voice your speech device produces. We haven't solved this. Ours still does some of it.</p>
     <p class="status">Early. A beta, in daily use in one home. <a href="https://github.com/bglusman/onmysayso">The code is on GitHub</a>.</p>
 </div></header>
 <main id="main">
 <section class="part wrap" id="today">
 <h2 class="h big">What works today</h2>
-<p class="lead">These may help, depending on how you speak. We are still learning where they fall short. Please try them, and tell us what you find.</p>
+<p class="lead">These may help, depending on how you speak. No one who stutters, uses a speech device, or has an accent these systems mishandle has tested them for us yet, so we can't tell you how well they'll work for you. Please try them and tell us what you find.</p>
 <div class="rows">
-<div class="row"><h3 class="big">A button</h3><div><p>On the small speaker. You need no wake word. On a Mac there is no button yet.</p></div></div>
-<div class="row"><h3 class="big">Typing</h3><div><p>You can type to it in a private Matrix chat, with most of the same skills and your own rights. It takes some setup, and the chat is not encrypted.</p><p>There is also a simple text page in the browser. It is early and hard to set up.</p></div></div>
-<div class="row"><h3 class="big">Typing that is spoken</h3><div><p>Type “tell the kitchen dinner is ready”, and the kitchen hears it. Tested by machine. We have not heard it from a real speaker yet.</p></div></div>
-<div class="row"><h3 class="big">Speech stays at home</h3><div><p>Your speech can be turned into text on your own computers.</p></div></div>
-<div class="row"><h3 class="big">Some repeated sounds</h3><div><p>“Wake me at s-s-seven” sets an alarm for seven. That holds for alarms, reminders and announcements.</p></div></div>
+<div class="row"><h3 class="big">A button instead of a wake word</h3><div><p>It's on the small speaker: press it and talk. There's no button on a Mac yet.</p></div></div>
+<div class="row"><h3 class="big">Type instead of speaking</h3><div><p>You can type to it in a private Matrix chat, with most of the same skills and your own rights. That takes some setup, and the chat isn't encrypted.</p><p>There's also a simple text page in the browser. It's early, and hard to set up.</p></div></div>
+<div class="row"><h3 class="big">Type, and it speaks for you</h3><div><p>Type “tell the kitchen dinner is ready”, and the kitchen hears it. That's tested by machine. We haven't heard it from a real speaker yet.</p></div></div>
+<div class="row"><h3 class="big">Your speech can stay at home</h3><div><p>Your own computers can turn it into text.</p></div></div>
+<div class="row"><h3 class="big">Some repeated sounds are understood</h3><div><p>Alarms, reminders and announcements can read them. “Wake me at s-s-seven” sets an alarm for seven, and “s-s-stop” ends an alarm that's ringing.</p><p>This depends on your speech being written down that way. We've tested it with written words.</p></div></div>
 </div>
-<p class="code"><b>In the code:</b> <a href="https://github.com/bglusman/onmysayso/blob/main/apps/esphome-satellite/README.md">the button</a>, <a href="https://github.com/bglusman/onmysayso/blob/main/docs/matrix-voice-operations.md">typing over Matrix</a>, <a href="https://github.com/bglusman/onmysayso/blob/main/apps/web-client/README.md">the text page</a>, <a href="https://github.com/bglusman/onmysayso/blob/main/libs/onmysayso-tools/src/onmysayso_tools/announce_skill.py">announcements</a>.</p>
+<p class="code"><b>In the code:</b> <a href="https://github.com/bglusman/onmysayso/blob/main/apps/esphome-satellite/README.md">the button's setup docs</a>, <a href="https://github.com/bglusman/onmysayso/blob/main/docs/matrix-voice-operations.md">how to type over Matrix</a>, <a href="https://github.com/bglusman/onmysayso/blob/main/apps/web-client/README.md">the web text page's setup docs</a>, <a href="https://github.com/bglusman/onmysayso/blob/main/libs/onmysayso-tools/src/onmysayso_tools/announce_skill.py">the code for announcements</a>.</p>
 </section>
 <section class="part wrap" id="not-yet">
-<h2 class="h big">What does not work yet</h2>
+<h2 class="h big">What doesn't work yet</h2>
 <div class="rows">
-<div class="row"><h3 class="big">It does not wait long</h3><div><p>Out of the box it waits only 0.6 seconds when you pause, a little longer after a sentence that trails off. That hits people who stutter, people who use AAC, and many others. You can set up to 3 seconds for a room. That is tested by machine, and where it tells voices apart the longer wait helps less.</p></div></div>
-<div class="row"><h3 class="big">Repeated or stretched words</h3><div><p>Some are understood and some are not, depending on what you are asking for. We would like to hear which ones trip it up.</p></div></div>
-<div class="row"><h3 class="big">A voice it does not recognize</h3><div><p>It may do less for you. It will not make an announcement, for example.</p></div></div>
-<div class="row"><h3 class="big">The speed of its voice</h3><div><p>You cannot slow it down.</p></div></div>
-<div class="row"><h3 class="big">Results for you</h3><div><p>We have none for different ways of speaking. So we cannot tell you how well it will understand you.</p></div></div>
+<div class="row"><h3 class="big">It doesn't wait long when you pause</h3><div><p>Out of the box it waits only 0.6 seconds, or a little longer after a sentence that trails off. That's hard on people who stutter, people who use a speech device (AAC), and plenty of others.</p><p>You can set up to 3 seconds for a room. That's tested by machine. Where it tells voices apart, the longer wait helps less.</p></div></div>
+<div class="row"><h3 class="big">Repeated or stretched words can go wrong</h3><div><p>Outside alarms, reminders and announcements, don't count on them. “S-s-stop” doesn't yet work as “stop” for music or for a reply. We'd like to hear which ones trip it up.</p></div></div>
+<div class="row"><h3 class="big">If it doesn't know your voice</h3><div><p>It may do less for you. It won't make an announcement, for example.</p></div></div>
+<div class="row"><h3 class="big">You can't slow its voice down</h3><div><p>Not yet.</p></div></div>
+<div class="row"><h3 class="big">How well it understands you</h3><div><p>We don't know. We haven't measured it for different ways of speaking.</p></div></div>
 </div>
 
 </section>
@@ -52,22 +52,22 @@
 <h2 class="h big">What we want to do first</h2>
 <p class="lead">None of this is built yet.</p>
 <div class="rows">
-<div class="row"><h3 class="big">Give you more time</h3><div><p>A setting for a person, not only for a room. <a href="https://github.com/bglusman/onmysayso/issues/18">The plan for more time</a>.</p></div></div>
-<div class="row"><h3 class="big">Understand repeated words</h3><div><p>Everywhere, and ask when a number is not clear. <a href="https://github.com/bglusman/onmysayso/issues/19">The plan for repeated words</a>.</p></div></div>
-<div class="row"><h3 class="big">Make typing an equal way in</h3><div><p>A chat page that is easy to open. <a href="https://github.com/bglusman/onmysayso/issues/20">The plan for typing</a>.</p></div></div>
+<div class="row"><h3 class="big">More time when you pause</h3><div><p>A setting that follows a person, not only a room. <a href="https://github.com/bglusman/onmysayso/issues/18">The plan for more time</a>.</p></div></div>
+<div class="row"><h3 class="big">Repeated words understood everywhere</h3><div><p>And when a number isn't clear, it should ask. <a href="https://github.com/bglusman/onmysayso/issues/19">The plan for repeated words</a>.</p></div></div>
+<div class="row"><h3 class="big">Make typing as good as speaking</h3><div><p>A chat page that's easy to open. <a href="https://github.com/bglusman/onmysayso/issues/20">The plan for typing instead of speaking</a>.</p></div></div>
 </div>
-<p class="note">Further plans: <a href="https://github.com/bglusman/onmysayso/issues/22">other ways to wake it</a>, <a href="https://github.com/bglusman/onmysayso/issues/23">voices of devices</a>, <a href="https://github.com/bglusman/onmysayso/issues/24">another way to say who you are</a>, <a href="https://github.com/bglusman/onmysayso/issues/27">answers to read and to slow down</a>, <a href="https://github.com/bglusman/onmysayso/issues/28">accents and dialects</a>, <a href="https://github.com/bglusman/onmysayso/issues/21">a test for each way of speaking</a>.</p>
+<p class="note">Further plans: <a href="https://github.com/bglusman/onmysayso/issues/22">other ways to wake the assistant</a>, <a href="https://github.com/bglusman/onmysayso/issues/23">accepting speech-device voices</a>, <a href="https://github.com/bglusman/onmysayso/issues/24">voice recognition that doesn't lock people out</a>, <a href="https://github.com/bglusman/onmysayso/issues/27">answers you can read, slow down and repeat</a>, <a href="https://github.com/bglusman/onmysayso/issues/28">understanding accents and dialects</a>, <a href="https://github.com/bglusman/onmysayso/issues/21">tests for different ways of speaking</a>.</p>
 </section>
 <section class="part wrap" id="tell">
 <h2 class="h big">Tell us what failed</h2>
-<p class="lead">One line is enough: “it cut me off”, “it did not hear me”, “it did the wrong thing”. Please send no recording and no diagnosis.</p>
+<p class="lead">One line is enough: “it cut me off”, “it didn't hear me”, “it did the wrong thing”. You don't need to send a recording, and you don't need to tell us anything about yourself.</p>
 <div class="rows">
-<div class="row"><h3 class="big">Where to send it</h3><div><p><a href="https://github.com/bglusman/onmysayso/issues">Open an issue on GitHub</a>. You need an account there, and everybody can read what you write.</p><p>Or write to hello@onmysayso.org. It is not anonymous: we see your address. We publish nothing from it without your permission, and we keep it with no date on which it is deleted.</p></div></div>
-<div class="row"><h3 class="big">What helps</h3><div><p>What you said or typed, what happened, what you expected, and which device you used. Only what you are happy to share.</p></div></div>
-<div class="row"><h3 class="big">A security hole</h3><div><p>Do not put it, or anything that could harm a household, in a public issue. <a href="https://github.com/bglusman/onmysayso/blob/main/SECURITY.md#reporting-a-problem">Report it privately</a>.</p></div></div>
+<div class="row"><h3 class="big">Where to send a report</h3><div><p><a href="https://github.com/bglusman/onmysayso/issues">Open an issue on GitHub</a>. You need an account there, and everybody can read what you write.</p><p>Or write to hello@onmysayso.org. It isn't anonymous: we see your address. We publish nothing from it without your permission, and we keep it with no date on which it's deleted.</p></div></div>
+<div class="row"><h3 class="big">What helps in a report</h3><div><p>What you said or typed, what happened, what you expected, and which device you used. Only share what you're happy to.</p></div></div>
+<div class="row"><h3 class="big">Reporting a security hole</h3><div><p>Don't put it, or anything that could harm a household, in a public issue. <a href="https://github.com/bglusman/onmysayso/blob/main/SECURITY.md#reporting-a-problem">How to report it privately</a>.</p></div></div>
 </div>
-<p class="note">We plan to release a tool that makes reporting easier. <a href="index.html#report">What open source means here</a>.</p>
-<p class="note">Better still, help us decide what comes first. <a href="https://github.com/bglusman/onmysayso/issues/30">We want to test together with the people concerned</a>. That is not set up yet.</p>
+<p class="note">If you installed it, a command can write the report for you to read and send; it sends nothing itself. <a href="index.html#report">How to tell us</a>.</p>
+<p class="note">Better still, help us decide what comes first. We want to test with people who stutter, use a speech device, or have an accent these systems mishandle, and that isn't set up yet. <a href="https://github.com/bglusman/onmysayso/issues/30">The plan for testing together</a>.</p>
 </section>
 <div class="end"></div>
 </main>
