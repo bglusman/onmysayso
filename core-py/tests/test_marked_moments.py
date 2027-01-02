@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import argparse
 import asyncio
 import hashlib
 import json
@@ -1028,3 +1029,30 @@ def test_private_read_aloud_refusing_zone_and_smoke_device_blocked(tmp_path: Pat
     asyncio.run(go())
     assert _saved_moments(tmp_path / "smoke") == []
     assert _saved_moments(tmp_path / "zone") == []
+
+
+# ------------------------------------------------------------------ what a problem report may take from a moment
+
+@pytest.mark.parametrize(("account", "goes"), [(ADULT_ACCT, True), (TEEN_ACCT, False)])
+def test_a_problem_report_takes_only_an_adults_words(tmp_path: Path, account: str, goes: bool) -> None:
+    from onmysayso_infra import problem_report
+    from onmysayso_infra.ssh_transport import RunResult
+
+    async def go() -> None:
+        brain, _, _ = _wire_brain(tmp_path)
+        dev, conn = await _connect_and_identify(brain, "sat-kitchen", accounts=(ADULT_ACCT, TEEN_ACCT))
+        await _say(brain, dev, conn, "t1", "how do I ask my crush out", acct=account)
+        assert await _say(brain, dev, conn, "t2", "that was wrong", acct=account) == NOTED_REPLY
+        await brain.shutdown()
+
+    asyncio.run(go())
+    (tmp_path / "household.json").write_text(json.dumps({"state_dir": str(tmp_path / "state")}))
+    parser = argparse.ArgumentParser()
+    problem_report.add_parser(parser.add_subparsers())
+    args = parser.parse_args(["report", "--no-journal", "--level", "household-words", "--moment", "last",
+                              "--include-spoken-words", "--household", str(tmp_path / "household.json"),
+                              "--site", str(tmp_path / "no-site.toml")])
+    text = problem_report.build(args, root=CORE_DIR.parent, runner=lambda argv, timeout: RunResult(1, ""))
+    assert ("how do I ask my crush out" in text) is goes
+    assert ("chosen moment: withheld" in text) is not goes
+    assert ("room_speaker" in text) is goes
