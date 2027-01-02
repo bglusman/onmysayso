@@ -103,7 +103,7 @@ commit = "${commit}"
 [[install]]
 id = "venv"
 kind = "run"
-argv = [["rm", "-rf", "--", "${venv_dir}"], ["env", "UV_PROJECT_ENVIRONMENT=${venv_dir}", "UV_PYTHON_INSTALL_DIR=${tools_dir}/python", "${tools_dir}/bin/uv", "sync", "--project", "${app_dir}", "--frozen", "--no-default-groups", "--package", "household-admin"], ["sh", "-c", "printf '%s\\n' \"$1\" > \"$2\"", "sh", "${commit}", "${venv_dir}/.synced-commit"]]
+argv = [["rm", "-rf", "--", "${venv_dir}"], ["env", "UV_PROJECT_ENVIRONMENT=${venv_dir}", "UV_PYTHON_INSTALL_DIR=${tools_dir}/python", "RUSTUP_HOME=${tools_dir}/rustup", "CARGO_HOME=${tools_dir}/cargo", "CARGO_TARGET_DIR=${tools_dir}/cargo-target", "PATH=${tools_dir}/cargo/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin", "${tools_dir}/bin/uv", "sync", "--project", "${app_dir}", "--frozen", "--no-default-groups", "--package", "household-admin"], ["sh", "-c", "printf '%s\\n' \"$1\" > \"$2\"", "sh", "${commit}", "${venv_dir}/.synced-commit"]]
 check = ["sh", "-c", "test -x \"$1\" && [ \"$(cat \"$2\" 2>/dev/null)\" = \"$3\" ]", "sh", "${venv_dir}/bin/household-admin", "${venv_dir}/.synced-commit", "${commit}"]
 undo = ["rm", "-rf", "--", "${venv_dir}"]
 creates = ["${venv_dir}"]

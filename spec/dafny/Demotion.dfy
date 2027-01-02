@@ -49,6 +49,7 @@ module Demotion {
     | Identify(score: OptNat)
     | Turn(score: OptNat, mixed: bool)
     | Check(turn: nat, score: OptNat, mixed: bool)
+    | Regrant // the account's grant changed: what was heard under the old one counts no longer, the state stays
 
   function EmptySlot(): Slot {
     Slot(None, [], 1)
@@ -146,6 +147,7 @@ module Demotion {
       else
         var newHist := ReplaceTurn(s.hist, turn, OutcomeOf(c, score, mixed));
         Evaluate(c, newHist, s.nextTurn, HardTrip(c, score, mixed))
+    case Regrant => Slot(s.state, [], s.nextTurn)
   }
 
   function Run(c: Config, s: Slot, es: seq<Ev>): Slot
@@ -211,6 +213,7 @@ module Demotion {
       }
     case Turn(_, _) =>
     case Check(_, _, _) =>
+    case Regrant => EmptyHistNotConsecutiveBad(s.nextTurn, c.after);
   }
 
   lemma SlotInv_Run(c: Config, s: Slot, es: seq<Ev>)
@@ -445,6 +448,7 @@ module Demotion {
     var s' := Apply(c, s, e);
     match e
     case Identify(_) =>
+    case Regrant =>
     case Turn(score, mixed) =>
       if !HardTrip(c, score, mixed) {
         ConsecutiveBad_CountBad(s'.hist, s'.nextTurn, c.after);
@@ -494,6 +498,7 @@ module Demotion {
     case Identify(_) => true
     case Turn(score, mixed) => mixed || score.NoNat? || score.v >= c.demoteBelow
     case Check(_, score, mixed) => mixed || score.NoNat? || score.v >= c.demoteBelow
+    case Regrant => true
   }
 
   lemma SafeStepPreservesIdentified(c: Config, s: Slot, e: Ev)
@@ -507,6 +512,7 @@ module Demotion {
     SlotInv_Preserved(c, s, e);
     match e
     case Identify(_) =>
+    case Regrant =>
     case Turn(score, mixed) =>
       var out := OutcomeOf(c, score, mixed);
       assert out != Bad;
@@ -942,6 +948,7 @@ module Demotion {
 
   function EvToJson(e: Ev): string {
     match e
+    case Regrant => J.Obj([J.Field("ev", J.Quote("regrant"))])
     case Identify(score) =>
       J.Obj([
         J.Field("ev", J.Quote("identify")),
@@ -1221,6 +1228,16 @@ module Demotion {
     var vBnd := BndDemote(0) + BndHard(0) + BndIdentify(0);
     var vRand := RandVectors(RandConfigs(), 200, 0, 424242);
 
-    vExh2 + vExh3 + vId200 + vNone + vEdge + vOrd + vBnd + vRand
+    // A changed grant: a streak does not carry over it, an older turn can no longer demote, and the state stays.
+    var regrantSeqs: seq<seq<Ev>> := [
+      [Identify(NoNat), Turn(SomeNat(100), false), Regrant, Turn(SomeNat(100), false)],
+      [Identify(NoNat), Turn(SomeNat(100), false), Regrant, Turn(SomeNat(100), false), Turn(SomeNat(100), false)],
+      [Identify(NoNat), Turn(SomeNat(900), false), Regrant, Check(1, SomeNat(40), false)],
+      [Identify(NoNat), Turn(SomeNat(40), false), Regrant, Turn(SomeNat(900), false)],
+      [Regrant, Turn(SomeNat(100), false), Identify(NoNat), Turn(SomeNat(100), false)]
+    ];
+    var vRegrant := VectorsOverConfigs("regrant-c", cs, 0, regrantSeqs);
+
+    vExh2 + vExh3 + vId200 + vNone + vEdge + vOrd + vBnd + vRand + vRegrant
   }
 }

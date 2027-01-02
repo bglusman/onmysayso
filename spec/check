@@ -34,3 +34,5 @@ echo "== dafny verify (dafny $have, z3 $z3v, $z3src)"
 dafny verify --cores 4 --verification-time-limit 120 --verify-included-files spec/dafny/Main.dfy
 echo "== vectors match the model"
 spec/dafny/generate.sh --check
+echo "== the compiled rules match the model"
+libs/onmysayso-policy/generate.sh --check

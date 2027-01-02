@@ -7,6 +7,7 @@ include "Glue.dfy"
 include "Reauth.dfy"
 include "ReauthVectors.dfy"
 include "PolicyDelegation.dfy"
+include "Boundary.dfy"
 module VectorMain {
   import RV = ReauthVectors
   import PV = PolicyVectors

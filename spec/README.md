@@ -43,6 +43,26 @@ steps, never weakened. The per-assertion time limit is 120 s.
 Change the model in the same pull request: edit `spec/dafny`, run `spec/dafny/generate.sh`, and say in the description which
 property changed and which row of `docs/DECISIONS.md` it follows, if one changed. A new tool fails `spec_adapter.py` until it has a row in `Policy.dfy`.
 
+## The compiled rules the core runs
+
+The core does not keep its own copy of these rules. `libs/onmysayso-policy/generate.sh` translates the model
+(`Compiled.dfy`) to Rust, the output is committed in `libs/onmysayso-policy/generated/`, and a thin Rust and PyO3 layer
+makes it the Python module `onmysayso_policy`. `spec/check` fails when the committed output is not what the model gives.
+
+`dafny translate` leaves out `requires` clauses and `ghost` predicates: they are duties of a verified caller. Code outside
+Dafny therefore enters through `Boundary.dfy`, whose functions have no preconditions and refuse what they cannot judge.
+
+| Asked of the compiled model | Still written in Python |
+|---|---|
+| What a device or gateway turn may do; what an attested account is granted | Reason strings; `others_listening`; a playing source with nobody recognized; memory for a child |
+| Which built-in tool is offered and may run; whether a hosted model may see a turn | Skills, MCP tools, what text from outside closes, `ask_first` and the other named decisions, delegation between policy scripts |
+| A speaker slot's identification and demotion; whether evidence brings a demoted account back | Voice-introduced newcomers; the generation ledger |
+| Which zone a turn goes to; who may read a zone | Which rules a turn hits (phrases, time windows); writes and retention |
+| - | The sandbox budget (`SandboxBudget.dfy`), the voice-to-access rules of `onmysayso-voice` and the room policy |
+
+A score is a float where it is measured and an integer in the model. The rules only compare it with thresholds, so the
+library maps it in a way that keeps every such comparison (`rust/scale.rs`).
+
 ## What is proved
 
 Proved about the model, for every input, not only the vectors. Each property has at least one `Witness_*` lemma: a concrete

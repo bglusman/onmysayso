@@ -23,6 +23,7 @@ members = [
     "onmysayso-infra",
     "onmysayso-lua",
     "onmysayso-memory",
+    "onmysayso-policy",
     "onmysayso-programs",
     "onmysayso-protocol",
     "onmysayso-providers",
@@ -2003,6 +2004,9 @@ dev = [{ name = "pytest", specifier = ">=8" }]
 name = "onmysayso-memory"
 version = "0.0.0"
 source = { editable = "libs/onmysayso-memory" }
+dependencies = [
+    { name = "onmysayso-policy" },
+]
 
 [package.optional-dependencies]
 azure = [
@@ -2023,8 +2027,24 @@ requires-dist = [
     { name = "azure-identity", marker = "extra == 'azure'", specifier = ">=1.15" },
     { name = "azure-storage-blob", marker = "extra == 'azure'", specifier = ">=12.19" },
     { name = "cryptography", marker = "extra == 'crypto'", specifier = ">=50" },
+    { name = "onmysayso-policy", editable = "libs/onmysayso-policy" },
 ]
 provides-extras = ["azure", "crypto"]
+
+[package.metadata.requires-dev]
+dev = [{ name = "pytest", specifier = ">=8" }]
+
+[[package]]
+name = "onmysayso-policy"
+version = "0.1.0"
+source = { editable = "libs/onmysayso-policy" }
+
+[package.dev-dependencies]
+dev = [
+    { name = "pytest" },
+]
+
+[package.metadata]
 
 [package.metadata.requires-dev]
 dev = [{ name = "pytest", specifier = ">=8" }]

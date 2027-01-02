@@ -255,6 +255,32 @@ jobs:
           echo "DOTNET_SYSTEM_GLOBALIZATION_INVARIANT=1" >> "$GITHUB_ENV"
       - run: ./scripts/check --part rest
 
+  # The permission rules are compiled on the machine that runs them: build and test them on each kind we support.
+  policy:
+    name: permission rules (${{ matrix.os }})
+    needs: [scope]
+    if: needs.scope.outputs.site_only != 'true'
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, ubuntu-24.04-arm, macos-15]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: ${{ env.UV_VERSION }}
+          python-version: ${{ env.PYTHON_VERSION }}
+          enable-cache: false
+      # rustup takes the compiler version from rust-toolchain.toml.
+      - run: cargo test --release --locked
+        working-directory: libs/onmysayso-policy
+      - run: uv sync --locked --package onmysayso-policy
+      - run: uv run --no-sync python -c "import onmysayso_policy as p; assert p.parse_profile('Adult') == 'adult'"
+
   # The admin page, used from start to end in a real browser against the real server (apps/household-admin/tests/browser): core flows (marked
   # `everywhere`) in Chromium, Firefox and WebKit, and the full screen-and-sheet axe-core and keyboard sweep in Chromium. On GitHub's own Ubuntu,
   # because the browsers want system packages (`--with-deps` needs root) that the runner at home does not have. Playwright 1.66.1 (2026-12-18) and
@@ -361,7 +387,7 @@ jobs:
 
   # Closing gate required by branch protection (exact name: check). Always runs so a skipped or cancelled part fails here.
   check:
-    needs: [scope, site, checks, pytest-count, pytest-1, pytest-2, pytest-3, pytest-4, pytest-5, pytest-6, pytest-7, pytest-8, core, rest, admin-browser, flaky-plan, flaky, livekit-image, libs, lib]
+    needs: [scope, site, checks, pytest-count, pytest-1, pytest-2, pytest-3, pytest-4, pytest-5, pytest-6, pytest-7, pytest-8, core, rest, policy, admin-browser, flaky-plan, flaky, livekit-image, libs, lib]
     if: always()
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -390,6 +416,7 @@ jobs:
           R_pytest_8: ${{ needs.pytest-8.result }}
           R_core: ${{ needs.core.result }}
           R_rest: ${{ needs.rest.result }}
+          R_policy: ${{ needs.policy.result }}
           R_admin_browser: ${{ needs.admin-browser.result }}
           R_flaky_plan: ${{ needs.flaky-plan.result }}
           R_flaky: ${{ needs.flaky.result }}

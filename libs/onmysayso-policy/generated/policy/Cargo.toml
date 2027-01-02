@@ -1,0 +1,12 @@
+# Written by ../../generate.sh. The code is `dafny translate rs` of spec/dafny/Compiled.dfy; edit the model, not this.
+[package]
+name = "policy-gen"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[lib]
+doctest = false
+
+[dependencies]
+dafny_runtime = { path = "../runtime", features = ["sync"] }

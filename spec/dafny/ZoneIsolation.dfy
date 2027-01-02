@@ -84,7 +84,7 @@ module ZoneIsolation {
   // - every rule's target zone must exist in zones
   // - every rule's ttl_minutes must be > 0 (zones.py:265 rejects 0 at load time)
   // - every zone is keyed by its own id and has cross_zone_read empty
-  ghost predicate ValidConfig(cfg: ZonesConfig) {
+  predicate ValidConfig(cfg: ZonesConfig) {
     cfg.defaultZone in cfg.zones &&
     (forall i :: 0 <= i < |cfg.rules| ==> cfg.rules[i].zone in cfg.zones && cfg.rules[i].ttlMin > 0) &&
     (forall z :: z in cfg.zones ==>
@@ -93,13 +93,13 @@ module ZoneIsolation {
 
   // Router state invariant: all stored overrides point to configured zones
   // (maintained inductively by Select from an initially empty map).
-  ghost predicate ValidState(cfg: ZonesConfig, st: map<nat, Override>) {
+  predicate ValidState(cfg: ZonesConfig, st: map<nat, Override>) {
     forall k :: k in st ==> st[k].zone in cfg.zones
   }
 
   // Storage invariant: each event is appended to at most one zone's storage,
   // so distinct zones hold pairwise disjoint event-ID sets.
-  ghost predicate DisjointEvents(events: Events) {
+  predicate DisjointEvents(events: Events) {
     forall z1, z2 :: z1 in events && z2 in events && z1 != z2 ==>
       events[z1] !! events[z2]
   }

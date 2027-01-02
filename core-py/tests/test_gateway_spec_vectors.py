@@ -17,6 +17,7 @@ import vectors as sv
 from household.config import AttestedAccount, GatewayConfig
 from household.gateway import GatewayRegistry, caps_for
 from onmysayso_protocol import messages as m
+from onmysayso_voice.speakerid.access import Cap
 
 CAPS = sv.load("attested_caps")
 DEMOTION = sv.load("demotion")
@@ -54,6 +55,9 @@ def test_demotion(vec: dict[str, Any]) -> None:
             reg.begin_turn(f"t{turns}", m.TurnSpeaker(ACCT, m.InlineSpeakerCheck(score=_score(ev["score"]), mixed=ev["mixed"])))
         elif ev["ev"] == "check":
             reg.apply_check(f"t{ev['turn']}", ACCT, score=_score(ev["score"]), mixed=ev["mixed"])
+        elif ev["ev"] == "regrant":  # what registering a newcomer again does when their role changed
+            slot = reg._slots[ACCT]
+            assert slot.update_grant(ceiling=slot.ceiling, caps=slot.caps ^ Cap.LOCKS, person=slot.person)
         else:
             raise AssertionError(ev)
         states.append(reg.view_for(ACCT).state.value)

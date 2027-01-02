@@ -47,7 +47,7 @@ def test_the_core_install_plan_builds_from_the_committed_manifest(tmp_path):
     manifests = load_manifests(PATHS)
     steps = steps_for_host(load_site(site_file), manifests, "h", ["core"])
     ids = [s.id for s in steps]
-    assert ids == ["core/apt", "core/tools-venv", "core/uv", "core/source", "core/venv", "core/etc-dir", "core/device-token",
+    assert ids == ["core/apt", "core/tools-venv", "core/uv", "core/rust", "core/source", "core/venv", "core/etc-dir", "core/device-token",
                    "core/household-inputs", "core/household", "core/timezone", "core/unit"]
     unit = next(s for s in steps if s.kind == "unit")
     assert "--port 8765 --config %d/household.json" in unit.params["content"] and "LoadCredential=household.json:/etc/onmysayso/household.json" in unit.params["content"] and "${" not in unit.params["content"]
