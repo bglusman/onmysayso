@@ -2093,6 +2093,10 @@ class HouseholdBrain:
         self._seed_report: SeedReport | None = None
         self._log_memory: LogMemory | None = None
         self._memory_policy: MemoryPolicy | None = None
+        # The names of the book account's owner on a turn; a roster adds its own name for an account (``_init_zones``).
+        self._book_owners = {cfg.books.owner} if cfg.books is not None and cfg.books.owner else set()
+        if cfg.books is not None and not cfg.books.owner and not cfg.books.other_adults:
+            log.warning("books: neither books.owner nor books.other_adults is set, so the books are opened for nobody")
         if cfg.memory is not None:
             self._roster, self._zone_registry, self._zone_policies, self._seed_report = self._init_zones(cfg.memory)
         else:
@@ -2203,10 +2207,6 @@ class HouseholdBrain:
         self._request_log = RequestLog(request_dir, keep_days=cfg.debug.keep_days) if cfg.debug.save_requests else None
         self._marked_moments = MarkedMoments(cfg.state_dir)
         self._book_shelf = BookloreClient(cfg.books.url, cfg.books.user, cfg.books.password) if cfg.books is not None else None
-        # The names of the book account's owner on a turn; a roster adds its own name for an account (``_init_zones``).
-        self._book_owners = {cfg.books.owner} if cfg.books is not None and cfg.books.owner else set()
-        if cfg.books is not None and not cfg.books.owner and not cfg.books.other_adults:
-            log.warning("books: neither books.owner nor books.other_adults is set, so the books are opened for nobody")
         self.saves_requests = self._request_log is not None  # told to voice devices, which then say when they do not save the sound
         self.announce_ha_only = ann_mode == AnnounceMode.HA_ONLY
         self._announce_limiter = AnnounceRateLimiter()

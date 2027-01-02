@@ -142,6 +142,7 @@ HOUSEHOLD: dict[str, Kind] = {
     "announce.media_player": open_(set_to_something, "Announcements are heard at {after}."), "announce.when_busy": N, "announce.media_interrupt": N, "announce.late_after_s": N,
     "announce.room_aliases": N, "announce.room_aliases.*": N,
     "books": GOES, "books.url": GOES, "books.user": more(always, "The books and reading places of another account are opened.", owner=True), "books.password_env": GOES,
+    "books.owner": more(always, "Another person is answered from the book account.", owner=True), "books.other_adults": more(on, "Every grown-up it recognizes may hear what is being read.", default=False, owner=True),
     "programs": N, "programs.max_runtime_s": N, "programs.max_tool_calls": N, "programs.max_sleep_s": N, "programs.max_instructions": N, "programs.foreground_s": N, "programs.background_s": N,
     "programs.background_per_person": N,
     "devices.*.stt_host": more(always, owner=True, told=True), "stt_hints": N, "stt_hints.max_count": N, "stt_hints.max_bytes": N,

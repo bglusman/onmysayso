@@ -175,7 +175,7 @@ def _may_books(dec: Any) -> bool:
     facts = BooksFacts(
         speaker_profile=dec.profile.value, speaker_guest=dec.guest, speaker_child=dec.child,
         speaker_voice_known=dec.profile.value != "unknown", perhaps_the_tv=dec.perhaps_the_tv,
-        private_turn=dec.private_turn,
+        private_turn=dec.private_turn, speaker_is_owner=True, owner_set=True, other_adults=False,  # the role alone
     )
     return PolicyDispatcher().decide(BOOKS_DECISION, facts).value.allow  # type: ignore[union-attr]
 
