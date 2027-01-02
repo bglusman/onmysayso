@@ -7,6 +7,7 @@ logged), and the lifecycle of the core server process under test.
 
 from __future__ import annotations
 
+import fcntl
 import hashlib
 import json
 import os
@@ -16,6 +17,7 @@ import signal
 import socket
 import subprocess
 import sys
+import tempfile
 import time
 from pathlib import Path
 from typing import IO, Any
@@ -55,6 +57,22 @@ def free_port() -> int:
     with socket.socket() as s:
         s.bind(("127.0.0.1", 0))
         return int(s.getsockname()[1])
+
+
+def reserve_port() -> tuple[int, IO[bytes]]:
+    """A free port that no other harness, in this process or another, is given until the returned lock file is closed.
+
+    A port is only free until somebody binds it, and the core binds it a second or so later. Two test workers given the same
+    one would both find it listening, and one of them would then talk to the other's core (which refuses its tokens)."""
+    while True:
+        port = free_port()
+        lock = (Path(tempfile.gettempdir()) / f"onmysayso-test-port-{port}.lock").open("ab")
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            lock.close()
+        else:
+            return port, lock
 
 
 def wait_listening(port: int, proc: subprocess.Popen[bytes], seconds: float = 20.0) -> None:
@@ -106,6 +124,7 @@ class Household:
         self.origin: str = ""
         self._proc: subprocess.Popen[bytes] | None = None
         self._logfile: IO[bytes] | None = None
+        self._port_lock: IO[bytes] | None = None
         self._conns: list[Conn] = []
         self._turn_seq: dict[int, int] = {}
 
@@ -137,6 +156,11 @@ class Household:
         }
         self.config_path.write_text(json.dumps(self.config, indent=2) + "\n", encoding="utf-8")
 
+    def _release_port(self) -> None:
+        if self._port_lock is not None:
+            self._port_lock.close()
+            self._port_lock = None
+
     def _close_logfile(self) -> None:
         if self._logfile is not None:
             self._logfile.close()
@@ -153,7 +177,8 @@ class Household:
         if self._proc is not None and self._proc.poll() is None:
             raise RuntimeError("core process is already running")
         self._ensure_fakes_and_config()
-        port = free_port()
+        self._release_port()  # of a core that ended by itself
+        port, self._port_lock = reserve_port()
         argv = [
             arg.replace("{port}", str(port)).replace("{config}", str(self.config_path))
             for arg in shlex.split(self.server_cmd)
@@ -178,6 +203,7 @@ class Household:
                 proc.wait(timeout=10.0)
                 self._proc = None
                 self._close_logfile()
+                self._release_port()
         return self
 
     @staticmethod
@@ -201,6 +227,7 @@ class Household:
                     proc.wait(timeout=10.0)
             self._signal_group(proc, signal.SIGKILL)  # grandchildren a wrapper left behind
         self._close_logfile()
+        self._release_port()
 
     def kill9(self) -> None:
         """Kill the core and its process group immediately with SIGKILL and reap it."""
@@ -209,6 +236,7 @@ class Household:
             self._signal_group(proc, signal.SIGKILL)
             proc.wait(timeout=10.0)
         self._close_logfile()
+        self._release_port()
 
     def restart(self) -> Household:
         """Restart the core on the same state_dir and household.json with a new free port."""

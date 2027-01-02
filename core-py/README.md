@@ -162,6 +162,22 @@ Passing `--config PATH` to `endpoint.py` switches from the canned fixture-device
   also keeps the turns of guests, of voices that are not recognized and of speakers without the permission to write memory, for a
   household that is debugging and has told the people who can be heard. Off-the-record turns are never kept, nor what was said
   where a memory zone keeps nothing of the kind.
+- `tool_shadow` (absent: off; `{"url": "http://127.0.0.1:18080/v1", "model": "qwen3.5-4b"}`, optional `api_key_env` and
+  `timeout_s`, default 10): a **log-only** trial of a small model that picks tools, to see on a household's own turns whether it
+  could take some of them from the chat model. The `url` must be an address on the house network; no setting makes another count.
+  After the chat model has finished a turn that neither code nor the decision model answered, the command and the tools the chat
+  model was offered (their descriptions name devices) go to it under a short fixed instruction. Nothing it says is run or
+  spoken. One `core_tool_shadow` line in the service log records the tool names it picked, `abstain`, `ms`, the tools the chat
+  model ran and whether the two sets are the same (`agree`): never what was said, and no arguments. One question at a time; a
+  turn that finds it busy logs `busy`. It never sees an off-the-record turn, a turn that did not finish, or the recent
+  conversation, so "make it ten" will disagree. "Private" and "keep it at home" turns are shown to it: it is at home, and the
+  line holds no words. It is asked after the chat model and not beside it, because on one GPU they slow each other; a
+  follow-up that comes at once can still overlap.
+  - **Server**: any OpenAI-compatible one with tool calls and thinking off. Measured with Qwen3.5-4B 4-bit (Apache-2.0) and
+    `mlx_lm.server` 0.32.2 on an M1 Ultra: about 4.4 GB of memory. With 21 tools already seen by the server, a call took p50
+    0.57 s, p90 1.35 s and leaving a turn alone p50 0.28 s; with another model busy on the same machine, 0.76 / 1.73 s and
+    0.38 s. A set of tools it has not seen takes 3 to 4 s. On unguarded made-up requests it also acted on 5 of 20 that asked
+    for nothing, so its picks are for reading, not for running.
 - "Forget what I said about ..." changes nothing at once. The core reads out the closest things that this person said and asks, and
   only a plain yes in the very next turn, within a minute, forgets those texts, and past talk that says one of them word for word. Neither the
   question nor the yes is the model's. More than five at once are refused, and so is a search that could not reach every store. In
@@ -208,7 +224,7 @@ uv run python core-py/endpoint.py --config household.json --check
 | `questions_judge`, `questions_stop`, `questions_allow_children` | `"local"`, `"pause"`, `false` | Matches defaults. Keeps game text off the hosted decision model and keeps the questions game off for children unless enabled. |
 | `debug` | `save_requests: false`, `keep_days: 7`, `save_everyone: false` | Matches defaults: no raw prompt/reply logging on disk. |
 
-Omitted optional sections (see the bullets above for details): `hosted` (second model for recognized adults' turns, also ones said "just for me" or "off the record"), `memory` (`zones_path` + `people_path`), `policy` (defaults to `"builtin"` for every decision), `programs`, `recipes`, and `mcp`.
+Omitted optional sections (see the bullets above for details): `hosted` (second model for recognized adults' turns, also ones said "just for me" or "off the record"), `memory` (`zones_path` + `people_path`), `policy` (defaults to `"builtin"` for every decision), `programs`, `recipes`, `mcp`, and `tool_shadow`.
 
 ### Example Lua policy (`docs/examples/hosted_allowed.lua`)
 
