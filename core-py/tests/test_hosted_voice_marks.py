@@ -16,7 +16,7 @@ from onmysayso_protocol import messages as m
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from household.brain import HouseholdBrain
+from household.brain import CANNOT_KEEP_HOME, HouseholdBrain
 from household.config import parse_config
 from household.decisions import HostedVoiceFacts, decide, unwrap_decision
 from household.timers import DeviceTimers, PersistentTimerScheduler
@@ -81,17 +81,14 @@ def test_what_need_not_stay_home_is_not_marked(tmp_path: Path, text: str, hint: 
     house.run(case)
 
 
-def test_a_turn_kept_at_home_and_every_later_one_is_marked(tmp_path: Path) -> None:
-    house = House(tmp_path)
+def test_saying_that_it_cannot_keep_something_at_home_is_marked(tmp_path: Path) -> None:
+    house = House(tmp_path)  # no local decision model
 
     async def case() -> None:
         async with _WSSession(house.app) as s:
             await s.hello("hh-alice", "tok")
-            assert not any(await marks(s, "hello there")), "positive control"
-            assert all(await marks(s, KEEP + "hello there"))
-        async with _WSSession(house.app) as s:
-            await s.hello("hh-alice", "tok")
-            assert all(await marks(s, KEEP + "what about " + SECRET))
+            said = await lines(s, KEEP + "hello there")
+            assert [(CANNOT_KEEP_HOME in piece, marked) for piece, marked in said] == [(True, True)]
 
     house.run(case)
 
@@ -114,6 +111,19 @@ class _AtHome:
                 await self.house.brain.shutdown()
 
         asyncio.run(main())
+
+
+def test_a_turn_kept_at_home_and_every_later_one_is_marked(tmp_path: Path) -> None:
+    house = _AtHome(tmp_path)
+
+    async def case(s: _WSSession) -> None:
+        assert not any(await marks(s, "hello there")), "positive control"
+        assert all(await marks(s, KEEP + "hello there"))
+        async with _WSSession(house.house.app) as again:
+            await again.hello("hh-alice", "alice-secret-token")
+            assert all(await marks(again, KEEP + "what about " + SECRET))
+
+    house.run(case)
 
 
 def test_what_follows_a_kept_turn_in_a_house_that_can_keep_it_is_marked(tmp_path: Path) -> None:

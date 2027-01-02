@@ -24,7 +24,7 @@ def show(ctx: Context, args: dict[str, Any]) -> dict[str, Any]:
     found = checks(ctx, {})["checks"]
     satellites = satellites_list(ctx, {})["satellites"]
     todo: list[dict[str, Any]] = []
-    where = {"settings": "/settings", "chat": "/models", "second": "/models", "decision": "/models", "hearing": "/models", "speaking": "/models", "home": "/models", "core": "/settings", "keys": "/models"}
+    where = {"settings": "/settings", "chat": "/models", "second": "/models", "decision": "/models", "hearing": "/models", "speaking": "/models", "voice": "/models", "home": "/models", "core": "/settings", "keys": "/models"}
     for c in found:
         if c["state"] in ("bad", "warn"):
             todo.append({"what": f"{c['title']}: {c['says']}", "next": c["next"], "go": "/rooms" if c["id"].startswith("satellite-") else where.get(c["id"], "/settings"), "weight": c["state"]})

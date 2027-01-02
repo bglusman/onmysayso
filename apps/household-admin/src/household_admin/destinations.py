@@ -15,12 +15,17 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
 
+from onmysayso_voice.hosted_tts import HOSTED_DEFAULTS
+
 from household_admin.files import put_aside, write_atomic
 
 ONLINE_DECISIONS = "https://opencode.ai"
 # What a key can be typed for. The part of ``Destination.service`` before the colon.
 SERVICES: dict[str, str] = {"chat": "the chat model", "second": "the second chat model", "decision": "the decision model", "home": "Home Assistant", "books": "the audiobook server", "shadow": "the small model on trial",
-                            "music": "the music service", "addon": "an add-on"}
+                            "music": "the music service", "voice": "the rented voice", "addon": "an add-on"}
+
+# Where each rented voice of a satellite's [hosted_voice] section is asked.
+VOICE_SERVICES = {"elevenlabs": "https://api.elevenlabs.io", "openai": "https://api.openai.com", "gemini": "https://generativelanguage.googleapis.com"}
 
 
 @dataclass(frozen=True)
@@ -126,6 +131,11 @@ def destinations(household: Mapping[str, Any], satellites: Mapping[str, dict[str
         for service, title, section, what in (("hearing", "speech to text", stt, f"The sound of the room of {name}"), ("speaking", "the voice", tts, f"What {name} answers")):
             if section.get("host"):
                 add(f"{service}:{name}", f"{title}, for {name}", f"tcp://{section['host']}:{section.get('port') or 0}", what)
+        rented = _dict(raw.get("hosted_voice"))
+        if (provider := str(rented.get("provider") or "").strip().lower()) in VOICE_SERVICES:
+            add(f"voice:{name}", f"the rented voice, for {name}", VOICE_SERVICES[provider],
+                f"What {name} says aloud, as text (what stays home is said by the voice at home, where there is one),",
+                _keys(rented) or (HOSTED_DEFAULTS[provider][0],))
         if device.get("host"):
             add(f"device:{name}", f"the voice device of {name}", f"tcp://{device['host']}:{device.get('port') or 6053}", f"What {name} says, and the key of the device,")
     return out

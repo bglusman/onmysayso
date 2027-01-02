@@ -1,11 +1,14 @@
 """A made-up word is followed to every way out of the core: hosted models, the logs and records on disk, memory kept
 elsewhere, and the network tools. Each way has a control where the word does arrive.
 
+A hosted voice is a way out too: it is given the words of every reply piece the core did not mark as staying home.
+
 Not covered here, and why: the speech servers are the devices' (they have heard a request before the core does), a
 device's own recording is tested with the voice transport, and chat networks keep their own copy of a message."""
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import sys
@@ -18,7 +21,9 @@ from hypothesis import strategies as st
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
+from test_hosted_voice_marks import _WSSession, lines
 from test_privacy_split import NEW, House
+from test_skill_router import FakeLLM
 
 from household.authority import offered_tools
 from household.brain import OFF_RECORD_STILL_LEAVES, SPEECH_ALREADY_SENT
@@ -98,3 +103,38 @@ def test_what_could_not_be_held_back_is_said_once(tmp_path: Path, how: str, away
     notice = SPEECH_ALREADY_SENT if how == "kept" else OFF_RECORD_STILL_LEAVES
     first_expected = away or how == "off the record"
     assert [notice in reply for reply in replies] == [first_expected, False, first_expected]
+
+
+class _RepeatsAll(FakeLLM):
+    """A model whose reply is everything it was given, so that whatever it read is also what would be said aloud."""
+
+    def chat(self, messages: list[dict[str, object]], tools: list[dict[str, object]], **_: object) -> object:
+        yield "text", " ".join(str(message.get("content") or "") for message in messages if message["role"] != "system")
+
+
+@pytest.mark.parametrize("how,hint", [*((how, None) for how in SAID), ("ordinary", "private"), ("ordinary", "off_the_record")])
+def test_what_a_hosted_voice_is_given_of_a_made_up_word(tmp_path: Path, how: str, hint: str | None) -> None:
+    word, later = "zqmarigold", "zqcowslip"
+    house = House(tmp_path, hosted_chat=True, decisions={"addressed": "off"})
+    house.brain._local_llm, house.brain._hosted_llm = _RepeatsAll(), _RepeatsAll()
+    said: list[list[tuple[str, bool]]] = []
+
+    async def main() -> None:
+        await house.brain.startup()
+        try:
+            async with _WSSession(house.app) as s:
+                await s.hello("hh-alice", "alice-secret-token")
+                said.append(await lines(s, f"{SAID[how]}{word} is the word", hint))
+                said.append(await lines(s, f"and {later} too"))
+        finally:
+            await house.brain.shutdown()
+
+    asyncio.run(main())
+    everything = "".join(piece for turn in said for piece, _ in turn)
+    assert word in everything and later in everything, "positive control: both words are said by some voice"
+    hosted = ["".join(piece for piece, marked in turn if not marked) for turn in said]
+    # "Just for me" and "off the record" keep nothing from a company; a kept turn, or a device set so, does.
+    home = how == "kept" or hint is not None
+    assert (word in hosted[0]) is not home, "the hosted voice"
+    if how == "kept":  # and all that follows it in the same conversation
+        assert word not in hosted[1] and later not in hosted[1], "the hosted voice, afterwards"

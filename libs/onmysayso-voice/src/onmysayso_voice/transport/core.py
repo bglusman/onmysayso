@@ -35,7 +35,7 @@ from onmysayso_voice.transport.raw_audio import EVERYONE, CallAudioLog, RawAudio
 from onmysayso_voice.transport.reply_budget import (DEFAULT_DETAIL_WORDS, OFFER, absolute_for, budget, early_prefix,
                                                      early_sentence, is_continue, last_question, wants_detail)
 from onmysayso_voice.transport.segment import FRAME_MS, EnergyVad, Segmenter, VoiceActivity
-from onmysayso_voice.transport.types import SAMPLE_RATE, KeptHomeLine, Speaker, SpeakerStream, Transport, TurnCheck, VoicePermit, closing_stream
+from onmysayso_voice.transport.types import SAMPLE_RATE, KeptHomeLine, Speaker, SpeakerStream, Transport, TurnCheck, VoicePermit
 from onmysayso_voice.transport.wake_gate import (LISTENING_MODES, WakeGate, asks_stop_or_pause, is_closer,
                                                  plain_words, says_stop)
 
@@ -2067,7 +2067,7 @@ class VoiceCore:
         def reply_kept() -> VoicePermit | None:
             return _kept(permit)
 
-        taken_untold: list[tuple[str, Cap, float, bool]] = []
+        taken_untold: list[tuple[str, Cap, float, bool, bool]] = []
         untold_heard = False
 
         def with_untold(start: str) -> str:

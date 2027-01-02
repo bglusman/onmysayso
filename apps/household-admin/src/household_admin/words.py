@@ -299,7 +299,7 @@ def _goes_out(cfg: HouseholdConfig) -> dict[str, str]:
 
 def moved_words(there: list[Destination], agree: list[Destination], said: list[str]) -> list[str]:
     """What goes to a new address, and which key goes with it. ``said``: what was said already, so that nothing is told twice."""
-    out = [f"{d.what} goes to {d.host}{'' if d.kind not in ('hearing', 'speaking', 'home', 'books') or at_home(d.to) else ', outside your home'}." for d in there if d.kind != "addon" and not any(d.host.partition(":")[0] in s for s in said if d.kind in ("chat", "second", "decision"))]
+    out = [f"{d.what} goes to {d.host}{'' if d.kind not in ('hearing', 'speaking', 'home', 'books', 'voice') or at_home(d.to) else ', outside your home'}." for d in there if d.kind != "addon" and not any(d.host.partition(":")[0] in s for s in said if d.kind in ("chat", "second", "decision"))]
     for d in agree:
         out += [f"{key_words(k)} is sent to {d.host if d.kind != 'addon' else d.title}." for k in d.keys]
     return out
