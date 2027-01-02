@@ -9,6 +9,8 @@ from __future__ import annotations
 
 import fcntl
 import hashlib
+import io
+import logging
 import json
 import os
 import re
@@ -42,6 +44,7 @@ class Target(Protocol):
     def run(self, argv: Sequence[str], timeout: float = 30) -> RunResult: ...   # a fixed argv from a step
     def extract_tar(self, dest: str, data: bytes) -> None: ...  # unpack a tar stream under dest (no absolute, `..` or escaping-link members)
     def remove_tree(self, path: str) -> None: ...               # only under /opt, /srv or /var/lib; never through a symlink
+    def prune_tree(self, path: str) -> None: ...                # build outputs (target/, __pycache__/, *.so, *.pyc) and empty directories only
 
 
 class StepError(Exception):
@@ -313,6 +316,8 @@ def active_undo(t: Target, p: Mapping[str, Any], r: Mapping[str, Any]) -> None:
     t.run(["systemctl", "stop", "--", str(p["name"])])
 
 
+log = logging.getLogger(__name__)
+
 _SOURCE: Callable[[str], bytes] | None = None   # commit -> `git archive` bytes; set by the command that has the repo
 _SOURCE_DATE: Callable[[str], str] | None = None   # commit -> YYYY-MM-DD; optional companion to _SOURCE
 
@@ -364,12 +369,46 @@ def tree_apply(t: Target, p: Mapping[str, Any]) -> dict[str, Any]:
         raise StepError(str(e)) from e
     t.make_dir(dest, 0o755)
     t.extract_tar(dest, source)
+    if previous and previous != str(p["commit"]):
+        _remove_dropped(t, dest, previous, source)   # before the marker: a run cut off here does it again
     t.write_file(dest + _COMMIT, (str(p["commit"]) + "\n").encode(), 0o644)
     if _SOURCE_DATE is not None:
         date = _SOURCE_DATE(str(p["commit"])).strip()
         if _ISO_DATE.fullmatch(date):
             t.write_file(dest + _COMMIT_DATE, (date + "\n").encode(), 0o644)
     return {"created": not existed, **({"previous_commit": previous} if previous else {})}
+
+
+def _members(source: bytes) -> tuple[set[str], set[str]]:
+    """(files and links, directories) of a tar stream, every parent of a member counting as a directory."""
+    files: set[str] = set()
+    dirs: set[str] = set()
+    with tarfile.open(fileobj=io.BytesIO(source)) as tf:
+        for member in tf:
+            name = member.name.rstrip("/")
+            (dirs if member.isdir() else files).add(name)
+            parts = name.split("/")
+            dirs.update("/".join(parts[:n]) for n in range(1, len(parts)))
+    return files, dirs
+
+
+def _remove_dropped(t: Target, dest: str, previous: str, source: bytes) -> None:
+    """Take out what the previous commit put in the tree and this one no longer has: a left-over library directory stops
+    ``uv sync``. Only files this installer unpacked are removed by name; in a directory the new commit does not have, build
+    outputs go too. Anything else on the host, settings and data included, is never touched."""
+    assert _SOURCE is not None
+    try:
+        old_files, old_dirs = _members(_SOURCE(previous))
+        new_files, new_dirs = _members(source)
+    except (OSError, tarfile.TarError) as e:
+        log.warning("files dropped since %s stay in %s: that commit could not be read (%s)", previous, dest, e)
+        return
+    for name in sorted(old_files - new_files - new_dirs):
+        t.remove_file(check_remote_path(f"{dest}/{name}"))
+    gone = old_dirs - new_dirs - new_files
+    for name in sorted(gone):
+        if name.rpartition("/")[0] not in gone:   # the topmost: pruning it covers what is inside
+            t.prune_tree(check_remote_path(f"{dest}/{name}"))
 
 
 def tree_undo(t: Target, p: Mapping[str, Any], r: Mapping[str, Any]) -> None:
@@ -453,6 +492,7 @@ KINDS: dict[str, tuple[Check, Apply, Undo]] = {
     "unit": (unit_check, unit_apply, unit_undo),
     "mode": (mode_check, mode_apply, mode_undo),            # repairs: tighten a mode (removes bits only)
     "tree": (tree_check, tree_apply, tree_undo),             # a pinned commit of the repository, from the controller
+    "staging": (tree_check, tree_apply, tree_undo),          # not "tree": nothing there runs, so no report counts it as code
     "run": (run_check, run_apply, run_undo),                # the reviewed escape hatch: argv, a check argv, an undo argv or "none"
     "unit-active": (active_check, active_apply, active_undo),   # repairs: start a stopped unit
 }

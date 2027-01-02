@@ -47,7 +47,8 @@ def test_the_core_install_plan_builds_from_the_committed_manifest(tmp_path):
     manifests = load_manifests(PATHS)
     steps = steps_for_host(load_site(site_file), manifests, "h", ["core"])
     ids = [s.id for s in steps]
-    assert ids == ["core/apt", "core/tools-venv", "core/uv", "core/source", "core/venv", "core/etc-dir", "core/device-token",
+    assert ids == ["core/apt", "core/tools-venv", "core/uv", "core/prebuild-source", "core/prebuild",
+                   "core/source", "core/venv", "core/etc-dir", "core/device-token",
                    "core/household-inputs", "core/household", "core/timezone", "core/unit"]
     unit = next(s for s in steps if s.kind == "unit")
     assert "--port 8765 --config %d/household.json" in unit.params["content"] and "LoadCredential=household.json:/etc/onmysayso/household.json" in unit.params["content"] and "${" not in unit.params["content"]
@@ -427,6 +428,73 @@ def test_the_core_uv_and_venv_checks_are_done_only_for_the_pinned_version_and_co
     assert subprocess.run(check).returncode != 0                                                 # another commit's marker: rebuild
     (app / ".venv" / ".synced-commit").write_text("a" * 40 + "\n")
     assert subprocess.run(check).returncode == 0                                                 # this commit: done
+
+
+def _venv_host(tmp_path, component, uv_body):
+    """The real manifest's steps for one component, with a fake uv that writes down what it was asked and then runs ``uv_body``."""
+    from onmysayso_infra.setup import steps_for_host
+    from onmysayso_infra.site import load_site
+
+    tools, app = tmp_path / "tools", tmp_path / "app"
+    venv = tmp_path / "venv" if component != "core" else app / ".venv"
+    extra = {"core": {"llm_url": "http://192.0.2.20:8080", "llm_model": "m"}}.get(component, {"venv_dir": str(venv)})
+    config = {"tools_dir": str(tools), "app_dir": str(app), **({"commit": "a" * 40} if component != "nightly-replay" else {}), **extra}
+    text = f'schema = 1\nsite = "t"\n[hosts.h]\ntransport = "local"\n[components.{component}]\nhost = "h"\n[components.{component}.config]\n'
+    (tmp_path / "site.toml").write_text(text + "".join(f'{k} = "{v}"\n' for k, v in config.items()))
+    manifests = load_manifests(PATHS)
+    steps = [s for s in manifests[component].install if s.id in ("prebuild-source", "prebuild", "source", "venv")]
+    filled = {s.id.split("/")[1]: s for s in steps_for_host(load_site(tmp_path / "site.toml"), manifests, "h", [component])}
+    (tools / "bin").mkdir(parents=True)
+    (tools / "python").mkdir()
+    (tools / "bin" / "uv").write_text(f'#!/bin/sh\necho "$CARGO_TARGET_DIR $*" >> "{tmp_path}/asked"\n{uv_body}\n')
+    (tools / "bin" / "uv").chmod(0o755)
+    python = tools / "python" / "py"
+    python.write_text("#!/bin/sh\nexit 0\n")
+    python.chmod(0o755)
+    (venv / "bin").mkdir(parents=True)
+    (venv / "bin" / "python").symlink_to(python)
+    (venv / "old-environment").write_text("in use")
+    return filled, [s.id for s in steps], venv
+
+
+def _run_argvs(step):
+    import subprocess
+
+    for argv in step.params["argv"]:
+        if subprocess.run(argv, capture_output=True).returncode:
+            return False
+    return True
+
+
+@pytest.mark.parametrize("component", ["core", "household-admin", "nightly-replay"])
+def test_a_build_that_fails_leaves_the_environment_in_use(tmp_path, component):
+    steps, _, venv = _venv_host(tmp_path, component, "exit 1")
+    assert not _run_argvs(steps["venv"])
+    assert (venv / "old-environment").read_text() == "in use"
+
+
+@pytest.mark.parametrize("component", ["core", "household-admin"])
+def test_the_new_commit_is_built_beside_the_code_in_use_before_it_replaces_it(tmp_path, component):
+    steps, order, venv = _venv_host(tmp_path, component, "exit 1")
+    assert order.index("prebuild-source") < order.index("prebuild") < order.index("source") < order.index("venv")
+    assert f"{component}/prebuild" in steps["source"].after
+    staged = steps["prebuild-source"].params["dest"]
+    assert steps["prebuild-source"].kind == "staging" and staged != steps["source"].params["dest"]
+    assert not _run_argvs(steps["prebuild"])
+    asked = (tmp_path / "asked").read_text()
+    assert f"--project {staged} " in asked and str(venv) not in asked
+    assert (venv / "old-environment").read_text() == "in use"
+
+
+@pytest.mark.parametrize("component", ["core", "household-admin", "nightly-replay"])
+def test_an_environment_with_an_interpreter_from_elsewhere_is_made_anew(tmp_path, component):
+    import sys
+
+    steps, _, venv = _venv_host(tmp_path, component, "exit 0")
+    (venv / "bin" / "python").unlink()
+    (venv / "bin" / "python").symlink_to(sys.executable)
+    _run_argvs(steps["venv"])
+    assert not (venv / "old-environment").exists()
 
 
 def test_the_wizard_installs_the_uv_that_wrote_the_lock():
