@@ -348,6 +348,9 @@ SETS_A_REMINDER = [
     "{c} is what he always says",
     "{c} was the last thing she said",
     "{c}, that's what the recipe says",
+]
+# A question or a "hold on" in a sentence of its own after them is heard as such: nothing is set, and nothing asked about it.
+ASKED_OR_HELD = [
     "{c}? why would I do that",
     "{c}? is that what I should say",
     "{c}. Hold on.",
@@ -432,15 +435,48 @@ def test_talk_around_a_command_changes_nothing(
         assert h.changed_by(said, command, source=source, dice=dice) == [], said
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="a question or remark after a reminder's words is taken into the reminder, which is set",
+@pytest.mark.parametrize(
+    "talk",
+    [
+        pytest.param(
+            t,
+            marks=pytest.mark.xfail(
+                strict=True,
+                reason="a remark after a reminder's words is taken into the reminder, which is set",
+            ),
+        )
+        for t in SETS_A_REMINDER
+    ]
+    + ASKED_OR_HELD,
 )
-@pytest.mark.parametrize("talk", SETS_A_REMINDER)
 def test_talk_after_the_words_of_a_reminder_sets_none(talk: str) -> None:
     said = talk.format(c=REMINDER)
     with house() as h:
         assert h.changed_by(said, REMINDER) == [], said
+
+
+# The same words without the pause or the question mark are what the reminder is for.
+WORDS_OF_A_REMINDER = [
+    "ask why the bill went up",
+    "wait for the plumber",
+    "ask how long the wait is",
+]
+
+
+@pytest.mark.parametrize("words", WORDS_OF_A_REMINDER)
+def test_a_reminder_keeps_such_words_when_they_are_its_own(words: str) -> None:
+    with house() as h:
+        h.say(f"remind me at 5 pm to {words}", REMINDER)
+        assert [r[0] for r in h.home.brain.timers._db.execute(
+            "SELECT label FROM timers WHERE kind = 'reminder' AND label != 'water the plants'"
+        )] == [words.lower()]
+
+
+@pytest.mark.parametrize("comma", [f"{REMINDER}, hang on", f"{REMINDER}, hold on."])
+def test_a_hold_on_after_a_reminder_asks_nothing_about_it(comma: str) -> None:
+    with house() as h:
+        assert h.changed_by(comma, REMINDER) == []
+        assert h.changed_by("tomorrow", REMINDER, source="followup") == [], comma
 
 
 # After each of these the core waits for an answer.
