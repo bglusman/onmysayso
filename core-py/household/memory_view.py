@@ -174,6 +174,16 @@ class NoMemoryView:
         self._history = history
         self._session = session_id
         self._open_items_fn = open_items_fn
+        self._core_reads = False
+
+    @contextmanager
+    def allow_core_private(self) -> Iterator[None]:
+        """As on ``TurnMemoryView``, for what the core itself needs to know from the recent turns."""
+        prev, self._core_reads = self._core_reads, True
+        try:
+            yield
+        finally:
+            self._core_reads = prev
 
     def profile(self, viewer: Viewer) -> str:  # noqa: ARG002 - keeps no memory: every reader and query gets nothing
         return ""
@@ -182,6 +192,8 @@ class NoMemoryView:
         return self._open_items_fn() if self._open_items_fn else []
 
     def recent(self, viewer: Viewer, n: int | None = None) -> list[Event]:
+        if self.unsure_whose and not self._core_reads:  # whatever a model_route rule answers, as in ``TurnMemoryView``
+            viewer = replace(viewer, local=False)
         events = [] if self._history is None else self._history.events(self._session, viewer)
         return events if n is None else (events[-n:] if n > 0 else [])
 
