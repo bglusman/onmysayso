@@ -11,6 +11,7 @@ from household.speech import SpeechFilter
 
 import contextlib
 from enum import StrEnum
+import functools
 import http.client
 import json
 import logging
@@ -330,6 +331,13 @@ class CancelHandle:
             _close_quietly(conn)
 
 
+@functools.cache
+def _tls_context() -> ssl.SSLContext:
+    """The verifying context for every HTTPS model call. Building one reads the whole CA store, so it is built once:
+    a changed CA store or ``SSL_CERT_FILE`` takes effect at the next start."""
+    return ssl.create_default_context()
+
+
 class AbortableOpenAIToolChat(OpenAIToolChat):
     """``OpenAIToolChat`` subclass with ``/v1`` base normalization, explicit HTTP errors, and immediate abort."""
 
@@ -374,9 +382,7 @@ class AbortableOpenAIToolChat(OpenAIToolChat):
         if not host:
             raise BrainError(f"{self.name}: invalid URL host")
         if parsed.scheme == "https":
-            return http.client.HTTPSConnection(
-                host, parsed.port or 443, timeout=self.timeout, context=ssl.create_default_context()
-            )
+            return http.client.HTTPSConnection(host, parsed.port or 443, timeout=self.timeout, context=_tls_context())
         if parsed.scheme == "http":
             return http.client.HTTPConnection(host, parsed.port or 80, timeout=self.timeout)
         raise BrainError(f"{self.name}: unsupported URL scheme {parsed.scheme!r}")
