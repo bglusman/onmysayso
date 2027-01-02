@@ -68,9 +68,13 @@ class ToolShadow:
         names: list[str] | None = None
         error = ""
         started = time.perf_counter()
-        deadline = threading.Timer(self._timeout_s, cancel.abort)  # the socket's timeout is per read, not for the whole answer
-        deadline.daemon = True
-        deadline.start()
+        answered = threading.Event()
+
+        def give_up_late() -> None:  # the socket's timeout is per read, not for the whole answer
+            if not answered.wait(self._timeout_s):
+                cancel.abort()
+
+        threading.Thread(target=give_up_late, daemon=True, name="tool-shadow-deadline").start()
         try:
             calls: list[str] = []
             said = 0
@@ -90,7 +94,7 @@ class ToolShadow:
         except (AttributeError, IndexError, KeyError, TypeError) as exc:  # JSON of the wrong shape
             error = type(exc).__name__
         finally:
-            deadline.cancel()
+            answered.set()
             ms = (time.perf_counter() - started) * 1000
             self._busy.release()
         if self._closed:
