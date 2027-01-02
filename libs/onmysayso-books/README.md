@@ -29,8 +29,5 @@ KOReader. Does not import the core; the core does not name it.
 ## Standalone
 `git sparse-checkout set libs/onmysayso-books libs/onmysayso-client libs/onmysayso-protocol libs/onmysayso-voice libs/onmysayso-providers`,
 then `uv run --package onmysayso-books pytest libs/onmysayso-books/tests`.
-
-## Sources (`sources.py`)
-`BookSource` is the one interface: `books`, `find`, `reading`, `fetch`, and `place` (where to start, and saving what was heard).
-`BookloreSource`, `OpdsSource`, `CalibreSource` and `FolderSource` implement it; `KoreaderPlaces` puts a KOReader sync login's place before theirs; `Library` combines them. To add another, subclass `BookSource`
-(or the base that keeps places in SaySo's own file) and add it in `wiring.open_shelves`. The core's settings are in `core-py/README.md`.
+Book sources (`sources.py`, one `BookSource` interface): Booklore, OPDS, Calibre, a folder, with a KOReader login's place first.
+To add one, subclass `BookSource` and add it in `wiring.open_shelves`. The core's settings are in `core-py/README.md`.

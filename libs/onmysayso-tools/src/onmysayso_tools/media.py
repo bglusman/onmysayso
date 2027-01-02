@@ -2433,7 +2433,8 @@ class MediaTool:
         """Read this book aloud on the asking device. "" once it plays or may play, else what to tell."""
         if self.account_books is None or not caller.can_play:
             return "I can't play audio on this device."
-        self.account_books.prepare(item_id, title, author, restart=restart)  # a file that cannot be had raises, and is told
+        if problem := self.account_books.prepare(item_id, title, author, restart=restart):
+            return problem
         with self._lock:
             self._sat_callers[caller.entity] = caller
         out = self._start_ebook(item_id, title, caller.room or "this device", caller.entity, caller=caller)

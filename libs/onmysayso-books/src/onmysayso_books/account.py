@@ -10,8 +10,9 @@ from dataclasses import dataclass
 from typing import Any
 
 from onmysayso_books.epub import Book
-from onmysayso_books.shelf import EbookEntry, EbookShelf, EpubDrmError, is_drm_protected
-from onmysayso_books.sources import Bookmark, Library, Place, SourceUnavailable
+from onmysayso_books.place import PlaceError
+from onmysayso_books.shelf import EbookEntry, EbookShelf, is_drm_protected
+from onmysayso_books.sources import Bookmark, Library, Place, SourceUnavailable, UnreadableBook
 
 log = logging.getLogger(__name__)
 
@@ -50,13 +51,21 @@ class AccountShelf(EbookShelf):
         """Wait until every place heard so far has been written."""
         self._writer.submit(lambda: None).result(timeout=30)
 
-    def prepare(self, item_id: str, title: str, author: str, *, restart: bool = False) -> None:
+    def prepare(self, item_id: str, title: str, author: str, *, restart: bool = False) -> str:
+        """Open the book for reading. "" when it can be read, else what to tell."""
         self.flush()
-        path, book, mark = self.library.open(item_id, restart=restart)
-        if path.suffix.lower() == ".epub" and is_drm_protected(path):
-            raise EpubDrmError("This ebook is copy-protected (DRM), so I cannot read it aloud.")
+        try:
+            path, book, mark = self.library.open(item_id, restart=restart)
+            if path.suffix.lower() == ".epub" and is_drm_protected(path):
+                return "This ebook is copy-protected (DRM), so I cannot read it aloud."
+        except UnreadableBook as exc:
+            return str(exc)
+        except (PlaceError, SourceUnavailable) as exc:
+            log.warning("could not open a book: %s", type(exc).__name__)
+            return f"I couldn't reach where {title} or its reading place is kept, so I haven't started it."
         with self._open_lock:
             self._books_open[item_id] = _Open(EbookEntry(item_id, title, author, path), book, mark, mark.start)
+        return ""
 
     def get(self, item_id: str) -> EbookEntry | None:
         opened = self._books_open.get(item_id)

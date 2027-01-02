@@ -50,7 +50,7 @@ class FakeBooklore:
         self.books = {1: _record(1, "The Salt Almanac", "C. Compass", 50.0), 2: _record(2, "Harbour Lights", "Ida Sund", None)}
         self.paths: list[str] = []
         self.saved: list[dict[str, Any]] = []
-        self.koreader: dict[str, dict[str, Any]] = {}  # the places of the login a KOReader syncs with, by file hash
+        self.koreader: dict[str, Any] = {}  # the one place of the login a KOReader syncs with (one book is asked about)
         files = {i: epub_bytes(b["metadata"]["title"], b["metadata"]["authors"][0]) for i, b in self.books.items()}
         self.files = files
         owner = self
@@ -68,8 +68,7 @@ class FakeBooklore:
                 owner.paths.append(self.path)
                 if self.path.startswith("/api/koreader/"):
                     assert self.headers["x-auth-user"] == "device"
-                    place = owner.koreader.get(self.path.rsplit("/", 1)[1])
-                    return self._send(404) if place is None else self._send(200, json.dumps(place).encode())
+                    return self._send(200, json.dumps(owner.koreader).encode()) if owner.koreader else self._send(404)
                 if self.path.startswith("/api/v1/opds"):
                     return self._catalog()
                 parts = self.path.strip("/").split("/")[3:]
@@ -95,7 +94,7 @@ class FakeBooklore:
                 owner.paths.append(self.path)
                 assert self.headers["x-auth-user"] == "device"
                 body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
-                owner.koreader[body["document"]] = body
+                owner.koreader = body
                 self._send(200, b"{}")
 
             def do_POST(self) -> None:

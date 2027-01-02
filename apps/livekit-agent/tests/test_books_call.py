@@ -7,8 +7,6 @@ import dataclasses
 import sqlite3
 from pathlib import Path
 
-from onmysayso_books.mobi import read_book
-from onmysayso_books.place import TextPlace, partial_md5, position_to_xpointer
 from book_fakes import NARRATOR, PASSWORD, RATE, SENTENCES, FakeBooklore, FakeVoice, books_sections, epub_bytes
 from core_fixture import CoreProcess, wait_until
 from onmysayso_client.hearing import KnownBy
@@ -133,12 +131,7 @@ async def test_an_opds_catalog_and_a_koreader_login_are_enough(tmp_path: Path) -
     voice = FakeVoice()
     await voice.start()
     booklore = FakeBooklore()
-    copy = tmp_path / "copy.epub"
-    copy.write_bytes(booklore.files[1])
-    document = partial_md5(copy)
-    middle = read_book(copy).chapters[0].sentences[20]
-    xpointer, _ = position_to_xpointer(copy, TextPlace(middle.chapter_index, middle.anchor.paragraph, middle.anchor.char_start))
-    booklore.koreader[document] = {"percentage": middle.pct_start / 100, "progress": xpointer, "timestamp": 1.0}
+    booklore.koreader = {"percentage": 0.49, "progress": "/body/DocFragment[1]/body/p[21]/text().0", "timestamp": 1.0}
     books = {"owner": "Alice", "tts": {"host": "127.0.0.1", "port": voice.port},
              "opds": {"url": f"{booklore.url}/api/v1/opds", "user": "catalog", "password_env": "BOOKS_PW"},
              "koreader": {"url": f"{booklore.url}/api/koreader", "user": "device", "password_env": "BOOKS_PW"}}
@@ -151,7 +144,7 @@ async def test_an_opds_catalog_and_a_koreader_login_are_enough(tmp_path: Path) -
         await wait_until(lambda: len(voice.read) > 2 and len(line.sent) > 4 * RATE, 15)
         assert all(text not in voice.read for text in SENTENCES[:20])  # from the KOReader place, not the beginning
         await brain.reply("stop reading", [], ALICE, known_by=KnownBy("voice"))
-        await wait_until(lambda: booklore.koreader[document]["percentage"] > middle.pct_start / 100, 15)
+        await wait_until(lambda: booklore.koreader["percentage"] > 0.51, 15)
         assert not any("/auth/login" in p for p in booklore.paths)
     finally:
         await brain.close()
