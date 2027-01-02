@@ -62,6 +62,8 @@ _MASKS = tuple(re.compile(p, re.I) for p in (
     # from the word that announces a secret to the end: what follows can be worded in any way
     r"\b\w*(?:key|secret|token|password|passwd|passcode|passphrase|bearer|code|combination)s?\b.*",
     r"\bpins?\b.*",
+    r"\b(?:sk[-_]|ghp_|gho_|github_pat_|xox[abp]-|AKIA|AIza|syt_)[\w-]{4,}",
+    r"\beyJ[\w-]+\.[\w-]+\.[\w-]+",
     r"\b[a-z][a-z0-9+.-]*://\S+",
     r"\S+@\S+",
     r"[@!#][\w.=/+-]+:[\w.-]+",
@@ -69,8 +71,6 @@ _MASKS = tuple(re.compile(p, re.I) for p in (
     r"(?<![\w:])(?:[0-9a-f]{0,4}:){2,7}[0-9a-f]{0,4}",
     r"(?<![\w-])(?:[\w-]+\.)+[a-z]{2,}\b",
     r"(?<!\w)(?:~|[a-z]:)?[\\/][\w.-]+(?:[\\/][\w.-]*)*",
-    r"\b(?:sk[-_]|ghp_|gho_|github_pat_|xox[abp]-|AKIA|AIza|syt_)[\w-]{4,}",
-    r"\beyJ[\w-]+\.[\w-]+\.[\w-]+",
     r"\b(?=[\w+/=-]*\d)[\w+/=-]{16,}",
     r"\b\d{1,5}\s+(?:[\w'-]+\s+){0,3}(?:street|st|road|rd|avenue|ave|lane|ln|drive|court|way|place|boulevard|blvd)\b",
     r"\+?\d(?:[ .()-]{0,2}\d){3,}",
