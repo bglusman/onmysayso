@@ -7,7 +7,6 @@ logged), and the lifecycle of the core server process under test.
 
 from __future__ import annotations
 
-import fcntl
 import hashlib
 import json
 import os
@@ -17,14 +16,15 @@ import signal
 import socket
 import subprocess
 import sys
-import tempfile
 import time
 from pathlib import Path
 from typing import IO, Any
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "client_protocol"))
+sys.path.append(str(Path(__file__).resolve().parent.parent))  # server_ports.py
 from household_fakes import FAKE_HA_TOKEN, FakeHA, FakeLLM
+from server_ports import reserve_port
 from ws_client import Conn, open_ws, page_origin
 
 OFFICE_LIGHT_ENTITY = "light.office_lamp"
@@ -51,28 +51,6 @@ def core_env(environ: dict[str, str] | os._Environ[str] | None = None) -> dict[s
     """The scrubbed environment the core under test is started with (an allowlist of the caller's environment)."""
     src = os.environ if environ is None else environ
     return {k: v for k, v in src.items() if k in _ENV_KEEP or k.startswith(_ENV_KEEP_PREFIXES)}
-
-
-def free_port() -> int:
-    with socket.socket() as s:
-        s.bind(("127.0.0.1", 0))
-        return int(s.getsockname()[1])
-
-
-def reserve_port() -> tuple[int, IO[bytes]]:
-    """A free port that no other harness, in this process or another, is given until the returned lock file is closed.
-
-    A port is only free until somebody binds it, and the core binds it a second or so later. Two test workers given the same
-    one would both find it listening, and one of them would then talk to the other's core (which refuses its tokens)."""
-    while True:
-        port = free_port()
-        lock = (Path(tempfile.gettempdir()) / f"onmysayso-test-port-{port}.lock").open("ab")
-        try:
-            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
-            lock.close()
-        else:
-            return port, lock
 
 
 def wait_listening(port: int, proc: subprocess.Popen[bytes], seconds: float = 20.0) -> None:

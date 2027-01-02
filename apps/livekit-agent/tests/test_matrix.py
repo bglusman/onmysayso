@@ -43,6 +43,24 @@ async def serve(hs: FakeHomeserver):
         await runner.cleanup()
 
 
+async def until(pred, task=None):
+    """Wait for the result itself, however slow the machine: the 30 s only end a test that would hang."""
+    async with asyncio.timeout(30):
+        while not pred():
+            if task is not None and task.done():
+                task.result()  # its own error says more than a time-out
+                raise AssertionError("it ended before the result came")
+            await asyncio.sleep(0.01)
+
+
+def joined_call(hs):
+    return any(x["json"] and x["json"].get("application") == "m.call" for x in hs.calls)
+
+
+def requests(hs, end):
+    return sum(x["path"].endswith(end) for x in hs.calls)
+
+
 def mcfg(url="http://127.0.0.1:1", **kw):
     return parse_matrix({"matrix": {**RAW_M, "homeserver_url": url, **kw}})
 
@@ -422,7 +440,7 @@ async def test_membership_schedules_the_delayed_leave_first_then_joins_then_keep
         c = MatrixClient(url, TOKEN)
         pub = MembershipPublisher(c, m, ROOM, [{"type": "livekit", "livekit_service_url": "wss://s"}])
         await pub.start()
-        await asyncio.sleep(0.25)
+        await until(lambda: requests(hs, "/delayed_events/delay1/restart") >= 2)
         await pub.stop()
         await c.close()
     key = R.state_key(BOT, DEVICE)
@@ -467,16 +485,17 @@ async def test_sticky_membership_sends_a_sticky_event_and_a_leave():
 async def test_the_join_is_refreshed_before_it_expires_and_a_sticky_one_before_its_shorter_lifetime():
     for membership, expires, advance, sends in (("legacy", 600_000, 301.0, "state"), ("sticky", 14_400_000, 1801.0, "send")):
         hs = FakeHomeserver()
-        clk = [10_000.0]
+        clk, looks = [10_000.0], []
         async with serve(hs) as url:
             c = MatrixClient(url, TOKEN)
             m = mcfg(url, membership=membership, membership_expires_ms=expires, delayed_leave_ms=200, restart_ms=20)
-            pub = MembershipPublisher(c, m, ROOM, [], clock=lambda clk=clk: clk[0])
+            pub = MembershipPublisher(c, m, ROOM, [], clock=lambda clk=clk, looks=looks: looks.append(1) or clk[0])
             await pub.start()
-            await asyncio.sleep(0.15)
+            seen = len(looks)
+            await until(lambda seen=seen, looks=looks: len(looks) >= seen + 3)  # the keep-alive has looked at the clock again
             first = len(joins(hs, membership))
             clk[0] += advance  # past half the membership's lifetime (a sticky one lives at most an hour)
-            await asyncio.sleep(0.15)
+            await until(lambda hs=hs, membership=membership: len(joins(hs, membership)) >= 2)
             await pub.stop()
             await c.close()
         assert first == 1 and len(joins(hs, membership)) >= 2, (membership, sends)
@@ -511,11 +530,10 @@ async def test_two_failed_restarts_are_survived_and_three_in_a_row_lose_the_memb
             await pub.start()
             for fails in pattern:
                 hs.fail_restart_n = fails
-                for _ in range(100):
-                    await asyncio.sleep(0.02)
-                    if hs.fail_restart_n == 0 or pub.lost.is_set():
-                        break
-                await asyncio.sleep(0.08)  # at least one successful restart after the failures
+                await until(lambda: hs.fail_restart_n == 0 or pub.lost.is_set())
+                # the next restart succeeds, and the one after it is only asked for once that answer was taken in
+                seen = requests(hs, "/restart")
+                await until(lambda seen=seen: requests(hs, "/restart") >= seen + 2 or pub.lost.is_set())
             lost = pub.lost.is_set()
             await pub.stop()
             await c.close()
@@ -535,7 +553,7 @@ async def test_an_older_server_that_only_knows_the_delay_query_parameter_is_driv
         c = MatrixClient(url, TOKEN)
         pub = MembershipPublisher(c, mcfg(url, delayed_leave_ms=200, restart_ms=20), ROOM, [])
         await pub.start()
-        await asyncio.sleep(0.1)
+        await until(lambda: {"action": "restart"} in [x["json"] for x in hs.calls])
         await pub.stop()
         await c.close()
     sched = [x for x in hs.calls if x["query"].get("org.matrix.msc4140.delay")]
@@ -667,19 +685,29 @@ async def test_a_200_reply_without_a_delay_id_degrades_instead_of_aborting_the_j
 async def test_the_degraded_membership_is_refreshed_as_a_fake_clock_moves():
     hs = FakeHomeserver()
     hs.delayed = "none"
-    clk = [10_000.0]
+    clk, looks = [10_000.0], []
+
+    def clock():
+        looks.append(1)
+        return clk[0]
+
+    async def kept_alive():  # it has looked at the clock again, more than once
+        seen = len(looks)
+        await until(lambda: len(looks) >= seen + 3)
+
     async with serve(hs) as url:
         c = MatrixClient(url, TOKEN)
         pub = MembershipPublisher(c, mcfg(url, fallback_expires_ms=40_000, restart_ms=20, delayed_leave_ms=100),
-                                  ROOM, [], clock=lambda: clk[0])
+                                  ROOM, [], clock=clock)
         await pub.start()
-        await asyncio.sleep(0.1)
+        await kept_alive()
         assert len(joins(hs, "legacy")) == 1
         clk[0] += 19.0  # still inside the first half of the 40 s lifetime
-        await asyncio.sleep(0.1)
+        await kept_alive()
         assert len(joins(hs, "legacy")) == 1
         clk[0] += 2.0   # past half of it
-        await asyncio.sleep(0.1)
+        await until(lambda: len(joins(hs, "legacy")) >= 2)
+        await kept_alive()
         assert len(joins(hs, "legacy")) == 2 and pub.degraded
         stamps = [x["json"]["created_ts"] for x in joins(hs, "legacy")]
         assert stamps[1] > stamps[0] and all(x["json"]["expires"] == 40_000 for x in joins(hs, "legacy"))
@@ -754,10 +782,7 @@ async def test_the_published_transport_is_the_sfu_url_clients_discover_and_an_ex
     async with serve(hs) as url:
         s, _, core, connected, c = session_for(url, hs, allow_unencrypted_rooms=True, sfu_url="wss://override.example.test")
         task = asyncio.create_task(s.run())
-        for _ in range(100):
-            if connected:
-                break
-            await asyncio.sleep(0.02)
+        await until(lambda: connected, task)
         s.stop.set()
         await asyncio.wait_for(task, 5)
         await c.close()
@@ -812,10 +837,7 @@ async def test_an_unencrypted_call_is_joined_when_allowed_publishes_membership_a
     async with serve(hs) as url:
         s, room, core, connected, c = session_for(url, hs, allow_unencrypted_rooms=True)
         task = asyncio.create_task(s.run())
-        for _ in range(100):
-            if any(x["method"] == "PUT" and x["json"] and x["json"].get("application") == "m.call" for x in hs.calls):
-                break
-            await asyncio.sleep(0.02)
+        await until(lambda: joined_call(hs) and core.transports and room.published, task)
         assert connected == [("wss://sfu.example.test", "jwt-for-test", None)]
         assert core.transports and room.published  # the core runs on the LiveKit transport
         assert core.built_with == {"room": ROOM}  # the brain gets the room id (metadata.room: one memory session per room)
@@ -917,10 +939,7 @@ async def test_a_lost_membership_ends_the_call_and_marks_it_failed():
     async with serve(hs) as url:
         s, room, core, _, c = session_for(url, hs, allow_unencrypted_rooms=True, delayed_leave_ms=200, restart_ms=20)
         task = asyncio.create_task(s.run())
-        for _ in range(100):
-            if any(x["json"] and x["json"].get("application") == "m.call" for x in hs.calls):
-                break
-            await asyncio.sleep(0.02)
+        await until(lambda: joined_call(hs), task)
         hs.fail_restart = True
         await asyncio.wait_for(task, 5)
         await c.close()
@@ -978,12 +997,9 @@ async def test_the_session_refreshes_who_may_be_heard_when_the_membership_change
         s, room, core, connected, c = session_for(url, hs, allow_unencrypted_rooms=True)
         s._transport_kwargs = {"audio_stream": stream_factory, "audio_source": FakeSource, "make_track": lambda n, src: ("t", n, src)}
         task = asyncio.create_task(s.run())
-        for _ in range(100):
-            if room.handlers.get("track_subscribed"):
-                break
-            await asyncio.sleep(0.02)
+        await until(lambda: room.handlers.get("track_subscribed"), task)
         room.emit("track_subscribed", *audio(), participant(alice_lk))
-        await asyncio.sleep(0.2)
+        await until(lambda: streams, task)
         assert len(streams) == 1 and not streams[0].closed
         await s.refresh()
         assert not streams[0].closed  # nothing changed: nothing happens
@@ -1084,10 +1100,7 @@ async def test_the_sync_loop_joins_only_after_a_sync_names_the_room_and_ignores_
     hs.syncs = [{"next_batch": "s1"}, call_starts, names_the_room]
     async with serve(hs) as url:
         w = watcher(url)
-        task = asyncio.create_task(w.run())
-        await asyncio.sleep(0.25)
-        task.cancel()
-        await asyncio.gather(task, return_exceptions=True)
+        await run_watcher(w, hs)
     assert seen == {"before_naming": 0, "after_other_room_sync": 0}  # the member existed but no sync had named the room
     assert [s.room_id for s in SpySession.created] == [ROOM]
     assert not [c for c in hs.calls if "!other:" in c["path"]]  # a room outside the allowlist is never even read
@@ -1104,10 +1117,7 @@ async def test_an_invite_to_an_allowlisted_room_is_accepted_and_one_to_any_other
     async with serve(hs) as url:
         w = watcher(url)
         with caplog.at_level(logging.INFO, logger="livekit_agent.matrix"):
-            task = asyncio.create_task(w.run())
-            await asyncio.sleep(0.3)
-            task.cancel()
-            await asyncio.gather(task, return_exceptions=True)
+            await run_watcher(w, hs)
     assert hs.joins == [ROOM] and "accepted the invite to allowlisted room" in caplog.text
     assert not [c for c in hs.calls if "stranger" in c["path"]]
 
@@ -1121,11 +1131,13 @@ async def test_a_failed_call_is_retried_when_the_cooldown_ends_without_any_new_e
             w._clock = time.time  # a real clock: the cooldown is real time here
             SpySession.ends = ends
             await w.evaluate(ROOM)
-            await asyncio.sleep(0.1)
+            await until(lambda w=w: not w.in_calls)
             assert len(SpySession.created) == 1
             SpySession.ends = "stop"
-            await asyncio.sleep(0.5)  # no sync event, no evaluate() call: only the watcher's own retry can start a session
-            assert (len(SpySession.created) == 2) is retried, ends
+            if retried:  # no sync event, no evaluate() call: only the watcher's own retry can start a session
+                await until(lambda: len(SpySession.created) == 2)
+            else:  # and a refused one has set nothing going that could
+                assert not w._tasks and len(SpySession.created) == 1
             await w.shutdown()
 
 
@@ -1142,7 +1154,7 @@ async def test_a_call_that_starts_while_the_previous_one_is_tearing_down_is_join
         hs.state[ROOM].append(member(KID, "KD"))  # a new call starts while the old session is still unwinding
         await w.evaluate(ROOM)
         assert len(SpySession.created) == 1  # the old one is still counted as running
-        await asyncio.sleep(0.5)
+        await until(lambda: len(SpySession.created) == 2)
         assert first.stop.is_set() and len(SpySession.created) == 2  # joined once the old one finished, with no new event
         await w.shutdown()
 
@@ -1157,7 +1169,7 @@ async def test_a_failed_or_refused_join_is_not_retried_on_every_event_until_the_
         w._clock = lambda: now[0]
         SpySession.ends = ends
         await w.evaluate(ROOM)
-        await asyncio.sleep(0.05)
+        await until(lambda: not w.in_calls)
         for _ in range(5):  # a burst of room events right after
             await w.evaluate(ROOM)
         assert len(SpySession.created) == 1
@@ -1222,7 +1234,7 @@ async def test_a_call_already_running_when_the_agent_starts_is_joined_by_the_fir
     async with serve(hs) as url:
         w = watcher(url)
         task = asyncio.create_task(w.run())
-        await asyncio.sleep(0.3)
+        await until(lambda: SpySession.created, task)
         assert [s.room_id for s in SpySession.created] == [ROOM]  # no sync event named the room: only the first pass saw it
         task.cancel()
         await asyncio.gather(task, return_exceptions=True)
@@ -1233,10 +1245,7 @@ async def test_service_mode_goes_through_the_call_session_with_an_openid_token_a
     async with serve(hs) as url:
         s, room, core, connected, c = session_for(url, hs, allow_unencrypted_rooms=True, jwt_mode="service", jwt_service_url=url + "/svc")
         task = asyncio.create_task(s.run())
-        for _ in range(100):
-            if any(x["json"] and x["json"].get("application") == "m.call" for x in hs.calls):
-                break
-            await asyncio.sleep(0.02)
+        await until(lambda: joined_call(hs), task)
         s.stop.set()
         await asyncio.wait_for(task, 5)
         await c.close()
@@ -1264,10 +1273,7 @@ async def test_a_cleartext_sfu_url_off_the_house_network_is_refused_wherever_it_
         s, _, _, connected, c = session_for(url, hs, **kw)
         task = asyncio.create_task(s.run())
         if how == "override_ok":
-            for _ in range(100):
-                if connected:
-                    break
-                await asyncio.sleep(0.02)
+            await until(lambda: connected, task)
             s.stop.set()
             await asyncio.wait_for(task, 5)
             assert connected[0][0] == "ws://192.0.2.7:7880"
@@ -1317,13 +1323,14 @@ async def test_sigterm_ends_the_run_cleanly_through_the_watchers_shutdown():
     state = {}
 
     async def work():
+        state["started"] = True  # only now is the signal sure to be caught
         try:
             await asyncio.sleep(30)
         finally:
             state["cleaned"] = True
 
     async def poke():
-        await asyncio.sleep(0.1)
+        await until(lambda: "started" in state)
         os.kill(os.getpid(), signal.SIGTERM)
 
     previous = signal.signal(signal.SIGTERM, lambda *a: state.setdefault("unhandled", True))  # never kill the test runner
@@ -1333,7 +1340,7 @@ async def test_sigterm_ends_the_run_cleanly_through_the_watchers_shutdown():
         await poker
     finally:
         signal.signal(signal.SIGTERM, previous)
-    assert state == {"cleaned": True}
+    assert state == {"started": True, "cleaned": True}
 
 
 async def test_the_session_stops_the_core_before_it_clears_the_membership_and_leaves_the_call():
@@ -1362,10 +1369,7 @@ async def test_the_session_stops_the_core_before_it_clears_the_membership_and_le
         MembershipPublisher.stop = spy_stop
         try:
             task = asyncio.create_task(s.run())
-            for _ in range(100):
-                if any(x["json"] and x["json"].get("application") == "m.call" for x in hs.calls):
-                    break
-                await asyncio.sleep(0.02)
+            await until(lambda: joined_call(hs), task)
             s.stop.set()
             await asyncio.wait_for(task, 5)
         finally:
@@ -1403,10 +1407,7 @@ async def test_failed_attempts_are_retried_with_a_growing_delay_up_to_a_cap():
         w._max_backoff_s = 50.0
         SpySession.ends = "crash"
         await w.evaluate(ROOM)
-        for _ in range(100):
-            await asyncio.sleep(0.02)
-            if len(delays) >= 6:
-                break
+        await until(lambda: len(delays) >= 6)
         await w.shutdown()
     assert delays[:6] == [10.0, 20.0, 40.0, 50.0, 50.0, 50.0]
 
@@ -1431,7 +1432,7 @@ async def test_a_room_that_could_not_be_read_is_retried_and_joined_without_a_new
         w = watcher(url, cooldown_s=0.01, sleep=quick)
         await w.evaluate(ROOM)
         assert SpySession.created == []
-        await asyncio.sleep(0.3)
+        await until(lambda: SpySession.created)
         assert [s.room_id for s in SpySession.created] == [ROOM]
         await w.shutdown()
 
@@ -1454,10 +1455,7 @@ async def test_an_unreadable_room_is_retried_with_a_doubling_delay_up_to_the_cap
         w = watcher(url, cooldown_s=10.0, sleep=fake_sleep)
         w._max_backoff_s = 50.0
         await w.evaluate(ROOM)
-        for _ in range(200):
-            await asyncio.sleep(0.01)
-            if len(delays) >= 6:
-                break
+        await until(lambda: len(delays) >= 6)
         await w.shutdown()
     assert delays[:6] == [10.0, 20.0, 40.0, 50.0, 50.0, 50.0]
 
@@ -1495,10 +1493,7 @@ async def test_a_room_that_becomes_encrypted_mid_call_ends_the_call_when_no_key_
     async with serve(hs) as url:
         s, room, core, connected, c = session_for(url, hs, allow_unencrypted_rooms=True)
         task = asyncio.create_task(s.run())
-        for _ in range(100):
-            if s.joined:
-                break
-            await asyncio.sleep(0.02)
+        await until(lambda: s.joined, task)
         await s.refresh()
         assert not s.stop.is_set()  # still unencrypted: the call goes on
         hs.state[ROOM].append(event("m.room.encryption", "@admin:example.test", {"algorithm": "m.megolm.v1.aes-sha2"}))
@@ -1630,15 +1625,9 @@ async def test_an_encryption_event_alone_wakes_the_running_call_and_makes_it_lea
         w = Watcher(lk_cfg(), mcfg(url, allow_unencrypted_rooms=True, delayed_leave_ms=400, restart_ms=100, resolve_wait_s=0),
                     MatrixClient(url, TOKEN), lambda c: None, session_factory=factory, clock=time.time)
         task = asyncio.create_task(w.run())
-        for _ in range(150):
-            await asyncio.sleep(0.02)
-            if sessions and sessions[0].joined:
-                break
+        await until(lambda: sessions and sessions[0].joined, task)
         hs.syncs.append(becomes_encrypted)  # only now: the call is running when the room turns encrypted
-        for _ in range(150):
-            await asyncio.sleep(0.02)
-            if sessions and sessions[0].stop.is_set():
-                break
+        await until(lambda: sessions[0].stop.is_set() and room.disconnected, task)
         task.cancel()
         await asyncio.gather(task, return_exceptions=True)
     assert sessions and sessions[0].joined and sessions[0].stop.is_set() and sessions[0].refused
@@ -1760,11 +1749,15 @@ def dm_watcher(url, tmp_path, accept=(FRIEND,), auto=True, **kw):
     return w
 
 
-async def run_watcher(w, secs=0.3):
+async def run_watcher(w, hs, done=lambda: True):
+    """Run the watcher until it has handled every scripted sync (only then does it ask for the next one) and until
+    ``done``, then stop it and close its connection."""
+    wanted = requests(hs, "/sync") + len(hs.syncs) + 1
     task = asyncio.create_task(w.run())
-    await asyncio.sleep(secs)
+    await until(lambda: requests(hs, "/sync") >= wanted and done(), task)
     task.cancel()
     await asyncio.gather(task, return_exceptions=True)
+    await w._c.close()
 
 
 def test_dm_settings_default_to_off_and_are_validated():
@@ -1783,7 +1776,7 @@ async def test_a_direct_invite_from_a_listed_account_is_accepted_and_the_room_le
     hs.syncs = [dm_invite()]
     async with serve(hs) as url:
         w = dm_watcher(url, tmp_path)
-        await run_watcher(w)
+        await run_watcher(w, hs)
         assert hs.joins == [DM] and DM in w.rooms
         again = dm_watcher(url, tmp_path)  # a restart: remembered from the state file, not from the site file
         assert DM in again.rooms and DM not in mcfg(url).rooms
@@ -1804,11 +1797,14 @@ async def test_other_invites_are_not_accepted(tmp_path, sender, direct, accept, 
     hs = FakeHomeserver()
     hs.syncs = [dm_invite(sender, direct)]
     async with serve(hs) as url:
+        hs.state[DM] = [power(), member(FRIEND, "FD")]  # a call is on: a watcher that had learned the room would join it
         w = dm_watcher(url, tmp_path, accept=accept, auto=auto)
-        await run_watcher(w)
+        await run_watcher(w, hs)
         assert hs.joins == [] and DM not in w.rooms
-        await w.evaluate(DM)
+        after = dm_watcher(url, tmp_path, accept=accept, auto=auto)  # a stopped watcher evaluates nothing: ask a new one
+        await after.evaluate(DM)
         assert SpySession.created == [] and not [c for c in hs.calls if DM in c["path"]]
+        await after.shutdown()
 
 
 async def test_an_encrypted_direct_chat_is_refused_with_one_explanation_in_the_room(tmp_path):
@@ -1817,13 +1813,13 @@ async def test_an_encrypted_direct_chat_is_refused_with_one_explanation_in_the_r
     hs.syncs = [dm_invite(), dm_invite()]
     async with serve(hs) as url:
         w = dm_watcher(url, tmp_path)
-        await run_watcher(w, 0.5)
+        await run_watcher(w, hs)
         notes = [c for c in hs.calls if c["method"] == "PUT" and f"/rooms/{DM}/send/m.room.message/" in c["path"]]
         assert DM not in w.rooms and len(notes) == 1  # asked twice, told once
         assert notes[0]["json"]["msgtype"] == "m.notice" and "encrypted" in notes[0]["json"]["body"]
         again = dm_watcher(url, tmp_path)
         hs.syncs = [dm_invite()]
-        await run_watcher(again, 0.3)
+        await run_watcher(again, hs)
         assert len([c for c in hs.calls if "/send/m.room.message/" in c["path"]]) == 1  # not after a restart either
         assert DM not in again.rooms
 
@@ -1838,7 +1834,7 @@ async def test_a_listed_account_that_invited_somebody_else_does_not_vouch_for_th
     hs.syncs = [sync]
     async with serve(hs) as url:
         w = dm_watcher(url, tmp_path)
-        await run_watcher(w)
+        await run_watcher(w, hs)
         assert hs.joins == [] and DM not in w.rooms
 
 
@@ -1896,7 +1892,7 @@ async def test_a_direct_chat_whose_state_cannot_be_read_after_joining_is_not_los
         w._c.room_state = flaky
         if encrypted:
             w._factory = CallSession
-        await run_watcher(w)
+        await run_watcher(w, hs, done=(lambda: not w.in_calls) if encrypted else (lambda: True))
         assert failed == [DM]
         if encrypted:  # refused at the call, as for a chat encrypted later
             assert not [c for c in hs.calls if "get_token" in c["path"]]
@@ -1913,7 +1909,8 @@ async def test_a_direct_chat_encrypted_after_it_was_accepted_is_refused_at_the_c
         w = dm_watcher(url, tmp_path, allow_unencrypted_rooms=True)
         w._factory = CallSession
         await w.evaluate(DM)
-        await asyncio.sleep(0.2)
+        assert DM in w._calls  # a call was tried
+        await until(lambda: not w.in_calls)
         assert w.in_calls == set() and not [c for c in hs.calls if "get_token" in c["path"]]
         await w.shutdown()
 
@@ -1922,25 +1919,25 @@ async def test_the_display_name_is_set_only_when_it_differs(tmp_path):
     hs = FakeHomeserver()
     async with serve(hs) as url:
         w = watcher(url, display_name="Librarian")
-        await run_watcher(w, 0.2)
+        await run_watcher(w, hs)
         assert hs.displayname == {BOT: "Librarian"}
         n = len([c for c in hs.calls if c["method"] == "PUT" and "displayname" in c["path"]])
-        await run_watcher(watcher(url, display_name="Librarian"), 0.2)
+        await run_watcher(watcher(url, display_name="Librarian"), hs)
         assert len([c for c in hs.calls if c["method"] == "PUT" and "displayname" in c["path"]]) == n  # already right
     hs2 = FakeHomeserver()
     async with serve(hs2) as url:
-        await run_watcher(watcher(url), 0.2)
+        await run_watcher(watcher(url), hs2)
         assert not [c for c in hs2.calls if "displayname" in c["path"]]  # not configured: not touched
 
 
 async def test_sync_sees_every_room_only_when_direct_chats_are_accepted(tmp_path):
     hs = FakeHomeserver()
     async with serve(hs) as url:
-        await run_watcher(dm_watcher(url, tmp_path), 0.2)
+        await run_watcher(dm_watcher(url, tmp_path), hs)
         flt = json.loads([c for c in hs.calls if c["path"].endswith("/sync")][0]["query"]["filter"])
         assert "rooms" not in flt["room"]
         hs.calls.clear()
-        await run_watcher(watcher(url), 0.2)
+        await run_watcher(watcher(url), hs)
         flt = json.loads([c for c in hs.calls if c["path"].endswith("/sync")][0]["query"]["filter"])
         assert flt["room"]["rooms"] == [ROOM]
 
@@ -1970,10 +1967,7 @@ async def test_tuwunel_transports_discovery_connects_the_call_session_to_the_adv
     async with serve(hs) as url:
         s, room, core, connected, c = session_for(url, hs, allow_unencrypted_rooms=True)
         task = asyncio.create_task(s.run())
-        for _ in range(100):
-            if task.done() or any(x["method"] == "PUT" and x["json"] and x["json"].get("application") == "m.call" for x in hs.calls):
-                break
-            await asyncio.sleep(0.02)
+        await until(lambda: task.done() or joined_call(hs))
         s.stop.set()
         try:
             await asyncio.wait_for(task, 5)
@@ -2005,10 +1999,7 @@ async def test_tuwunel_discovered_urls_keep_wss_and_jwt_service_rules(case):
         task = asyncio.create_task(s.run())
         try:
             if case in ("wk_wss", "house_ws"):
-                for _ in range(100):
-                    if task.done() or connected:
-                        break
-                    await asyncio.sleep(0.02)
+                await until(lambda: task.done() or connected)
                 s.stop.set()
                 await asyncio.wait_for(task, 5)
                 expected = "wss://wk-sfu.example.test" if case == "wk_wss" else "ws://192.0.2.7:7880"
@@ -2117,16 +2108,10 @@ async def test_a_call_in_a_v12_room_is_joined_and_left_end_to_end():
         w = Watcher(lk_cfg(), m, c, lambda _c: None, session_factory=factory, clock=time.time)
         task = asyncio.create_task(w.run())
         try:
-            for _ in range(150):
-                await asyncio.sleep(0.02)
-                if hs.joins == [ROOM_V12]:
-                    break
+            await until(lambda: hs.joins == [ROOM_V12], task)
             assert hs.joins == [ROOM_V12]
             hs.syncs.append(alice_calls)
-            for _ in range(150):
-                await asyncio.sleep(0.02)
-                if sessions and sessions[0].joined:
-                    break
+            await until(lambda: sessions and sessions[0].joined, task)
             assert sessions and sessions[0].joined
             key = R.state_key(BOT, DEVICE)
             live = [e for e in hs.state[ROOM_V12] if e["type"] == R.CALL_MEMBER and e["state_key"] == key]
