@@ -312,6 +312,7 @@ def test_adult_newcomer_can_use_light_and_never_gets_high_harm(tmp_path: Path) -
 
     async def run() -> None:
         try:
+            cb.voice_newcomer_most = "adult"  # as after the connection made at startup
             acct = await picker.pick(b"")
             assert acct == ROBIN_ACCT and picker.ceiling is Tier.ADULT
             access = access_for(Tier.ADULT, None)
@@ -485,6 +486,7 @@ def test_role_lowered_takes_effect_on_open_connection(tmp_path: Path) -> None:
 
     async def run() -> None:
         try:
+            cb.voice_newcomer_most = "adult"  # as after the connection made at startup
             # Turn 1: adult -> light works on socket 0.
             acct = await picker.pick(b"")
             assert acct == ROBIN_ACCT and picker.ceiling is Tier.ADULT

@@ -16,7 +16,7 @@ from pathlib import Path
 
 import numpy as np
 
-from onmysayso_voice.speakerid.policy import ROLE_TIER, Decision, Policy, ProfileStore, Role, VoiceChannel, close_map, decide, unclear_pair
+from onmysayso_voice.speakerid.policy import ROLE_TIER, Decision, Policy, ProfileStore, Role, VoiceChannel, close_map, counted_roles, decide, unclear_pair
 from onmysayso_voice.speakerid.windows import MODEL_RATE
 
 log = logging.getLogger("onmysayso_voice.speakerid.picker")
@@ -97,13 +97,14 @@ class VoicePicker:
                  policy: Policy | None = None, keep_s: float = 180.0, stay_threshold: float = 0.15, judge_s: float = 2.5, close_call_ends: bool = False,
                  short_threshold: float = 0.3, joined: Policy | None = None, sessions: Callable[[], bool] = lambda: True,
                  channel: VoiceChannel = VoiceChannel.HOUSE, sounds_alike: Collection[Collection[str]] = (),
+                 newcomer_most: Callable[[], Role | None] = lambda: None,
                  clock: Callable[[], float] = time.monotonic) -> None:
         if not accounts:
             raise ValueError("nobody to tell apart")
         if missing := sorted(set(accounts) - set(store.roles)):
             raise ValueError(f"no enrolled voice for: {', '.join(missing)}")
         self._embed, self._store, self._accounts, self._unknown = embed, store, dict(accounts), unknown
-        self._channel = channel
+        self._channel, self._newcomer_most = channel, newcomer_most
         self._policy, self._keep_s, self._clock = policy or Policy(), keep_s, clock
         self._sessions, self._close_call_ends = sessions, close_call_ends
         self._stay_threshold, self._judge_s, self._short_threshold = stay_threshold, judge_s, short_threshold
@@ -170,6 +171,9 @@ class VoicePicker:
                 self._last, self._unclear = None, []
             return self._unknown
 
+    def _roles(self) -> dict[str, Role]:
+        return counted_roles(self._store.roles, self._store.introduced, self._newcomer_most())
+
     async def clearly(self, pcm: bytes) -> str | None:
         """The account this sound alone is recognized as, None when it cannot be told. Leaves everything as it was: not the turn's
         answer, only a question between turns ("is that still the one who asked?")."""
@@ -178,7 +182,7 @@ class VoicePicker:
             if not len(x):
                 return None
             scores = self._store.scores(self._embed(x), channel=self._channel)
-            d = decide(scores, self._store.roles, len(x) / MODEL_RATE, self._policy)
+            d = decide(scores, self._roles(), len(x) / MODEL_RATE, self._policy)
             if d.label is None or unclear_pair(d.label, scores, self._close_pairs, self._policy.margin):
                 return None
             return self._accounts.get(d.label)
@@ -193,7 +197,7 @@ class VoicePicker:
         seconds, now = len(x) / MODEL_RATE, self._clock()
         scores = self._store.scores(self._embed(x), channel=self._channel) if len(x) else {}
         self._judged_by = [(scores, self._policy.margin)]
-        d = decide(scores, self._store.roles, seconds, self._policy) if len(x) else Decision.fail_closed("no_audio")
+        d = decide(scores, self._roles(), seconds, self._policy) if len(x) else Decision.fail_closed("no_audio")
         best = max(scores, key=lambda n: scores[n], default="")
         voice, why, how = d.label, d.reason, "voice"
         unclear = d.reason in ("too_short", "below_threshold") and self._keep_s > 0 and self._sessions()
@@ -298,7 +302,7 @@ class VoicePicker:
             return None, hits, False
         both = np.concatenate([*(c for c, _ in unclear), x])
         joined_scores = self._store.scores(self._embed(both), channel=self._channel)
-        jd = decide(joined_scores, self._store.roles, len(both) / MODEL_RATE, self._joined)
+        jd = decide(joined_scores, self._roles(), len(both) / MODEL_RATE, self._joined)
         log.info("with %d unclear turns before (%s): best %.2f, ahead by %.2f, %.1f s", len(unclear), jd.reason, jd.confidence, jd.margin_to_next,
                  len(both) / MODEL_RATE)
         if jd.label == best:
@@ -318,7 +322,7 @@ class VoicePicker:
         other = max((s for n, s in scores.items() if n != name), default=-1.0)
         if other >= self._policy.threshold and other >= own:
             return None  # another voice, but too short to be recognized or too close to a third: this turn is nobody's
-        tiers = {n: ROLE_TIER[role] for n, role in self._store.roles.items()}
+        tiers = {n: ROLE_TIER[role] for n, role in self._roles().items()}
         if self._close_call_ends and any(tiers[n] < tiers[name] for n in self._could_be(name, scores)):
             return None
         return None if seconds >= self._judge_s and own < self._stay_threshold else name

@@ -259,6 +259,7 @@ class _CoreClient:
         self.knows_smoke_check = False  # the core honours hello.smoke and keeps household timers off this connection
         self.announce_ha_only = False  # the core announces timers only through Home Assistant (no websocket notify)
         self.voice_newcomers_can_manage = False  # household setting: voice-introduced people may introduce/change/forget others
+        self.voice_newcomer_most: str | None = None  # household setting: the most they count as; None: the core does not say
         self.router_features: tuple[str, ...] = ()
         self.web_voice: str | None = None  # on smoke checks: on, text_only, off or down; None when the core does not say
         self.on_connected: Callable[[], None] | None = None
@@ -377,7 +378,13 @@ class _CoreClient:
             self.knows_voice_sessions = "voice_session" in features
             self.knows_smoke_check = "smoke_check" in features
             self.announce_ha_only = "announce_ha_only" in features
-            self.voice_newcomers_can_manage = "voice_newcomers_can_manage" in features
+            # One feature says both. A core that does not name the kind lets nobody introduced by voice manage others.
+            self.voice_newcomer_most, self.voice_newcomers_can_manage = None, False
+            for kind in ("child", "teen", "adult"):  # most protective first
+                manages = f"voice_newcomers_{kind}_manage" in features
+                if manages or f"voice_newcomers_{kind}" in features:
+                    self.voice_newcomer_most, self.voice_newcomers_can_manage = kind, manages
+                    break
             self.router_features = tuple(
                 f for f in features
                 if f in ("router_hosted", "router_local", "router_timers", "router_off", "router_none")
@@ -1092,6 +1099,9 @@ class CoreBrain:
         self.knows_smoke_check = False  # by what the core said when a connection was last made
         self.announce_ha_only = False  # by what the core said when a connection was last made
         self.voice_newcomers_can_manage = False  # by what the core said when a connection was last made
+        # by what the core said when a connection was last made; until one was, nobody introduced by voice counts as more than a child
+        self.voice_newcomer_most: str | None = "child"
+        self._limit_heard = False
         self.router_features: tuple[str, ...] = ()
         self.web_voice: str | None = None  # on smoke checks: on, text_only, off or down; None when the core does not say
         self.last_protocol_error: str | None = None
@@ -1263,6 +1273,8 @@ class CoreBrain:
                 self.knows_smoke_check = client.knows_smoke_check
                 self.announce_ha_only = client.announce_ha_only
                 self.voice_newcomers_can_manage = client.voice_newcomers_can_manage
+                self.voice_newcomer_most = client.voice_newcomer_most
+                self._limit_heard = True
                 self.router_features = client.router_features
                 self.web_voice = client.web_voice
                 self.core_version = client.core_version
@@ -1406,6 +1418,12 @@ class CoreBrain:
             await client.close()
             return "core_down"
         return None
+
+    async def learn_newcomer_limit(self, identity: str) -> None:
+        """Connect as ``identity`` unless the core has said already what newcomers count as, for a transport that does not
+        connect at startup. When it cannot be reached they stay children, and the next turn asks again."""
+        if not self._limit_heard:
+            await self.ensure_connected(identity)
 
     async def check_voice_name(self, name: str) -> str | None:
         """Ask the core whether a fresh voice-introduced account for ``name`` would be accepted."""
