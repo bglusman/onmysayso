@@ -30,6 +30,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from household.brain import build_household_config
+from household.programs import STARTED
 from household.config import parse_config
 from household.skill_offers import build_clash_groups
 from household.skill_spec import SkillRegistry
@@ -87,6 +88,7 @@ def _make_app(
     local_decision_client: Any = None,
     llm_client: Any = None,
     adult_one_caps: str | None = None,
+    programs: dict[str, Any] | None = None,
 ) -> tuple[Any, Any, Any, FakeTodoHa, ListSkill]:
     llm = llm_client if llm_client is not None else FakeLLM()
     ha = fake_ha if fake_ha is not None else FakeTodoHa()
@@ -137,6 +139,8 @@ def _make_app(
         raw["skills"] = {"lists": list_settings}
     if policy_cfg is not None:
         raw["policy"] = policy_cfg
+    if programs is not None:
+        raw["programs"] = programs
 
     hh_cfg = parse_config(raw, _config_dir=tmp_path)
     store = FormStore(clock=clock) if clock is not None else FormStore()
@@ -1403,9 +1407,10 @@ def test_adult_with_private_memory_facts(tmp_path: Path) -> None:
             await cfg_l.brain.shutdown()
 
     asyncio.run(case())
-    # Hosted router never saw private memory turn in either setup.
-    assert hosted_router.choose_calls == [] and hosted_router.split_calls == []
-    assert hosted_router2.choose_calls == [] and hosted_router2.split_calls == []
+    # A private memory no longer keeps the hosted router from being asked which skill the words are for. It is never shown
+    # the memory, and it is not asked the skill's own later questions.
+    assert "clinic" not in json.dumps([hosted_router.choose_calls, hosted_router2.choose_calls])
+    assert hosted_router.split_calls == [] and hosted_router2.split_calls == []
     # Plain shape worked in code with 0 chat LLM calls even with private memory.
     assert "Added milk to Shopping List." in replies["h_plain"]
     assert ha_hosted.active_summaries("todo.shopping_list") == ["milk"]
@@ -2614,3 +2619,44 @@ def test_a_pronoun_from_the_chat_model_asks_what_to_add(tmp_path: Path) -> None:
     replies = _say(app, cfg, ["add that to the shopping list"])
     assert ha.write_ops() == []
     assert "What would you like to add?" in replies[0]
+
+
+_READ = 'call("lists", {action = "read", list = "Private Notes"})'
+
+
+@pytest.mark.parametrize("how", ["beside another call", "printed by a program", "read by a program that prints nothing",
+                                 "by a program that then fails", "by a program that goes on"])
+def test_what_a_private_list_holds_does_not_go_back_to_a_companys_model(tmp_path: Path, how: str) -> None:
+    ha = FakeTodoHa({"todo.private_notes": ("Private Notes", [("secret gift", "needs_action")])})
+    read = {"id": "c1", "name": "lists", "args": {"action": "read", "list": "Private Notes"}}
+    other = {"id": "c2", "name": "calculator", "args": {"expression": "2+2"}}
+    code = {"printed by a program": f"print({_READ})", "read by a program that prints nothing": f"local x = {_READ}",
+            "by a program that then fails": f"local x = {_READ}\nerror('boom')",
+            "by a program that goes on": f"local x = {_READ}\nsleep(2)"}.get(how)
+    program = {"id": "c1", "name": "run_program", "args": {"code": code}}
+    hosted = _ScriptedLLM([[("tool_calls", [read, other] if code is None else [program])]])
+    hosted.name = "hosted:scripted"
+    app, cfg, _local, ha, _ = _make_app(
+        tmp_path, fake_ha=ha, list_settings={"private": ["Private Notes"]}, routes=["lists", "calculator"],
+        programs={"foreground_s": 0.2, "max_sleep_s": 5.0, "max_runtime_s": 5.0},
+    )
+    cfg.brain._hosted_llm = hosted
+    replies: list[str] = []
+
+    async def case() -> None:
+        await cfg.brain.startup()
+        try:
+            async with _WSSession(app) as s:
+                await s.hello("personal-adult", "personal-secret-token")
+                await s.send({"type": "turn.start", "turn_id": "p0", "input": "text", "text": "please help me out here"})
+                replies.append(_text_of(await s.until("reply.done")))
+        finally:
+            await cfg.brain.shutdown()
+
+    asyncio.run(case())
+    reply = replies[0]
+    assert "secret gift" in reply, "positive control: the list was read, and said"
+    assert hosted.requests and "secret gift" not in json.dumps(hosted.requests)
+    for internal in ("do not start it again", "tool call", "refused:", "error (", "boom"):
+        assert internal not in reply, reply
+    assert (STARTED in reply) is (how == "by a program that goes on"), reply

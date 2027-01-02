@@ -104,6 +104,8 @@ class Session:
         recorder = self.transport.recorder = make_recorder(env, [s.identity for s in speakers], consent=cfg.recording.consent,
                                                            people=cfg.people, reply_rate=cfg.tts_sample_rate)
         log.warning("%s", recording_banner(recorder is not None, env))
+        if recorder is not None:
+            recorder.silent = lambda: bool(getattr(self._brain, "keeps_no_sound", False))
         if cfg.people is not None:
             picker, self._brain = build_people_wiring(
                 cfg.people, self._brain, private=cfg.private, unknown_ceiling=cfg.unknown_ceiling,

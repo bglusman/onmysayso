@@ -107,7 +107,12 @@ def _turns(
     twice = Skill(name="twice", description="A skill whose answer is said as it is.", examples=("twice",), read_args=lambda _t: None,
                   run=lambda _a, _c: SkillResult(SkillStatus.OK, "Twice."), speak=lambda r: str(r.value), cap=Cap.LOCAL_ANSWER,
                   direct_reply=True, changes=False, egress=False, allow_private=True, allow_guest=True, allow_child=True)
-    cfg = build_household_config(parse_config(raw), decision_client=none, skills=SkillRegistry([twice]))
+    # A private record whose answer goes back to the model to be put into words, and a skill whose answer is said as it is.
+    diary = Skill(name="diary", description="A private record.", examples=("diary",), read_args=lambda _t: None,
+                  run=lambda _a, _c: SkillResult(SkillStatus.OK, "zqdiary", private=True), speak=lambda r: str(r.value),
+                  cap=Cap.LOCAL_ANSWER, direct_reply=False, changes=False, egress=False, allow_private=True, allow_guest=True,
+                  allow_child=True)
+    cfg = build_household_config(parse_config(raw), decision_client=none, skills=SkillRegistry([twice, diary]))
     brain = cfg.brain
     assert brain is not None and brain._book_shelf is not None
     brain._book_shelf["home"].sources[0].client._transport = shelf  # type: ignore[attr-defined]
@@ -244,6 +249,14 @@ def test_a_duplicate_call_beside_the_books_does_not_send_them_to_the_hosted_mode
                                       tool_calls=[("books", {"action": "where"}), ("twice", {}), ("twice", {})])
     assert len(hosted.requests) == 1 and not local.requests
     assert TITLE in replies[0] and "left it" in replies[0]
+
+
+def test_a_private_record_read_after_the_books_is_not_shown_to_the_hosted_model(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    replies, (local, hosted) = _turns(tmp_path, monkeypatch, FakeBooklore(), [("alice", "what was that novel of mine again")],
+                                      tool_calls=[("books", {"action": "where"}), ("diary", {})])
+    assert len(hosted.requests) == 1 and not local.requests, "asked once, and never shown what either read"
+    assert "zqdiary" not in json.dumps(hosted.requests, default=str)
+    assert TITLE in replies[0]
 
 
 def test_a_shelf_that_breaks_never_says_done(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

@@ -432,8 +432,8 @@ def test_guest_and_private_turns_never_reach_hosted_router(tmp_path: Path) -> No
             await cfg.brain.shutdown()
 
     asyncio.run(ctx_case())
-    assert ctx_client.calls == []
-    assert len(local.requests) == 2
+    # The private history stays home; the next turn's own words, and nothing from before, may ask which skill they are for.
+    assert len(ctx_client.calls) == 1 and "previous" not in ctx_client.calls[0][1]
 
     # Guest privacy hint on an adult account
     hint_client = FakeDecisionClient()

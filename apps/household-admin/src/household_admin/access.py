@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import tomllib
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any
 
 from onmysayso_memory.memory import MODES
@@ -101,11 +101,14 @@ def turn(cfg: HouseholdConfig, rules: PolicyDispatcher | None, who: Speaker | No
     """The decision the core would make for a request of ``who``, by its own function and with the household's scripts; None is a voice
     nobody can place."""
     device = next((d for d in cfg.devices if who is not None and d.device_id == who.device), None)
+    # A device set to a privacy mode keeps its words from companies, as the core does.
+    set_home = device is not None and device.default_mode != "normal"
     if device is not None and not device.gateway:
-        return decide_turn(ceiling=device.ceiling, user=device.user, mode=mode, guest_hint=guest or device.ceiling == "guest" or device.user is None, dispatcher=rules)
+        return replace(decide_turn(ceiling=device.ceiling, user=device.user, mode=mode, guest_hint=guest or device.ceiling == "guest" or device.user is None,
+                                   dispatcher=rules), set_home=set_home)
     slot = SlotView(None, SlotState.NONE) if who is None else SlotView("shown", SlotState.IDENTIFIED, who.person, who.ceiling, who.caps)
-    return decide_turn(ceiling="unknown", user=None, mode=mode, guest_hint=guest, speaker=slot, limit=who.limit if who else None, playing=playing, turn_source=source,
-                       voice_recognized=who is not None and who.known, dispatcher=rules)
+    return replace(decide_turn(ceiling="unknown", user=None, mode=mode, guest_hint=guest, speaker=slot, limit=who.limit if who else None, playing=playing,
+                               turn_source=source, voice_recognized=who is not None and who.known, dispatcher=rules), set_home=set_home)
 
 
 def with_memory(cfg: HouseholdConfig, who: Speaker | None, decision: TurnDecision) -> TurnDecision:

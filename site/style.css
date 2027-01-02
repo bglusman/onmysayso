@@ -17,6 +17,8 @@ button{font-family:inherit;color:inherit;cursor:pointer}
 :focus-visible{outline:4px solid var(--ink);outline-offset:3px}
 .wrap{max-width:1220px;margin-inline:auto;padding-left:var(--gutter-l);padding-right:var(--gutter-r)}
 .big{font-family:var(--big);font-weight:800;letter-spacing:-.012em;line-height:.97;text-wrap:balance}
+/* one long word with a reader's own letter spacing breaks rather than push the page sideways */
+h1,h2,h3{overflow-wrap:break-word}
 
 /* stage */
 .stage{--bg:var(--yes);background:var(--bg);transition:background .3s;margin-top:calc(-1*env(safe-area-inset-top,0px));padding-top:env(safe-area-inset-top,0px)}

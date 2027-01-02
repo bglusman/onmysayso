@@ -138,6 +138,13 @@ class EspTransport(Transport):
         return TransportCapabilities(stream=StreamUrlAdapter(play=play, control=control, bind_state=bind_state))
 
     # -- Transport ---------------------------------------------------------------------------------------------------------
+    def recording_mark(self) -> int:
+        return self.recorder.mark if self.recorder is not None else 0
+
+    def forget_recording(self, heard: bytes, reply_mark: int) -> None:
+        if self.recorder is not None:
+            self.recorder.forget(heard, reply_mark)
+
     async def join(self) -> None:
         self._runner = asyncio.create_task(self.device.run(self))
 

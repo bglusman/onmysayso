@@ -177,6 +177,8 @@ HOUSEHOLD: dict[str, Kind] = {
     "questions_judge": more(always, owner=True, told=True), "questions_stop": N, "questions_allow_children": more(on, default=False, told=True),
     "skills": more(always, "Settings for built-in skills changed (such as which lists are private).", owner=True),
     "debug": N, "debug.save_requests": open_(on, "", default=False, told=True), "debug.keep_days": open_(up, "", default=7, told=True), "debug.save_everyone": open_(on, "", default=False, told=True),
+    "tool_shadow": more(always, owner=True, told=True), "tool_shadow.url": GOES, "tool_shadow.model": more(always, owner=True, told=True),
+    "tool_shadow.api_key": GOES, "tool_shadow.api_key_env": GOES, "tool_shadow.timeout_s": N,
     "policy": N, "policy.dir": more(lambda b, a: a not in ("policies", NOTHING), "Scripts are taken from another folder.", owner=True), "policy.decisions": N,
     **{f"policy.decisions.{name}.{part}": more(always, owner=True, told=True) for name in OWNERS for part in ("engine", "file", "delegates")},
     "policy.decisions.*.engine": more(always, told=True), "policy.decisions.*.file": more(always, told=True), "policy.decisions.*.delegates": more(always, told=True),

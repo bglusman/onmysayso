@@ -5,6 +5,7 @@ from __future__ import annotations
 import sys
 from collections.abc import Mapping
 from pathlib import Path
+from dataclasses import replace
 from types import SimpleNamespace
 from typing import Any
 
@@ -46,12 +47,12 @@ def _skill(form: Form, ran: list[dict[str, Any]]) -> Skill:
     )
 
 
-def _route(skill: Skill, router: SkillRouter, *, mode: str = "normal") -> str | None:
+def _route(skill: Skill, router: SkillRouter, *, mode: str = "normal", kept: bool = False) -> str | None:
     assistant = SimpleNamespace(skills=SkillRegistry((skill,)), home=None, mcp=None, skill_extra={}, timers=None)
     ctx = ToolContext(assistant, None, "person_a", "s1", False, False, "t0", False, False)  # type: ignore[arg-type]
     return run_routed_skill(
         "record 7", router=router, registry=assistant.skills, ctx=ctx,
-        decision=decide_turn(ceiling="adult", user="person_a", mode=mode, guest_hint=False), mcp=None,
+        decision=replace(decide_turn(ceiling="adult", user="person_a", mode=mode, guest_hint=False), kept_home=kept), mcp=None,
         still_valid=lambda: True, cancel=CancelHandle(), on_tool=lambda _b: None, turn_log=_TurnLog(),
         form_store=FormStore(), form_handons=HandOnCounter(), form_key=FormKey("dev", "person_a"),
     )
@@ -69,11 +70,11 @@ def _number_form(**kw: Any) -> Form:
     return Form(name="count", fields=fields, run_turn=turn, **kw)
 
 
-def test_a_private_turn_fills_the_form_with_the_local_decision_model_only() -> None:
+def test_a_turn_kept_at_home_fills_the_form_with_the_local_decision_model_only() -> None:
     hosted, local, ran = _Backend("count"), _Backend("count"), []
-    assert _route(_skill(_number_form(picked_only=True), ran), SkillRouter(client=hosted), mode="private") is None
+    assert _route(_skill(_number_form(picked_only=True), ran), SkillRouter(client=hosted), kept=True) is None
     assert (hosted.routed, hosted.filled, ran) == (0, 0, [])
-    assert _route(_skill(_number_form(picked_only=True), ran), SkillRouter(client=hosted, local_client=local), mode="private") == "done"
+    assert _route(_skill(_number_form(picked_only=True), ran), SkillRouter(client=hosted, local_client=local), kept=True) == "done"
     assert (hosted.routed, hosted.filled) == (0, 0)
     assert (local.routed, local.filled, ran) == (1, 1, [{"n": 7.0}])
 

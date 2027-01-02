@@ -29,7 +29,7 @@ if str(CORE_DIR) not in sys.path:
     sys.path.insert(0, str(CORE_DIR))
 
 from household.timers import PersistentTimerScheduler  # noqa: E402
-from household.brain import UNSURE_WAKE_QUESTION, HouseholdBrain  # noqa: E402
+from household.brain import OFF_RECORD_STILL_LEAVES, UNSURE_WAKE_QUESTION, HouseholdBrain  # noqa: E402
 from household.config import parse_config  # noqa: E402
 from household.policy import decide_turn  # noqa: E402
 from household.skill_router import SkillRouter, never_drop  # noqa: E402
@@ -251,11 +251,13 @@ def test_startup_logs_when_addressed_cannot_work(tmp_path: Path, caplog: pytest.
 def test_skill_router_addressed_hosted_gate_matrix() -> None:
     for ceiling, mode, guest_hint in itertools.product(("adult", "child", "guest", "household", "teen"), MODES, (False, True)):
         decision = decide_turn(ceiling=ceiling, user="Alice", mode=mode, guest_hint=guest_hint)
-        expected = ceiling == "adult" and mode == "normal" and not guest_hint
+        expected = ceiling == "adult" and not guest_hint  # the speaker's own mode is about the household and about saving
         hosted = FakeNoulClient(0.2)
         router = SkillRouter(hosted)
         res = router.addressed("pass the salt", turn_source="followup", previous_reply="Done.", decision=decision)
         assert bool(hosted.calls) is expected, (ceiling, mode, guest_hint)
+        if expected:  # an earlier reply goes along with a normal turn only
+            assert "previous_reply" in hosted.calls[-1][1]
         assert res == (0.2 if expected else None)
         # Dual backend: non-hosted turns use local_client only.
         h2, l2 = FakeNoulClient(0.1), FakeNoulClient(0.8)
@@ -605,23 +607,23 @@ def test_backend_error_and_off_the_record_privacy(tmp_path: Path) -> None:
         )
         await _identify(brain, dev, conn)
         assert await _say(brain, dev, conn, "what time is it", turn_id="t1", turn_source="followup") == ["Sure, done."]
-        # Off-the-record turn must never hit hosted noul and never write to request log.
+        # Off-the-record turn: the hosted model may be asked (it is about saving), and nothing goes to the request log.
         llm.reply = "SECRET_OFF_RECORD"
-        noul.error, noul.score = None, 0.01
+        noul.error, noul.score = None, 0.9
         noul.calls.clear()
-        assert await _say(brain, dev, conn, "secret note", turn_id="t2", turn_source="followup", mode="off_the_record") == ["SECRET_OFF_RECORD"]
-        assert noul.calls == []
+        assert await _say(brain, dev, conn, "secret note", turn_id="t2", turn_source="followup", mode="off_the_record") == [OFF_RECORD_STILL_LEAVES + "SECRET_OFF_RECORD"]
+        assert noul.calls
         # Check request log has t1 (normal) and NOT t2 (off_the_record).
         req_files = sorted((tmp_path / "state" / "request-log").glob("requests-*.jsonl"))
         assert len(req_files) == 1
         logged = [json.loads(line) for line in req_files[0].read_text().splitlines()]
         assert [r["turn_id"] for r in logged] == ["t1"]
-        # Next private turn uses local backend only and must not leak off-the-record previous reply.
+        # The next "just for me" turn may use the hosted model too, and must not carry the off-the-record reply to it.
         local_noul = FakeNoulClient(0.9)
         brain._skill_router.local_client = local_noul  # type: ignore[union-attr]
         llm.reply = "Sure, done."
         assert await _say(brain, dev, conn, "follow up", turn_id="t3", turn_source="followup", mode="private") == ["Sure, done."]
-        assert local_noul.calls and local_noul.calls[-1][1].get("previous_reply") != "SECRET_OFF_RECORD"
+        assert local_noul.calls == [] and "SECRET_OFF_RECORD" not in str(noul.calls[-1])
 
     asyncio.run(run())
 
@@ -1087,11 +1089,11 @@ def test_parallel_skips_unwanted_route_calls(tmp_path: Path) -> None:
         assert await _say(b2, d2, k2, "pass the salt", turn_id="u2", turn_source="followup") == []
         assert c2.addr_calls and c2.route_calls == []
 
-        # Hosted not allowed (private turn with no local backend): neither hosted addressed nor hosted route called.
+        # Hosted not allowed (a guest turn): neither hosted addressed nor hosted route called.
         c3 = _SyncDecisionClient(addr_score=0.05)
         b3, llm3, d3, k3 = _make_parallel_brain(tmp_path / "priv", c3, reg, addressed_run="parallel")
         await _identify(b3, d3, k3)
-        assert await _say(b3, d3, k3, "zap the thing", turn_id="u3", turn_source="followup", mode="private") == ["LLM reply."]
+        assert await _say(b3, d3, k3, "zap the thing", turn_id="u3", turn_source="followup", privacy_hint="guest") == ["Guest mode, I won't remember this. LLM reply."]
         assert c3.addr_calls == [] and c3.route_calls == [] and len(llm3.calls) == 1
 
         # Skill listing directive: addressed called, route NOT called.
@@ -1406,8 +1408,7 @@ def test_a_yes_to_was_that_for_me_keeps_the_first_turns_privacy_mode(tmp_path: P
             stored = dict(brain._log_memory.db.execute("SELECT text, visibility FROM events").fetchall())
         finally:
             await brain.shutdown()
-        answered_by, other = (hosted, local) if mode == "normal" else (local, hosted)
-        assert sentence in str(answered_by.calls) and other.calls == []
+        assert sentence in str(hosted.calls) and local.calls == []  # "just for me" does not choose the model
         assert stored.get(sentence) == {"normal": "household", "private": "person", "off_the_record": None}[mode]
 
     asyncio.run(run())

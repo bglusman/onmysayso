@@ -282,7 +282,7 @@ class _InMemoryConnPair:
         await asyncio.wait_for(self.task, 5.0)
 
 
-async def _wait_for(pred: Any, wait_s: float = 3.0) -> None:
+async def _wait_for(pred: Any, wait_s: float = 30.0) -> None:  # long only where it fails: under coverage the first turn took over 3 s
     deadline = time.monotonic() + wait_s
     while not pred():
         if time.monotonic() > deadline:

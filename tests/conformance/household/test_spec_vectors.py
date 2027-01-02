@@ -12,7 +12,8 @@ Per vector, ``test_turn_decision_through_the_protocol`` compares what the protoc
 
 * ``offered_tools``: the tool names in the request the model received, compared as a set (order is not specified; a
   duplicate is a failure);
-* ``may_use_hosted``: whether the hosted fake (and not the local one) received that request;
+* ``may_use_hosted``: whether the hosted fake (and not the local one) received that request, compared with the model's
+  ``may_use_hosted_if_set``, because the mode here is the device's setting (a mode somebody says is checked in process);
 * ``guest``: whether the reply starts with the guest marker.
 
 ``test_dispatch_refuses_through_the_protocol`` exercises dispatch: the fake model is told (``[call:NAME]``) to call every
@@ -160,7 +161,9 @@ def test_turn_decision_through_the_protocol(
         "may_use_hosted": bool(hh.hosted_llm.requests),
         "guest": text_of(msgs).startswith(GUEST_MARKER),
     }
-    wanted = {"offered_tools": set(want["offered_tools"]) - NOT_CONFIGURED, "may_use_hosted": want["may_use_hosted"], "guest": want["guest"]}
+    # the vector's mode is configured here as the device's setting, which keeps words at home (the model's "if_set")
+    wanted = {"offered_tools": set(want["offered_tools"]) - NOT_CONFIGURED, "may_use_hosted": want["may_use_hosted_if_set"],
+              "guest": want["guest"]}
     diff = {k: {"core": got[k], "model": wanted[k]} for k in COMPARED if got[k] != wanted[k]}
     if vec["id"] in gaps:
         pinned = gaps[vec["id"]] - {"dispatch"}

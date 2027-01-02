@@ -8,6 +8,7 @@ import os
 import re
 import shutil
 import subprocess
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -164,13 +165,21 @@ def test_privacy_says_which_model_hears_whom(page: Page) -> None:
         return {w["who"]: w["outside"] for w in page.op("privacy.show")["result"]["who"]}
     def second_ways() -> list[dict[str, Any]]:
         return [w for w in page.op("privacy.show")["result"]["ways"] if "second chat model" in w["why"].lower()]
-    assert models() == {"Maya": True, "Jonas": True, "Ida": False, "Theo": False, UNKNOWN: False, "Maya, when it is private": False}
+    assert models() == {"Maya": True, "Jonas": True, "Ida": False, "Theo": False, UNKNOWN: False, "Maya, when it is private": True}  # "private" is from the household
     assert len(second_ways()) == 1 and second_ways()[0]["outside"] is True and "large-online-model" in second_ways()[0]["why"]
     page.do("models.set_second", {"on": False})
     assert not any(models().values())
     assert second_ways() == []
     page.do("models.set_chat", {"address": "https://chat.example.net/v1"})
     assert all(models().values())
+
+
+def test_a_device_set_to_private_is_shown_to_keep_its_words_from_companies(home: Home) -> None:
+    cfg = home.ws.config()
+    maya = speakers(cfg)[0]
+    assert turn(cfg, dispatcher(cfg), maya, mode="private").hosted_allowed  # said: only the household is kept out
+    set_so = replace(cfg, devices=tuple(replace(d, default_mode="private") if d.device_id == maya.device else d for d in cfg.devices))
+    assert not turn(set_so, dispatcher(set_so), maya, mode="private").hosted_allowed
 
 
 # ------------------------------------------------------------------ rules
