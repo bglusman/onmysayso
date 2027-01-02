@@ -508,6 +508,46 @@ def _parse_xpointer(progress: str) -> tuple[int, tuple[tuple[str, int], ...], in
     return spine_idx, tuple(steps), text_index, char_offset
 
 
+_WHITESPACE = " \r\n\t"
+_BLOCK_TAGS = frozenset(
+    "address article aside blockquote body caption center dd dir div dl dt fieldset figcaption figure footer h1 h2 h3 h4 h5 h6 "
+    "header hr li main menu nav ol p pre section table tbody td tfoot th thead tr ul".split())
+
+
+def _kept_texts(elem: _DomElem) -> list[_DomText]:
+    """The text nodes of ``elem`` that ``text()[n]`` counts in KOReader's engine (crengine), which drops some that are only
+    white space: a block element's first child (``ldomElementWriter::onText``), and, beside block elements, any that does not
+    stand between two pieces of inline content (``removeStandaloneWhitespaceTextChildrenInMixedContent``). None in ``pre``."""
+    def blank(node: _DomElem | _DomText) -> bool:
+        return isinstance(node, _DomText) and not node.text.strip(_WHITESPACE)
+
+    def inline(node: _DomElem | _DomText) -> bool:
+        return isinstance(node, _DomText) or node.tag not in _BLOCK_TAGS
+
+    up: _DomElem | None = elem
+    while up is not None and up.tag != "pre":
+        up = up.parent
+    children = elem.children
+    if up is not None:
+        return [c for c in children if isinstance(c, _DomText)]
+    if elem.tag in _BLOCK_TAGS:
+        first = next((i for i, c in enumerate(children) if not blank(c)), len(children))
+        children = children[first:]
+    mixed = any(not inline(c) for c in children)
+    solid = [i for i, c in enumerate(children) if not blank(c)]
+    kept = []
+    for i, child in enumerate(children):
+        if not isinstance(child, _DomText):
+            continue
+        if mixed and blank(child):
+            before = max((j for j in solid if j < i), default=None)
+            after = min((j for j in solid if j > i), default=None)
+            if before is None or after is None or not (inline(children[before]) and inline(children[after])):
+                continue
+        kept.append(child)
+    return kept
+
+
 def _locate_dom_element(body: _DomElem, steps: tuple[tuple[str, int], ...]) -> _DomElem | None:
     if not steps:
         return body
@@ -532,7 +572,8 @@ def _format_xpointer(spine_index: int, body: _DomElem, node: _DomText, raw_offse
         parts.append(cur.tag if cur.sibling_index == 1 else f"{cur.tag}[{cur.sibling_index}]")
         cur = cur.parent
     parts.reverse()
-    text_seg = "text()" if node.text_index == 1 else f"text()[{node.text_index}]"
+    index = next((n for n, t in enumerate(_kept_texts(node.parent), 1) if t is node), node.text_index)
+    text_seg = "text()" if index == 1 else f"text()[{index}]"
     return f"/body/DocFragment[{spine_index}]/{'/'.join(parts)}/{text_seg}.{raw_offset}"
 
 
@@ -714,7 +755,7 @@ def xpointer_to_position(
 
     target_text: _DomText | None = None
     if text_index is not None:
-        text_children = [c for c in elem.children if isinstance(c, _DomText)]
+        text_children = _kept_texts(elem)
         if text_index > len(text_children):
             return _fb("text node index out of range")
         if char_offset > len(text_children[text_index - 1].text):

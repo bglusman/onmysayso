@@ -281,7 +281,8 @@ def test_a_place_that_cannot_be_looked_up_never_stops_the_reading(tmp_path: Path
 @pytest.mark.parametrize(("theirs", "percentage", "written"), [
     ((1, 6), 0.40, False),  # further on in the book, though its page count says less than ours
     ((1, 4), 0.40, False),  # the same sentence: there may be more of it read than we know
-    ((0, 2), 0.90, True),  # behind us, though its page count says more
+    ((0, 2), 0.72, True),  # behind us, though its page count says a little more
+    ((0, 2), 0.90, False),  # behind us, but its count is too far on to trust either
     (None, 0.10, False),  # a position that is not in this file
 ])
 def test_the_koreader_place_is_compared_by_position_and_only_a_write_is_called_saved(
@@ -359,3 +360,7 @@ def test_the_file_being_read_is_neither_thrown_out_nor_replaced(tmp_path: Path) 
         source.fetch(book.book_id)
     assert path.is_file() and len(list(path.parent.iterdir())) == MAX_CACHED_BOOKS
     assert source.fetch(books[0].book_id) == path and len(catalog.asked) == before + len(books) - 1
+    catalog.file.write_bytes(catalog.file.read_bytes() + b"changed")
+    os.utime(path, (1.0, 1.0))
+    assert source.fetch(books[0].book_id).read_bytes() != catalog.file.read_bytes()  # a look-up leaves what is being read
+    assert library.open(books[0].book_id)[0].read_bytes() == catalog.file.read_bytes()  # the next opening looks again

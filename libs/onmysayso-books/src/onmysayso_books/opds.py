@@ -228,6 +228,9 @@ class OpdsSource(OwnPlaces):
                 out.append(self._described(book_id, title, author))
         return out
 
+    def opening(self, book_id: str) -> None:
+        self.held = tuple(p for p in self.held if p.stem != book_id)
+
     def fetch(self, book_id: str) -> Path:
         entry = self._seen.get(book_id) or tuple(self._remembered().get(book_id) or ())
         if entry and not entry[3]:
@@ -237,7 +240,7 @@ class OpdsSource(OwnPlaces):
             raise UnreadableBook("that book is no longer in the catalog")
         suffix = entry[3] if entry[3] in _FORMATS.values() else ".epub"
         path = self.cache / f"{book_id}{suffix}"
-        # A copy from the last hour is used again: a changed file on the server is picked up after that.
+        # A copy from the last hour is used again; so is one being read, until the book is next opened.
         if not (path.is_file() and (path in self.held or time.time() - path.stat().st_mtime < 3600)):
             data = self._get(url, MAX_BOOK_BYTES, BOOK_TIMEOUT)
             if not (data.startswith(b"PK\x03\x04") if suffix == ".epub" else data[60:68] in (b"BOOKMOBI", b"TEXtREAd")):

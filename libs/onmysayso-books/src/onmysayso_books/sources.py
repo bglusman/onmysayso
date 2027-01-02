@@ -133,6 +133,9 @@ class BookSource:
     name = ""  # as it is said: "I couldn't reach <name>"
     held: tuple[Path, ...] = ()  # the files opened for reading last: a download folder keeps them
 
+    def opening(self, book_id: str) -> None:
+        """The book is about to be opened again: a source that looks for a changed file may do so now."""
+
     def hold(self, path: Path) -> None:
         self.held = (*(p for p in self.held if p != path), path)[-(MAX_CACHED_BOOKS - 2):]
 
@@ -432,6 +435,7 @@ class Library:
 
     def open(self, book_id: str, *, restart: bool = False) -> tuple[Path, Book, Bookmark]:
         source = self.source_of(book_id)
+        source.opening(book_id)
         path = original = source.fetch(book_id)
         source.hold(original)
         try:

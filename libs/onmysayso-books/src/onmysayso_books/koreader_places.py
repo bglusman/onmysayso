@@ -27,6 +27,8 @@ from onmysayso_books.sources import Bookmark, Place, place_at, place_of
 from onmysayso_books.speak import write_private_bytes
 
 MAX_KNOWN = 500
+# A device this far on by its own count is not written over, whatever the positions say: the two are then in doubt.
+FURTHEST_AHEAD = 0.15
 log = logging.getLogger(__name__)
 
 
@@ -123,6 +125,8 @@ class KoreaderPlaces:
             if now is not None:
                 if now.progress == xpointer and now.percentage >= pct:
                     return own.saved is not False  # it holds exactly this place already
+                if now.percentage - pct > FURTHEST_AHEAD:
+                    return False
                 theirs = self._theirs(path, book, now)
                 if theirs is None or place < theirs or (place == theirs and not finished):
                     return False  # not written, so not said to be saved
