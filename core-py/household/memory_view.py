@@ -19,6 +19,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from typing import Any
 
+from household.decisions import is_heard_by_others, is_judged_by_private_records
 from household.forget import repeats
 from onmysayso_memory.memory import Event, MemoryPolicy, Viewer
 from onmysayso_voice.speakerid.access import Cap, TurnAccess
@@ -47,6 +48,7 @@ class HistoryTurn:
     storable: bool = False  # these words may be written to disk
     at: float = field(default_factory=lambda: time.monotonic())
     refused: bool = False  # a memory zone would not keep it, though who spoke might have
+    company: str | None = None  # the listeners in a call who all heard it; None: none, or not known
     private_turn: bool = False  # the speaker asked for private or off-the-record mode
     core_private_reply: bool = False  # the core read out something from a private record into the reply
     seen_by: EndpointKey | None = None  # the LLM endpoint that was already sent user_text and reply_text
@@ -140,12 +142,13 @@ class ConnectionHistory:
         return max((t.private_since for t in self._turns if t.private_since is not None and self._may_replay_to(t, viewer, endpoint)),
                    default=None)
 
-    def events(self, session_id: str, viewer: Viewer, *, endpoint: EndpointKey | None = None) -> list[Event]:
+    def events(self, session_id: str, viewer: Viewer, *, endpoint: EndpointKey | None = None, company: str | None = None) -> list[Event]:
+        """``company``: with others listening, only what was said aloud to these same listeners is replayed to ``endpoint``."""
         out: list[Event] = []
         for t in self._turns:
             u = _event(t, session_id, "utterance", t.user_text)
             a = _event(t, session_id, "assistant", t.reply_text)
-            replay = not viewer.local and self._may_replay_to(t, viewer, endpoint)
+            replay = not viewer.local and (company is None or t.company == company) and self._may_replay_to(t, viewer, endpoint)
             if viewer.can_see(u) or replay:
                 out.append(u)
             if viewer.can_see(a) or replay:
@@ -240,15 +243,16 @@ class TurnMemoryView:
         private_reader: str | None = None,
         private: bool = False,
         own_only: bool = False,
+        company: str | None = None,
         unsure_whose: bool,
         session_unsure: bool = False,
     ) -> None:
+        self.company = company
         self.unsure_whose = unsure_whose  # the voice is assumed: nothing is written down as this person's, and their private notes are not read
         self.session_unsure = session_unsure  # a session turn without alike: not certain whose turn this is
         self._own_only = own_only  # whatever is asked for, only what this person said is found
         self._private = private
         self._allow_private_reads = True
-        self._core_reads = False
         self.allow_core_private_lookup = False
         self.prompt_endpoint: EndpointKey | None = None
         self._private_reader = private_reader
@@ -256,6 +260,10 @@ class TurnMemoryView:
         self._history = history
         self._session = session_id
         self._access = access
+        self.others_listening = is_heard_by_others(access.reason)  # nothing private to the speaker is read out or repeated
+        # Who may not hear them now would alone: the core still compares what they say with their private records.
+        self._judges_private = is_judged_by_private_records(access.reason) or (own_only and self.others_listening)
+        self._in_core = False
         self._no_store = no_store
         self._guest = guest
         self._open_items_fn = open_items_fn
@@ -265,6 +273,7 @@ class TurnMemoryView:
         # Reading one's own notes needs one's own voice: an assumed one may be anybody's (an adult's capability is gone by then).
         return replace(viewer, local=viewer.local and self._allow_private_reads and (
             self._access.allows(Cap.READ_PRIVATE_MEMORY) or (viewer.profile == self._private_reader and not self.unsure_whose)
+            or (self._in_core and self._judges_private)
         ))
 
     def disallow_private_reads(self) -> None:
@@ -273,13 +282,14 @@ class TurnMemoryView:
 
     @contextmanager
     def allow_core_private(self) -> Iterator[None]:
-        """Temporarily lift the model read cap for core-internal actions."""
-        prev = self._allow_private_reads, self._core_reads
-        self._allow_private_reads = self._core_reads = True
+        """Temporarily lift the model read cap for core-internal actions. With others listening what is found here may only
+        decide something (whether the turn is private), never be shown or said."""
+        prev = self._allow_private_reads, self._in_core
+        self._allow_private_reads = self._in_core = True
         try:
             yield
         finally:
-            self._allow_private_reads, self._core_reads = prev
+            self._allow_private_reads, self._in_core = prev
 
     def mark_private(self) -> None:
         """This turn turned out to hold private context after the view was built."""
@@ -311,10 +321,12 @@ class TurnMemoryView:
         return None if self.unsure_whose else endpoint
 
     def recent(self, viewer: Viewer, n: int | None = None) -> list[Event]:
-        if self._core_reads:  # whether the core asked something last is for the core to know, whoever answers
+        if self._in_core:  # whether the core asked something last is for the core to know, whoever answers
             events = self._history.events(self._session, viewer)
-        elif (endpoint := self._replay_to(self.prompt_endpoint)) is not None:
-            events = self._history.events(self._session, self._viewer(viewer), endpoint=endpoint)
+        # With others listening, what was said alone is not repeated: only what these same listeners have heard.
+        elif (not self.others_listening or self.company is not None) and (endpoint := self._replay_to(self.prompt_endpoint)) is not None:
+            events = self._history.events(self._session, self._viewer(viewer), endpoint=endpoint,
+                                          company=self.company if self.others_listening else None)
         else:
             events = self._history.events(self._session, self._viewer(viewer))
         return events if n is None else (events[-n:] if n > 0 else [])
@@ -366,6 +378,7 @@ def memory_for_turn(
     private_reader: str | None = None,
     private: bool = False,
     own_only: bool = False,
+    company: str | None = None,
     unsure_whose: bool,
     session_unsure: bool = False,
 ) -> NoMemoryView | TurnMemoryView:
@@ -388,6 +401,7 @@ def memory_for_turn(
         private_reader=private_reader,
         private=private,
         own_only=own_only,
+        company=company,
         unsure_whose=unsure_whose,
         session_unsure=session_unsure,
     )

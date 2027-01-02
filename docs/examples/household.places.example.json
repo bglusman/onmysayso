@@ -124,7 +124,8 @@
       "alarms",
       "reminders",
       "announce",
-      "calculator"
+      "calculator",
+      "media"
     ],
     "target_picker": "exact",
     "addressed": "log",

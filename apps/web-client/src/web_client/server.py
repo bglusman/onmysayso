@@ -13,10 +13,10 @@ import logging
 import mimetypes
 import secrets
 import time
-from collections.abc import Awaitable, Callable, Container, Coroutine, MutableMapping
+from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, Container, Coroutine, MutableMapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, Protocol
 
 from onmysayso_memory.memory import Privacy, most_restrictive
 from onmysayso_protocol import messages as m
@@ -60,6 +60,25 @@ class InterimText(str):
     """A piece from ``brain.reply`` that is said while a tool runs and is no part of the reply (``reply.text.interim``)."""
 
 
+NO_HEARING = ('this core has no speech-to-text set up, so it cannot hear you: type instead '
+              '(whoever runs it can add "stt" to the household settings)')
+NO_VOICE = 'no voice is set up on this core, so the answer is only written (the "tts" setting)'
+
+
+class Speech(Protocol):
+    """How a real core hears and speaks for a client that sends sound. The mock server has no such thing."""
+
+    @property
+    def hears(self) -> bool: ...
+    @property
+    def stt_host(self) -> str | None: ...
+    @property
+    def speaks(self) -> bool: ...
+    async def transcribe(self, pcm: bytes, names: Sequence[str] = (), terms: Sequence[str] = ()) -> str: ...
+    def speak(self, pieces: AsyncIterator[str], *, english: bool = True) -> AsyncGenerator[tuple[int, bytes]]: ...
+    async def report(self) -> tuple[str, str, list[str]]: ...
+
+
 @dataclass
 class Config:
     devices: dict[str, Device] = field(default_factory=mock_devices)
@@ -69,8 +88,9 @@ class Config:
     hello_timeout_s: float = float(m.LIMITS["hello_timeout_s"])
     limits: dict[str, float] = field(default_factory=lambda: dict(m.LIMITS))
     clock: Callable[[], float] = time.monotonic
-    transcriber: Callable[[int], str] = mock_brain.canned_transcript  # audio bytes -> final transcript
+    transcriber: Callable[[int], str] = mock_brain.canned_transcript  # the mock only: audio bytes -> a made-up transcript
     brain: Any | None = None  # optional real brain hook; None keeps the canned mock behaviour
+    speech: Speech | None = None  # what a real brain hears and speaks with; without it no audio turn is answered
     version: BuildVersion | None = field(default_factory=read_version)  # optional running commit/date sent in hello.ok
 
 
@@ -159,6 +179,7 @@ class AudioTurn:
     turn_id: str
     hint: str | None
     n_bytes: int = 0
+    pcm: bytearray = field(default_factory=bytearray)  # kept only for a real core to hear, and dropped with the turn
     last_partial: str | None = None
     speaker: m.TurnSpeaker | None = None
 
@@ -293,6 +314,7 @@ class Connection:
             raise Fatal("unauthorized", refusal)
         self.device, self.caps = dev, hello.capabilities
         self.room = hello.room if dev.gateway else None
+        self.told_no_voice = False
         # "!…" and "#…" are chat ids, which the assistant is never told as a room.
         if self.room and not self.room.startswith(("!", "#")) and (problem := m.room_name_problem(self.room)):
             log.warning("device %s: %s", dev.device_id, problem)
@@ -305,6 +327,8 @@ class Connection:
         smoke_router = (
             [tag] if self.smoke and (tag := getattr(self.cfg.brain, "smoke_router_feature", lambda: None)()) else []
         )
+        if self.smoke and dev.gateway and self.cfg.speech is not None:   # the check asks whether the web microphone works
+            smoke_router.append(f"web_voice_{(await self.cfg.speech.report())[0]}")
         hints_fn = getattr(self.cfg.brain, "stt_hints_for", None)
         stt_names: list[str] = []
         stt_terms: list[str] = []
@@ -313,13 +337,17 @@ class Connection:
             if isinstance(raw_hints, tuple) and len(raw_hints) == 2:
                 stt_names, stt_terms = raw_hints
         frame_limit = min(int(self.cfg.limits["max_text_frame_bytes"]), int(m.LIMITS["max_text_frame_bytes"]))
+        newcomers: list[str] = []
+        if kind := getattr(self.cfg.brain, "voice_newcomer_default_kind", None):
+            manage = "_manage" if getattr(self.cfg.brain, "voice_newcomers_can_manage", False) else ""
+            newcomers = [f"voice_newcomers_{kind}{manage}"]  # one feature for both
         hello_ok = _fit_hello_ok(m.HelloOk(
             protocol=1, session="s-" + secrets.token_hex(4), mode=dev.default_mode, guest=dev.guest,
             child=dev.child, user=dev.user, limits={k: int(self.cfg.limits[k]) for k in PUBLIC_LIMITS},
             features=["speaker_attestation", "voice_session", "smoke_check",
                       *(["debug_log"] if getattr(self.cfg.brain, "saves_requests", False) else []),
                       *(["announce_ha_only"] if getattr(self.cfg.brain, "announce_ha_only", False) else []),
-                      *(["voice_newcomers_can_manage"] if getattr(self.cfg.brain, "voice_newcomers_can_manage", False) else []),
+                      *newcomers,
                       *getattr(self.cfg.brain, "router_features", ()),
                       *smoke_router]
             if dev.gateway else None,
@@ -485,12 +513,14 @@ class Connection:
             await self.error("bad_message", "audio frames hold whole 16-bit samples", turn_id=turn.turn_id)
             return
         turn.n_bytes += len(data)
+        if self.cfg.brain is not None:
+            turn.pcm += data
         if turn.n_bytes > self.cfg.limits["max_turn_audio_s"] * 32000:
             await self.error("too_large", "turn audio limit reached; ending the turn", turn_id=turn.turn_id)
             self.capped = turn.turn_id
             await self.finish_audio(turn)
             return
-        partial = mock_brain.partial_for(turn.n_bytes)
+        partial = mock_brain.partial_for(turn.n_bytes) if self.cfg.brain is None else None
         if partial and partial != turn.last_partial:
             turn.last_partial = partial
             await self.send_msg(m.TranscriptPartial(turn.turn_id, partial))
@@ -508,16 +538,48 @@ class Connection:
     async def finish_audio(self, turn: AudioTurn) -> None:
         self.audio = None
         if turn.n_bytes == 0:
-            await self.error("no_audio", "the turn had no audio", turn_id=turn.turn_id)
-            await self.send_msg(m.ReplyDone(turn.turn_id, "error"))
-            if self.cfg.brain is not None and self.device is not None and hasattr(self.cfg.brain, "on_listen_end"):
-                await self.cfg.brain.on_listen_end(self.device, self)
-            if self.cfg.brain is not None and self.device is not None and hasattr(self.cfg.brain, "on_turn_done"):
-                await self.cfg.brain.on_turn_done(self.device, self)
+            await self.end_unanswered(turn.turn_id, "no_audio", "the turn had no audio")
             return
-        self.start_reply(
-            turn.turn_id, self.cfg.transcriber(turn.n_bytes), turn.hint, already_moded=True, speaker=turn.speaker
-        )
+        if self.cfg.brain is None:
+            self.start_reply(
+                turn.turn_id, self.cfg.transcriber(turn.n_bytes), turn.hint, already_moded=True, speaker=turn.speaker
+            )
+            return
+        if self.cfg.speech is None or not self.cfg.speech.hears:
+            await self.end_unanswered(turn.turn_id, "internal", NO_HEARING)
+            return
+        self.reply_turn = turn.turn_id  # busy, and cancellable, while it is being heard
+        self.reply_task = asyncio.create_task(self.hear(turn, self.cfg.speech))
+
+    async def end_unanswered(self, turn_id: str, code: str, detail: str) -> None:
+        """An audio turn that gave no words to answer."""
+        await self.error(code, detail, turn_id=turn_id)
+        await self.send_msg(m.ReplyDone(turn_id, "error"))
+        if self.cfg.brain is not None and self.device is not None and hasattr(self.cfg.brain, "on_listen_end"):
+            await self.cfg.brain.on_listen_end(self.device, self)
+        if self.cfg.brain is not None and self.device is not None and hasattr(self.cfg.brain, "on_turn_done"):
+            await self.cfg.brain.on_turn_done(self.device, self)
+
+    async def hear(self, turn: AudioTurn, speech: Speech) -> None:
+        """A real core: the sound to words, then the same reply as for typed words, spoken as well."""
+        assert self.device is not None
+        try:
+            hints_for = getattr(self.cfg.brain, "stt_hints_for", None)
+            names, terms = hints_for(self.device.device_id, room=self.room, stt_host=speech.stt_host, heard_by_core=True) if hints_for else ([], [])
+            text = await speech.transcribe(bytes(turn.pcm), names, terms)
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:  # noqa: BLE001 - a broken speech server must end the turn visibly, not hang the page
+            text = None
+            log.error("speech-to-text failed: %s", type(e).__name__)
+        if text:
+            await self.reply(turn.turn_id, text, turn.hint, already_moded=True, speaker=turn.speaker, spoken=True)
+            return
+        self.reply_turn = None
+        if text is None:
+            await self.end_unanswered(turn.turn_id, "internal", "the speech-to-text server did not answer")
+        else:
+            await self.end_unanswered(turn.turn_id, "no_audio", "no speech was heard")
 
     async def on_cancel(self, msg: m.TurnCancel) -> None:
         cur = self.audio.turn_id if self.audio else self.reply_turn if self.busy else None
@@ -559,12 +621,13 @@ class Connection:
         speaker: m.TurnSpeaker | None = None,
         game_timeout: bool = False,
         voice: tuple[str | None, int | None, str | None, str | None, bool | None] = (None, None, None, None, None),
+        spoken: bool = False,
     ) -> None:
         if self.cfg.brain is not None:
             if game_timeout:
                 await self._reply_game_timeout(turn_id, hint, speaker)
                 return
-            await self._reply_brain(turn_id, text, hint, already_moded, speaker, voice)
+            await self._reply_brain(turn_id, text, hint, already_moded, speaker, voice, spoken)
             return
         timer = mock_brain.timer_request(text)
         try:
@@ -632,8 +695,10 @@ class Connection:
         already_moded: bool,
         speaker: m.TurnSpeaker | None = None,
         voice: tuple[str | None, int | None, str | None, str | None, bool | None] = (None, None, None, None, None),
+        spoken: bool = False,
     ) -> None:
         assert self.device is not None and self.cfg.brain is not None
+        aloud: _Aloud | None = None
         try:
             if not already_moded:
                 await self.send_mode(turn_id, self.derive(hint))
@@ -653,14 +718,26 @@ class Connection:
                 conn=self, device=self.device, turn_id=turn_id, text=text,
                 mode=mode, guest=guest, child=child, **extra,
             )
+            speech = self.cfg.speech if spoken else None  # typed turns are never read aloud
+            if speech is not None and speech.speaks and "pcm16le" in self.caps.get("audio_out", []):
+                aloud = _Aloud(self, turn_id, speech)
             try:
                 async for delta in stream:
                     if delta:
                         interim = True if isinstance(delta, InterimText) else None
                         await self.send_msg(m.ReplyText(turn_id, seq, str(delta), interim=interim))
                         seq += 1
+                        if aloud is not None:
+                            aloud.add(str(delta))
             finally:
                 await stream.aclose()
+            if aloud is not None:
+                if not await aloud.finish():
+                    await self.error("internal", "the voice server did not answer, so the answer is only written",
+                                     turn_id=turn_id, count=False)
+            elif speech is not None and not speech.speaks and not self.told_no_voice:
+                self.told_no_voice = True  # once is enough: every answer after it is written too
+                await self.error("internal", NO_VOICE, turn_id=turn_id, count=False)
             self.reply_turn = None  # free before the client can see reply.done and start the next turn
             verbatim = getattr(self.cfg.brain, "take_verbatim", None)
             take_routed = getattr(self.cfg.brain, "take_routed", None) if self.smoke else None
@@ -687,6 +764,8 @@ class Connection:
             raise
         except Exception as e:  # noqa: BLE001 - a brain failure must end the turn visibly, not close the socket
             log.error("reply failed: %s", type(e).__name__)
+            if aloud is not None:
+                await aloud.stop()  # no sound may follow reply.done
             self.reply_turn = None
             why = "the turn took too long" if isinstance(e, TimeoutError) else WHY_NO_ANSWER.get(str(getattr(e, "category", "")), "")   # the kind of failure only, never the exception's own words
             await self.error("internal", "the brain failed to answer" + (f": {why}" if why else ""), turn_id=turn_id, count=False)
@@ -696,6 +775,9 @@ class Connection:
         else:
             if hasattr(self.cfg.brain, "on_turn_done"):
                 await self.cfg.brain.on_turn_done(self.device, self)
+        finally:
+            if aloud is not None:
+                await aloud.stop()
 
     def schedule_timer(self, seconds: int, spoken: str) -> None:
         self.notify_n += 1
@@ -707,6 +789,48 @@ class Connection:
     async def fire(self, nid: str, seconds: int, spoken: str) -> None:
         await asyncio.sleep(max(0.01, seconds / self.cfg.time_scale))
         await self.send_msg(m.Notify("timer", nid, f"Your {spoken} timer is done.", duration_s=seconds))
+
+
+class _Aloud:
+    """Speaks a reply while its text is still arriving, as ``reply.audio`` and frames."""
+
+    def __init__(self, conn: Connection, turn_id: str, speech: Speech) -> None:
+        self._pieces: asyncio.Queue[str | None] = asyncio.Queue()
+        self._task = asyncio.create_task(self._run(conn, turn_id, speech))
+
+    async def _run(self, conn: Connection, turn_id: str, speech: Speech) -> bool:
+        async def pieces() -> AsyncIterator[str]:
+            while (piece := await self._pieces.get()) is not None:
+                yield piece
+
+        announced = 0  # the rate the page was told, from the first sound
+        sound = speech.speak(pieces(), english=getattr(conn.cfg.brain, "english_replies", True))
+        try:
+            async for rate, chunk in sound:
+                if not announced:
+                    await conn.send_msg(m.ReplyAudio(turn_id, "pcm16le", rate))
+                    announced = rate
+                elif rate != announced:
+                    raise ValueError("the text-to-speech server changed its rate within a reply")
+                await conn.send_bytes(chunk)
+        except Exception as e:  # noqa: BLE001 - the words are on the page: a broken voice must not lose the turn
+            log.error("speaking failed: %s", type(e).__name__)
+            return False
+        finally:
+            await sound.aclose()
+        return True
+
+    def add(self, piece: str) -> None:
+        self._pieces.put_nowait(piece)
+
+    async def finish(self) -> bool:
+        """All of the reply has been given; True once it has all been sent as sound."""
+        self._pieces.put_nowait(None)
+        return await self._task
+
+    async def stop(self) -> None:
+        self._task.cancel()
+        await asyncio.gather(self._task, return_exceptions=True)
 
 
 # ----------------------------------------------------------------------------------------------- the app

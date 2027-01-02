@@ -91,7 +91,8 @@
       "weather",
       "alarms",
       "reminders",
-      "calculator"
+      "calculator",
+      "media"
     ],
     "target_picker": "exact",
     "addressed": "log",

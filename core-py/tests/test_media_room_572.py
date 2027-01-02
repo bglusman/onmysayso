@@ -217,6 +217,7 @@ class _GatewayRig:
         noul: _FakeNoul | None = None,
         programs: dict[str, Any] | None = None,
         zones: bool = False,
+        skills: dict[str, Any] | None = None,
     ) -> None:
         sp = speakers if speakers is not None else {"living room": LIVING, "kitchen": KITCHEN}
         accounts = {
@@ -250,6 +251,8 @@ class _GatewayRig:
             raw["decisions"] = {"router": "gemini-decision-2", "addressed": "on"}
         if programs is not None:
             raw["programs"] = programs
+        if skills is not None:
+            raw["skills"] = skills
         if zones:
             tmp_path.mkdir(parents=True, exist_ok=True)
             pfile = tmp_path / "people.toml"
@@ -1824,6 +1827,23 @@ def test_a_skill_that_only_asks_for_the_room_has_started_nothing(tmp_path: Path,
                 assert len([1 for path, _ in rig.ha.posts if "play" in path]) == 1
             else:
                 assert ran == ["audiobook"] and rig.ha.posts == []  # and nothing was undone: nothing had started
+        finally:
+            await rig.close()
+
+    _run(case())
+
+
+@pytest.mark.parametrize("why", ["between_two", None])
+def test_what_one_of_two_who_sound_alike_asked_is_not_done_on_a_later_lowered_yes(tmp_path: Path, why: str | None) -> None:
+    """Their turns are on the account of every unknown voice: a stranger's yes must not get the rights of who asked."""
+    async def case() -> None:
+        rig = _GatewayRig(tmp_path, _play_blue_llm)
+        try:
+            await rig.identify(ALICE, room="office")
+            asked = m.SpeakerVoice(how="none" if why else "voice", why=why)
+            assert "Shall I play" in await rig.say("play Blue Horizon", acct=ALICE, room="office", turn_source="wake", voice=asked)
+            await rig.say("yes", acct=ALICE, room="office", turn_source="followup", privacy_hint="restricted", voice=m.SpeakerVoice(how="none", why="not_alike"))
+            assert len(rig.ha.posts) == (0 if why else 1)  # the yes of a voice that was too short to know still counts for who was known
         finally:
             await rig.close()
 

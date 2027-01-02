@@ -7,7 +7,7 @@ import enum
 import logging
 import math
 import time
-from collections.abc import Callable, Collection, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Collection, Mapping, Sequence
 from dataclasses import replace
 from typing import Any
 
@@ -18,7 +18,7 @@ from onmysayso_client.recording import check_recording_env, ready_recording_dir
 from onmysayso_client.settings import ConfigError
 from onmysayso_protocol.messages import SpeakerVoice, voice_is_assumed
 from onmysayso_voice.speakerid.picker import KnownBy, judged_from_turn
-from onmysayso_voice.speakerid.policy import ProfileStore, Role, Tier, VoiceChannel
+from onmysayso_voice.speakerid.policy import ProfileStore, Role, Tier, VoiceChannel, counted_roles
 from onmysayso_voice.transport import SAMPLE_RATE, Speaker
 from onmysayso_voice.transport.core import RECORDING_MAX_S, PersonPicker
 from onmysayso_voice.transport.raw_audio import ACCOUNT_ENV, DIR_ENV, EVERYONE, CallAudioLog, RawAudioCapture
@@ -228,6 +228,26 @@ def _apply_voice_guards(
     return account, recognized, ceiling, is_between
 
 
+class _CapsSoundsAlike:
+    """The last word on a turn of somebody named in ``sounds_alike`` who was not clearly ahead of the other: it is an unknown voice's, with no
+    more rights than the turn has anyway and than the lowest of them. Everything before this, sessions, introductions and learning
+    included, goes as if nobody had been named."""
+
+    _people: People
+    _known_by: KnownBy | None
+    ceiling: Tier | None
+    before_cap = ""  # the account it would have been
+
+    def _capped(self, account: str, known: KnownBy | None, roles: Mapping[str, Role], introduced: Mapping[str, str]) -> str:
+        if known is None or not known.not_sure_from or self.ceiling is None:
+            return account
+        between = known.not_sure_from
+        self.ceiling = voice_ceiling(self._people, self.ceiling, self._people.unknown, roles, recognized=False, between=between, introduced=introduced)
+        self._known_by = KnownBy("none", "between_two", "", known.saved, between=between)
+        self.before_cap = account
+        return self._people.unknown
+
+
 def _session_sounds_alike(people: People, inner: Any, known: KnownBy | None, account: str,
                           introduced: Mapping[str, str] | None = None) -> bool:
     """Whether a turn carried on from somebody's session still sounds like ``account``.
@@ -259,7 +279,7 @@ def _introduced_role_for(
     return None
 
 
-class CeilingPicker:
+class CeilingPicker(_CapsSoundsAlike):
     """A ``PersonPicker`` that also says what each turn may do: by whether its voice was recognized, and by the role the voice
     profiles give that person now (they change while this runs)."""
 
@@ -267,9 +287,10 @@ class CeilingPicker:
 
     def __init__(self, picker: PersonPicker, people: People, *, private: bool, unknown_ceiling: Tier,
                  playback_mode: Callable[[], str] = lambda: "off",
-                 turn_source: Callable[[], TurnSource]) -> None:
+                 turn_source: Callable[[], TurnSource],
+                 newcomer_most: Callable[[], Role | None] = lambda: None) -> None:
         self._playback_mode = playback_mode
-        self._turn_source = turn_source
+        self._turn_source, self._newcomer_most = turn_source, newcomer_most
         self.drop = False  # this turn gets no answer
         self._inner: Any = picker
         self._people = people
@@ -331,11 +352,12 @@ class CeilingPicker:
 
     async def pick(self, pcm: bytes, *, defer: bool = False, **words: str) -> str:
         self.ceiling = Tier.RESTRICTED  # while this turn is not judged
-        self._known_by = None
+        self._known_by, self.before_cap = None, ""
         inner = self._inner
         account = await (inner.pick(pcm, defer=defer, **words) if getattr(inner, "accepts_defer", False) else inner.pick(pcm, **words))
         known = getattr(self._inner, "known_by", None)
         roles, store_ok = await asyncio.to_thread(self._load_store)
+        roles = counted_roles(roles, self._introduced, self._newcomer_most())
         account, recognized, self.ceiling, _ = _apply_voice_guards(
             self._inner, self._people, self._unknown_ceiling, account, known, roles, self._introduced,
         )
@@ -362,18 +384,19 @@ class CeilingPicker:
                 self.drop = self._turn_source() is not TurnSource.BUTTON
                 if self.drop:
                     log.info("playback mode: a voice that was not recognized is not answered")
-        return account
+        return self._capped(account, known, roles, self._introduced)
 
     def commit_pick(self) -> None:
         if callable(commit := getattr(self._inner, "commit_pick", None)):
             commit()
 
     def discard_pick(self) -> None:
+        self.before_cap = ""
         if callable(discard := getattr(self._inner, "discard_pick", None)):
             discard()
 
 
-class CallAccountPicker:
+class CallAccountPicker(_CapsSoundsAlike):
     """A ``PersonPicker`` for a call where each participant has an authenticated account, and one account may carry
     several voices (a phone handed around).
 
@@ -389,7 +412,10 @@ class CallAccountPicker:
     accepts_defer = True
     accepts_default_speaker = True
 
-    def __init__(self, picker: PersonPicker, people: People, *, unknown_ceiling: Tier) -> None:
+    def __init__(self, picker: PersonPicker, people: People, *, unknown_ceiling: Tier,
+                 newcomer_most: Callable[[], Role | None] = lambda: None,
+                 learn_limit: Callable[[str], Awaitable[None]] | None = None) -> None:
+        self._newcomer_most, self._learn_limit = newcomer_most, learn_limit
         self._inner: Any = picker
         self._people = people
         self._unknown_ceiling = unknown_ceiling
@@ -454,7 +480,12 @@ class CallAccountPicker:
         else:
             self._known_by = replace(known, nearest="", alike=False)
 
-    async def pick(
+    async def pick(self, pcm: bytes, *, defer: bool = False, default_speaker: Speaker | None = None, followup: bool = False, **words: str) -> str:
+        self.before_cap = ""
+        account = await self._pick(pcm, defer=defer, default_speaker=default_speaker, followup=followup, **words)
+        return self._capped(account, getattr(self._inner, "known_by", None), self._roles, self._introduced)
+
+    async def _pick(
         self,
         pcm: bytes,
         *,
@@ -463,6 +494,8 @@ class CallAccountPicker:
         followup: bool = False,
         **words: str,
     ) -> str:
+        if self._learn_limit is not None and default_speaker is not None:
+            await self._learn_limit(default_speaker.identity)  # before any voice is judged by it
         self.ceiling = default_speaker.ceiling if default_speaker is not None else Tier.RESTRICTED
         self.drop = False
         self._known_by = None
@@ -470,6 +503,7 @@ class CallAccountPicker:
         account = await (inner.pick(pcm, defer=defer, **words) if getattr(inner, "accepts_defer", False) else inner.pick(pcm, **words))
         known = getattr(inner, "known_by", None)
         roles, has_call_voices, store_ok = await asyncio.to_thread(self._load_store)
+        roles = counted_roles(roles, self._introduced, self._newcomer_most())
         is_between_nonempty = (
             not getattr(inner, "meeting_restricted", False)
             and known is not None
@@ -536,6 +570,7 @@ class CallAccountPicker:
             commit()
 
     def discard_pick(self) -> None:
+        self.before_cap = ""
         if callable(discard := getattr(self._inner, "discard_pick", None)):
             discard()
 

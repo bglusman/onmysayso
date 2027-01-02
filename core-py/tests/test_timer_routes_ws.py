@@ -131,7 +131,7 @@ def test_decisions_routes_config_validation() -> None:
         "llm": {"url": "http://127.0.0.1:9", "model": "m"},
         "ha": {"url": "http://127.0.0.1:9", "dry_run": True},
     }
-    assert parse_config(base).decisions.routes == ("announce", "books", "timers", "lights", "lists", "calendar", "weather", "alarms", "reminders", "calculator")
+    assert parse_config(base).decisions.routes == ("announce", "books", "timers", "lights", "lists", "calendar", "weather", "alarms", "reminders", "calculator", "media")
     assert parse_config({**base, "decisions": {"router": "gemini-decision-2", "routes": ["timers", "timers"]}}).decisions.routes == ("timers",)
     with pytest.raises(ValueError, match="unknown group"):
         parse_config({**base, "decisions": {"router": "gemini-decision-2", "routes": ["bogus"]}})

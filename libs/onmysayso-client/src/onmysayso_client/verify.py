@@ -635,10 +635,26 @@ async def run_verify(
                                     f"notify ({kind}) contained {DELAYED_TASK_WORD!r} after {ts - started:.1f}s",
                                 )
                                 break
+        web_voice_res = check_web_voice(brain.web_voice, connected=bool(connected))
     finally:
         await brain.close()
 
-    return [accounts_res, room_res, recording_res, td_res, router_res, notify_res]
+    return [accounts_res, room_res, recording_res, td_res, router_res, notify_res, web_voice_res]
+
+
+def check_web_voice(state: str | None, *, connected: bool) -> CheckResult:
+    """Whether the core can hear and answer the web page's microphone, as the core found when this check connected."""
+    if not connected:
+        return CheckResult("web_voice", False, "not connected to core")
+    if state == "on":
+        return CheckResult("web_voice", True, "on; the speech-to-text and text-to-speech servers answer")
+    if state == "text_only":
+        return CheckResult("web_voice", True, "on, replies are text only (no text-to-speech server is configured)")
+    if state == "off":
+        return CheckResult("web_voice", True, "off (the core has no speech-to-text server configured)", skipped=True)
+    if state == "down":
+        return CheckResult("web_voice", False, "on, but a speech server does not answer (`endpoint.py --check` on the core says which)")
+    return CheckResult("web_voice", True, "core does not report web voice", skipped=True)
 
 
 def format_report(results: Sequence[CheckResult]) -> str:

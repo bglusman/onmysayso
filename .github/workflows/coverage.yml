@@ -1,0 +1,43 @@
+name: coverage
+
+# A report of which changed lines of a pull request the tests run, in the job's summary. Not a gate: it is not part of `check`,
+# the required status, so nothing here blocks a merge. For a public repository: as ci.yml, a read-only token and no secrets.
+on:
+  pull_request:
+    paths: ["**.py"]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: coverage-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  PYTHON_VERSION: "3.12"  # as in ci.yml
+
+jobs:
+  changed-lines:
+    name: coverage of changed lines (report only)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - id: pin
+        run: |
+          . scripts/uv-pin.env
+          printf 'uv=%s\n' "$UV_PIN" >> "$GITHUB_OUTPUT"
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: ${{ steps.pin.outputs.uv }}
+          python-version: ${{ env.PYTHON_VERSION }}
+          enable-cache: false
+      # node: tests of the web page's JavaScript.
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "26"
+      # HEAD is the merge of the pull request into its base, so its first parent is what the change is compared with.
+      - run: ./scripts/check --part coverage --base HEAD^1

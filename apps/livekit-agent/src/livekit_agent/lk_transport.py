@@ -56,7 +56,7 @@ class LiveKitTransport(Transport):
         self._draining = 0  # how many wait for the end of a reply
 
     def capabilities(self) -> TransportCapabilities:
-        return TransportCapabilities(stream=StreamSinkAdapter(CallStream(self, self._rate)))
+        return TransportCapabilities(stream=StreamSinkAdapter(CallStream(self, self._rate)), knows_listeners=True)
 
     async def join(self) -> None:
         self._source = self._audio_source(self._rate, 1)

@@ -20,7 +20,7 @@ In "Who may by default", "household" means an unidentified shared-room turn befo
 | Memory | "remember that the spare key is in the drawer"; "what did I ask you to remember" | no | always | grown-up, teen | No extra data sent by this ability. | tests only |
 | Forget | "forget what I told you about the dentist"; "forget my note from yesterday" | no | always | grown-up, teen | No extra data sent by this ability. | tests only |
 | Web Search and Fetch | "search the web for sourdough starter ratios"; "read example dot com to me" | no | always | grown-up, guest (not on private turns) | Your search query or requested public URL leaves the house. | tests only |
-| Music, Radio and Audiobooks | "play jazz in the living room"; "pause the music"; "play me an audiobook" | no | sometimes | grown-up, teen, household, guest (not on private turns) | Music search goes to Spotify or Music Assistant (needs web egress); playback controls and Audiobookshelf stay local. | in daily use (as of 2026-12-28) |
+| Music, Radio and Audiobooks | "play jazz in the living room"; "pause the music"; "play me an audiobook" | yes | sometimes | grown-up, teen, household, guest (not on private turns) | Music search goes to Spotify or Music Assistant (needs web egress); playback controls and Audiobookshelf stay local. | in daily use (as of 2026-12-28) |
 | Recipes | "find a recipe for arrabiata"; "what ingredients do I need for pancakes"; "next step" | no | sometimes | grown-up, guest (not on private turns) | The dish name leaves the house for TheMealDB if it is not in your household recipe file. | tests only |
 | Multi-step Actions | "check the weather and set a timer if it is sunny" | no | always | grown-up, teen, household, guest (not on private turns) | No extra data sent by this ability. | tests only |
 | Game of Questions | "start the game of questions"; "what games can we play" | no | sometimes | grown-up, teen, child (not on private turns) | No extra data sent by this ability. | tests only |
@@ -133,12 +133,12 @@ Search the web via Brave or DuckDuckGo HTML and fetch readable text from public 
 Play music, radio, and Audiobookshelf audiobooks on configured speakers and control playback.
 
 - **Try saying:** "play jazz in the living room"; "pause the music"; "play me an audiobook"
-- **Decision model:** no
+- **Decision model:** yes
 - **Chat LLM:** sometimes
 - **Who may by default:** grown-up, teen, household, guest (not on private turns)
 - **What leaves the house:** Music search goes to Spotify or Music Assistant (needs web egress); playback controls and Audiobookshelf stay local.
 - **Tested:** in daily use (as of 2026-12-28)
-- **Note:** Household turns can control playback but cannot run music searches. Audiobooks are for identified grown-ups and do not work on Sonos in live use yet.
+- **Note:** Household turns can control playback but cannot run music searches. Audiobooks are for identified grown-ups and do not work on Sonos in live use yet. Plain requests picked by the decision model are tested with fakes only, not yet tried at home.
 
 ### Recipes
 

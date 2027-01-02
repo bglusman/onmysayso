@@ -10,13 +10,13 @@ import asyncio
 import hashlib
 import logging
 import time
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Collection, Mapping
 from dataclasses import dataclass, replace
 from pathlib import Path
 
 import numpy as np
 
-from onmysayso_voice.speakerid.policy import ROLE_TIER, Decision, Policy, ProfileStore, Role, VoiceChannel, close_map, decide, unclear_pair
+from onmysayso_voice.speakerid.policy import ROLE_TIER, Decision, Policy, ProfileStore, Role, VoiceChannel, close_map, counted_roles, decide, unclear_pair
 from onmysayso_voice.speakerid.windows import MODEL_RATE
 
 log = logging.getLogger("onmysayso_voice.speakerid.picker")
@@ -58,6 +58,7 @@ class KnownBy:
     saved: tuple[str, ...] = ()  # the people of this device who have a saved voice
     between: tuple[str, ...] = ()  # when why == "between_two": the close pair it could be
     resembles: bool = False  # when between: the sound itself was enough like one of them to count
+    not_sure_from: tuple[str, ...] = ()  # people named in ``sounds_alike``, this one included, that this turn is not clearly apart from
     alike: bool | None = None  # when how == "session": whether the utterance itself cleared short_threshold for that person
 
 
@@ -85,6 +86,8 @@ class VoicePicker:
     A close call, with another saved voice within the margin of ``policy``, is still theirs, but not sure enough for ``nearest``, however high or low the scores.
     ``close_call_ends``: when the other one has fewer rights (a child after an adult) it ends the session.
     ``sessions``: whether anything but the turn itself may count now; the core must know what that means.
+    ``sounds_alike``: groups of people known to sound alike. They change nothing here: when one is not ahead of another by twice the margin,
+    ``known_by.not_sure_from`` says so, and whoever decides what the turn may do takes it from there.
 
     A turn that is unclear by itself is added to the one or two unclear turns before it, for ``JOIN_S``. Together they must pass ``joined``, which is
     never looser than ``policy``, and the turn alone must be at least ``short_threshold`` like that same person and ahead of everybody else by the margin of ``policy``: or a stranger would
@@ -93,14 +96,15 @@ class VoicePicker:
     def __init__(self, embed: Embed, store: ProfileStore, accounts: Mapping[str, str], unknown: str, *,
                  policy: Policy | None = None, keep_s: float = 180.0, stay_threshold: float = 0.15, judge_s: float = 2.5, close_call_ends: bool = False,
                  short_threshold: float = 0.3, joined: Policy | None = None, sessions: Callable[[], bool] = lambda: True,
-                 channel: VoiceChannel = VoiceChannel.HOUSE,
+                 channel: VoiceChannel = VoiceChannel.HOUSE, sounds_alike: Collection[Collection[str]] = (),
+                 newcomer_most: Callable[[], Role | None] = lambda: None,
                  clock: Callable[[], float] = time.monotonic) -> None:
         if not accounts:
             raise ValueError("nobody to tell apart")
         if missing := sorted(set(accounts) - set(store.roles)):
             raise ValueError(f"no enrolled voice for: {', '.join(missing)}")
         self._embed, self._store, self._accounts, self._unknown = embed, store, dict(accounts), unknown
-        self._channel = channel
+        self._channel, self._newcomer_most = channel, newcomer_most
         self._policy, self._keep_s, self._clock = policy or Policy(), keep_s, clock
         self._sessions, self._close_call_ends = sessions, close_call_ends
         self._stay_threshold, self._judge_s, self._short_threshold = stay_threshold, judge_s, short_threshold
@@ -116,11 +120,19 @@ class VoicePicker:
         self.score = -1.0  # the last turn's best raw cosine score when accepted by voice alone
         self._saved = tuple(sorted(accounts))
         self._close_pairs: dict[str, tuple[str, ...]] = {n: tuple(o) for n, o in close_map(store, self._policy, names=accounts, channel=self._channel).items()}
+        self._sounds_alike = tuple(frozenset(g) & set(accounts) for g in sounds_alike)
+        self._judged_by: list[tuple[Mapping[str, float], float]] = []  # the scores the last turn was judged by, each with its margin
         self.known_by = KnownBy("none", "failed", saved=self._saved)  # about the last turn
 
     @property
     def close_pairs(self) -> dict[str, tuple[str, ...]]:
         return self._close_pairs
+
+    def not_sure_from(self, name: str) -> tuple[str, ...]:
+        """Of the people named as sounding like ``name``: ``name`` and those it was not ahead of by twice the margin in the last turn."""
+        named = {n: tuple({o for g in self._sounds_alike if n in g for o in g} - {n}) for n in self._accounts}
+        hits = {h for scores, margin in self._judged_by for h in unclear_pair(name, scores, named, margin)}
+        return tuple(sorted(hits))
 
     accepts_defer = True
 
@@ -148,7 +160,7 @@ class VoicePicker:
         """The account this utterance belongs to."""
         self._pending = None
         self.certain, self.alike, self.too_short, self.score = False, False, False, -1.0
-        self.known_by = KnownBy("none", "failed", saved=self._saved)
+        self.known_by, self._judged_by = KnownBy("none", "failed", saved=self._saved), []
         try:
             return await asyncio.to_thread(self._pick, samples_of(pcm), defer=defer, fresh=fresh)
         except Exception as e:  # noqa: BLE001 - a voice that cannot be checked is an unknown voice, not a lost turn
@@ -159,6 +171,9 @@ class VoicePicker:
                 self._last, self._unclear = None, []
             return self._unknown
 
+    def _roles(self) -> dict[str, Role]:
+        return counted_roles(self._store.roles, self._store.introduced, self._newcomer_most())
+
     async def clearly(self, pcm: bytes) -> str | None:
         """The account this sound alone is recognized as, None when it cannot be told. Leaves everything as it was: not the turn's
         answer, only a question between turns ("is that still the one who asked?")."""
@@ -167,7 +182,7 @@ class VoicePicker:
             if not len(x):
                 return None
             scores = self._store.scores(self._embed(x), channel=self._channel)
-            d = decide(scores, self._store.roles, len(x) / MODEL_RATE, self._policy)
+            d = decide(scores, self._roles(), len(x) / MODEL_RATE, self._policy)
             if d.label is None or unclear_pair(d.label, scores, self._close_pairs, self._policy.margin):
                 return None
             return self._accounts.get(d.label)
@@ -181,7 +196,8 @@ class VoicePicker:
     def _pick(self, x: np.ndarray, *, defer: bool = False, fresh: bool = False) -> str:
         seconds, now = len(x) / MODEL_RATE, self._clock()
         scores = self._store.scores(self._embed(x), channel=self._channel) if len(x) else {}
-        d = decide(scores, self._store.roles, seconds, self._policy) if len(x) else Decision.fail_closed("no_audio")
+        self._judged_by = [(scores, self._policy.margin)]
+        d = decide(scores, self._roles(), seconds, self._policy) if len(x) else Decision.fail_closed("no_audio")
         best = max(scores, key=lambda n: scores[n], default="")
         voice, why, how = d.label, d.reason, "voice"
         unclear = d.reason in ("too_short", "below_threshold") and self._keep_s > 0 and self._sessions()
@@ -260,7 +276,7 @@ class VoicePicker:
         is_alike = voice is not None and scores.get(voice, -1.0) >= self._short_threshold
         if voice in self._accounts:
             self.known_by = KnownBy(how, nearest=voice if sounds_like else "", saved=self._saved,
-                                    alike=is_alike if how == "session" else None)
+                                    alike=is_alike if how == "session" else None, not_sure_from=self.not_sure_from(voice))
         elif between:
             self.known_by = KnownBy("none", "between_two", "", self._saved, between=between, resembles=resembles)
         else:
@@ -286,12 +302,13 @@ class VoicePicker:
             return None, hits, False
         both = np.concatenate([*(c for c, _ in unclear), x])
         joined_scores = self._store.scores(self._embed(both), channel=self._channel)
-        jd = decide(joined_scores, self._store.roles, len(both) / MODEL_RATE, self._joined)
+        jd = decide(joined_scores, self._roles(), len(both) / MODEL_RATE, self._joined)
         log.info("with %d unclear turns before (%s): best %.2f, ahead by %.2f, %.1f s", len(unclear), jd.reason, jd.confidence, jd.margin_to_next,
                  len(both) / MODEL_RATE)
         if jd.label == best:
             if jhits := unclear_pair(best, joined_scores, self._close_pairs, self._joined.margin):
                 return None, jhits, True
+            self._judged_by.append((joined_scores, self._joined.margin))
             return best, (), True
         return None, (), False
 
@@ -305,7 +322,7 @@ class VoicePicker:
         other = max((s for n, s in scores.items() if n != name), default=-1.0)
         if other >= self._policy.threshold and other >= own:
             return None  # another voice, but too short to be recognized or too close to a third: this turn is nobody's
-        tiers = {n: ROLE_TIER[role] for n, role in self._store.roles.items()}
+        tiers = {n: ROLE_TIER[role] for n, role in self._roles().items()}
         if self._close_call_ends and any(tiers[n] < tiers[name] for n in self._could_be(name, scores)):
             return None
         return None if seconds >= self._judge_s and own < self._stay_threshold else name
@@ -375,6 +392,9 @@ class SavedVoices:
     @property
     def close_pairs(self) -> dict[str, tuple[str, ...]]:
         return self._picker.close_pairs if self._picker is not None else {}
+
+    def not_sure_from(self, name: str) -> tuple[str, ...]:
+        return self._picker.not_sure_from(name) if self._picker is not None else ()
 
     def commit_pick(self) -> None:
         picker, self._pending_picker = self._pending_picker, None

@@ -215,7 +215,7 @@ async def test_all_checks_pass_and_turn_detector_skips_when_absent(tmp_path: Pat
     cfg = load_verify_config(_write_toml(tmp_path))
     results = await run_verify(cfg, TOKEN, environ={}, session=FakeSession(behavior), notify_timeout_s=1.0)
     by = _by_name(results)
-    assert len(results) == 6
+    assert len(results) == 7
     assert all(r.ok for r in results), format_report(results)
     assert by["turn_detector"].skipped
     assert by["router"].skipped
@@ -225,9 +225,23 @@ async def test_all_checks_pass_and_turn_detector_skips_when_absent(tmp_path: Pat
     assert "RAW AUDIO RECORDING: OFF" in by["recording"].detail
     report = format_report(results)
     assert "SKIP turn_detector: not configured" in report
-    assert "4 passed, 2 skipped, 0 failed" in report
+    assert "4 passed, 3 skipped, 0 failed" in report
     assert TOKEN not in report
     assert SECRET_UTTERANCE not in report
+
+
+@pytest.mark.parametrize(("state", "line"), [
+    ("on", "PASS web_voice: on; the speech-to-text and text-to-speech servers answer"),
+    ("text_only", "PASS web_voice: on, replies are text only"),
+    ("off", "SKIP web_voice: off"),
+    ("down", "FAIL web_voice: on, but a speech server does not answer"),
+])
+async def test_the_report_says_whether_web_voice_is_on(tmp_path: Path, state: str, line: str):
+    behavior = FakeCoreBehavior()
+    behavior.features.append(f"web_voice_{state}")
+    cfg = load_verify_config(_write_toml(tmp_path))
+    results = await run_verify(cfg, TOKEN, environ={}, session=FakeSession(behavior), notify_timeout_s=1.0)
+    assert line in format_report(results)
 
 
 EXAMPLE = Path(__file__).resolve().parents[3] / "apps" / "esphome-satellite" / "config.example.toml"
@@ -740,10 +754,11 @@ def test_cli_exit_codes_and_missing_token_and_no_inline_token(tmp_path: Path, mo
     out = capsys.readouterr()
     assert code == 0, out.out + out.err
     lines = [ln for ln in out.out.splitlines() if ln.strip()]
-    assert len(lines) == 7
+    assert len(lines) == 8
     assert lines[3].startswith("SKIP turn_detector:")
     assert lines[4].startswith("SKIP router:")
-    assert lines[6] == "Summary: 4 passed, 2 skipped, 0 failed"
+    assert lines[6] == "SKIP web_voice: core does not report web voice"
+    assert lines[7] == "Summary: 4 passed, 3 skipped, 0 failed"
     assert TOKEN not in out.out and TOKEN not in out.err
     assert SECRET_UTTERANCE not in out.out and SECRET_UTTERANCE not in out.err
 

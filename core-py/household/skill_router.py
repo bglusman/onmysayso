@@ -38,6 +38,7 @@ from onmysayso_tools.outcome import Changed, Failed, Looked, Outcome
 
 from household.action_facts import TurnFacts
 from household.authority import (
+    carried_confirm_assumed,
     dispatch_skill,
     has_forecast,
     has_home_control,
@@ -64,6 +65,7 @@ if TYPE_CHECKING:
     from household.mcp_tools import TurnMcp
     from household.policy import TurnDecision
 
+from household.confirm import ASSUMED_GAVE_UP, assumed_refusal
 from household.llm import CancelHandle
 
 log = logging.getLogger(__name__)
@@ -672,6 +674,15 @@ def _mark_private_reply(turn_log: Any, ctx: ToolContext) -> None:
         mp()
 
 
+def _handed_back(chosen: Skill, result: SkillResult, ctx: ToolContext) -> bool:
+    """The skill found that the turn had better go on without it; nothing was changed, so nothing is kept of the call."""
+    if chosen.hands_back is None:
+        return False
+    settings = getattr(ctx.assistant, "skill_settings", None)
+    own = settings.get(chosen.name) if isinstance(settings, Mapping) else None
+    return chosen.hands_back(result, own if isinstance(own, Mapping) else {})
+
+
 def _dispatch_chosen(
     chosen: Skill,
     args: Mapping[str, Any],
@@ -701,6 +712,10 @@ def _dispatch_chosen(
     finally:
         with guard:
             on_tool(False)
+    if _handed_back(chosen, result, ctx):
+        with guard:
+            turn_log.running = None
+        return result, ""
     with guard:
         turn_log.offered_tools = turn_log.offered_tools | {target_name}
         turn_log.route["via"] = "decision"
@@ -712,7 +727,7 @@ def _dispatch_chosen(
             on_result(target_name, call_args, result.value)
         elif chosen.changes and result.status is SkillStatus.OK:
             turn_log.acted_on = ()
-        if result.status is SkillStatus.FAILED:
+        if result.status is SkillStatus.FAILED or (chosen.tool is not None and result.status is SkillStatus.REFUSED):
             turn_log.must_hear = True
         if result.private:
             _mark_private_reply(turn_log, ctx)
@@ -728,7 +743,8 @@ def _dispatch_chosen(
             turn_log.running = None
             return result, ""
         spoken = safe_speak(chosen, result)
-        if chosen.tool is not None and isinstance(result.value, (Outcome, Looked)):
+        if chosen.tool is not None and (isinstance(result.value, (Outcome, Looked))
+                                        or chosen.plain_result_looks and isinstance(result.value, str)):
             turn_log.facts.add(target_name, call_args, result.value)
         elif chosen.changes and result.status in (SkillStatus.OK, SkillStatus.FAILED):
             turn_log.facts.add(target_name, call_args, skill_result_outcome(chosen, result, spoken))
@@ -792,8 +808,9 @@ def _execute_form_skill(
     if chosen.tool is not None:
         offered = target_offered_names(chosen.tool, ctx, decision=decision)
         extra = dict(target_context(chosen.tool, ctx, decision=decision))
-    elif isinstance(skill_extra := getattr(ctx.assistant, "skill_extra", None), Mapping):
-        extra = dict(skill_extra.get(chosen.name, ())) if isinstance(skill_extra.get(chosen.name), Mapping) else {}
+    if isinstance(skill_extra := getattr(ctx.assistant, "skill_extra", None), Mapping):
+        if isinstance(own := skill_extra.get(chosen.name), Mapping):
+            extra.update(own)
     extra["just_about"] = just_about
     if allow_decision:
         extra["picked"] = True  # not the code step: something chose this skill for the turn
@@ -805,6 +822,8 @@ def _execute_form_skill(
     extra["lowered"] = decision.lowered
     extra["guest"] = decision.guest
     extra["perhaps_the_tv"] = decision.perhaps_the_tv
+    if carried_confirm_assumed(decision, getattr(ctx.assistant, "speaker_voice", None)):
+        extra["unsure_voice"] = (assumed_refusal(no_voice_for=getattr(ctx.assistant, "no_voice_for", None)), ASSUMED_GAVE_UP)
     if is_priv:
         extra["private_offer"] = True
     if shared:
@@ -924,7 +943,7 @@ def _execute_form_skill(
         turn_log=turn_log,
         on_result=on_result,
     )
-    if cancel.is_set() or not still_valid():
+    if cancel.is_set() or not still_valid() or _handed_back(chosen, result, ctx):
         return False, None
     return True, _format_spoken_with_flags(chosen, result, spoken, ctx, hide_title=hide_title, announce_kind=announce_kind)
 

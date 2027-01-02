@@ -37,6 +37,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from household.brain import build_household_config
 from household.config import parse_config
 from test_gateway_ws import _sha, _text_of, _WSSession
+from test_media_room_572 import _FakeHA as _FakeMediaHA
 
 PERSON_FACT = "my spare bike lock code is bluebird"
 
@@ -147,6 +148,12 @@ PHRASE_TABLE: tuple[PhraseCase, ...] = (
         "don't let me forget to take out the trash at 8 pm",
         xfail_reason="reminder_leading_dont_negated",
     ),
+    # music and audiobooks (media); more phrasings are in test_media_route_ws.py
+    PhraseCase("media", "music", "play Blue Horizon by Drift"),
+    PhraseCase("media", "music", "pause the music"),
+    PhraseCase("media", "music", "stop the radio"),
+    PhraseCase("media", "music", "skip this song"),
+    PhraseCase("media", "music", "turn it up"),
 )
 
 _MIN_PHRASINGS_PER_ABILITY = 5
@@ -396,6 +403,8 @@ def _run_gateway_phrase(
         "hosted": {"url": "http://127.0.0.1:9", "model": "stub-hosted", "prefer": True},
         "ha": {"url": "http://127.0.0.1:9", "token": "ha-tok", "dry_run": True, "home_tool": True},
         "announce": {"room_aliases": {"kitchen": "kitchen", "office": "office"}},
+        "media": {"speakers": {"kitchen": "media_player.kitchen"}, "default_room": "kitchen",
+                  "music": {"backend": "music_assistant"}},
         "books": {"url": "http://127.0.0.1:9", "user": "reader", "password_env": "BOOKS_TEST_PW"},
         "decisions": {"router": "gemini-decision-2"},
         "skills": {"calendar": {"calendars": [{"entity": "calendar.family"}]}},
@@ -410,6 +419,9 @@ def _run_gateway_phrase(
 
     fake_ha = _OfflineHomeHaAdapter(_make_fake_home())
     fake_home_tool = HomeTool(fake_ha)  # type: ignore[arg-type]
+    media_tool = brain._places["home"].media
+    assert media_tool is not None
+    media_tool.ha = _FakeMediaHA()
     brain._places["home"] = brain._places["home"].__class__(
         name=brain._places["home"].name,
         ha=fake_ha,  # type: ignore[arg-type]

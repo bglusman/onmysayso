@@ -287,3 +287,12 @@ def test_main_parses_argv_and_runs_serve(monkeypatch: pytest.MonkeyPatch) -> Non
     srv.main(["--uri", "tcp://127.0.0.1:2", "--keep", "3", "--no-warmup"])
     (a,) = got
     assert (a.uri, a.keep, a.no_warmup) == ("tcp://127.0.0.1:2", 3, True)
+
+
+def test_the_example_configs_voice_name_is_not_reported_as_unknown(caplog: pytest.LogCaptureFixture) -> None:
+    h = handler()
+    asyncio.run(h.handle_event(synth_event("Hi.", "sayso")))
+    assert list(h.voices._loaded) == ["librarian"]
+    assert "unknown voice" not in caplog.text
+    asyncio.run(h.handle_event(synth_event("Hi.", "nobody")))
+    assert "unknown voice" in caplog.text

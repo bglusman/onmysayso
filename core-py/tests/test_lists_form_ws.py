@@ -86,6 +86,7 @@ def _make_app(
     decision_client: Any = None,
     local_decision_client: Any = None,
     llm_client: Any = None,
+    adult_one_caps: str | None = None,
 ) -> tuple[Any, Any, Any, FakeTodoHa, ListSkill]:
     llm = llm_client if llm_client is not None else FakeLLM()
     ha = fake_ha if fake_ha is not None else FakeTodoHa()
@@ -130,6 +131,8 @@ def _make_app(
             "routes": routes if routes is not None else ["lists"],
         },
     }
+    if adult_one_caps is not None:
+        raw["devices"][0]["attested_accounts"]["@adult_one:example.org"]["caps"] = adult_one_caps
     if list_settings is not None:
         raw["skills"] = {"lists": list_settings}
     if policy_cfg is not None:
@@ -2381,7 +2384,8 @@ def test_round3_a_different_command_is_not_a_yes() -> None:
     for other in ("clear the ticked ones", "clear the ticked items", "clear all", "clear them", "clear the list",
                   "remove them", "delete it", "yes clear the ticked ones", "yes clear all"):
         assert parse_yes_no_answer(other, mode="confirm") is None, other
-    for yes in ("yes", "yes please", "go ahead", "do it", "yes do it", "yeah go ahead", "yes clear it"):
+    for yes in ("yes", "yes please", "go ahead", "do it", "yes do it", "yeah go ahead", "yes clear it",
+                "yes, please do that."):  # the last is what an assumed voice is asked to say
         assert parse_yes_no_answer(yes, mode="confirm") == "yes", yes
 
 

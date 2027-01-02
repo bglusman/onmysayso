@@ -344,6 +344,8 @@ def pytest_configure(config: pytest.Config) -> None:
     _install_popen_tracker()
     with contextlib.suppress(ImportError):
         import numpy  # noqa: F401 - sets warning filters when it is first loaded: whoever came first would be blamed for them
+    with contextlib.suppress(ImportError):
+        import scipy.signal  # noqa: F401 - the same: a test that loads it last in its file on a worker is blamed for its filters
 
 
 def pytest_collection_modifyitems(items: list[pytest.Item]) -> None:
