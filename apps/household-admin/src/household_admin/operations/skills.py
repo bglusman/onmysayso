@@ -39,6 +39,8 @@ def _word_skills(ctx: Context) -> list[str]:
 def _on(a: About, household: dict[str, Any], routes: tuple[str, ...], router: str) -> bool:
     if a.proof is Proof.PLANNED:
         return False
+    if a.name == "announce" and (household.get("announce") or {}).get("mode") == "ha_only":  # the core leaves it out then
+        return False
     if a.route:
         return a.route in routes and router != "off" and not unconfigured_routes((a.route,), household.get("skills"))
     return a.switch is None or a.switch.is_on(household)
