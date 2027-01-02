@@ -9,14 +9,13 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from browser_rig import DESKTOP, PHONE, House, Visitor
+from browser_rig import DESKTOP, PHONE, SITE, House, Visitor, serve_site
+from browser_rig import SITE_AT as HOST
 from contrast import Contrast
 from playwright.sync_api import Page, expect
 from test_for_everybody import SCREENS, SHEETS
 
 Visit = Callable[..., Visitor]
-SITE = Path(__file__).parents[4] / "site"
-HOST = "http://site.invalid/"
 TONES = ("yes", "some", "no", "hush")
 # Every tone the head of a screen can have: which one it has depends on how the house is doing.
 TONE = "(tone) => document.querySelectorAll('.stage:not([data-tone=plain])').forEach((e) => e.setAttribute('data-tone', tone))"
@@ -129,15 +128,7 @@ def test_every_page_of_the_website(browser: Any, size: tuple[int, int], scheme: 
     seen = Contrast()
     context = browser.new_context(viewport={"width": size[0], "height": size[1]}, color_scheme=scheme, reduced_motion="reduce")
 
-    def serve(route: Any) -> None:
-        """The folder as it is published, and nothing else: no request leaves this machine."""
-        url = route.request.url
-        file = SITE / (url.removeprefix(HOST).partition("?")[0].partition("#")[0] or "index.html")
-        if url.startswith(HOST) and file.is_file():
-            route.fulfill(path=file)
-        else:
-            route.abort()
-    context.route("**/*", serve)
+    serve_site(context)
     context.add_init_script("localStorage.setItem('seen-slides', '1')")
     page = context.new_page()
     try:
