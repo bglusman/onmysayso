@@ -27,3 +27,25 @@ def _close_hedged_router_pools(monkeypatch):
         for router in created:
             router.local_pool.shutdown(wait=True)
             router.hosted_pool.shutdown(wait=True)
+
+
+@pytest.fixture(autouse=True)
+def _stop_timers(monkeypatch):
+    """Stop timers a test set: one left running rings during a later test and prints into its captured output."""
+    from onmysayso_tools.logic import TimerManager
+
+    threads = []
+    orig_set = TimerManager.set
+
+    def _tracked_set(self, *args, **kwargs):
+        tid = orig_set(self, *args, **kwargs)
+        thread = self._timers.get(tid)
+        if thread is not None:
+            threads.append(thread)
+        return tid
+
+    monkeypatch.setattr(TimerManager, "set", _tracked_set)
+    yield
+    for thread in threads:
+        thread.cancel()
+        thread.join()
