@@ -1623,6 +1623,40 @@ def test_real():
     assert "test_no_playwright" in out4 and "test_needs_server" in out4
 
 
+def test_base_worktree_builds_compiled_libraries(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A compiled module is not in git: base collection builds it in the base worktree, and fails loudly if it cannot."""
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    _init_repo(repo)
+    _write(repo, ".gitignore", "_native.py\n")
+    _write(
+        repo,
+        "libs/demo/pyproject.toml",
+        '[build-system]\nbuild-backend = "maturin"\n[project]\nname = "demo"\n',
+    )
+    _write(repo, "libs/demo/src/demo/__init__.py", "")
+    _write(repo, "tests/test_native.py", "from demo._native import VALUE\n\ndef test_old():\n    assert VALUE\n")
+    base = _commit_all(repo, "test: base")
+    _write(repo, "libs/demo/src/demo/_native.py", "VALUE = 1\n")  # the head's build
+    _write(repo, "tests/test_native.py", (repo / "tests/test_native.py").read_text() + "\ndef test_new():\n    assert VALUE\n")
+    monkeypatch.setenv("PYTHONPATH", str(repo / "libs" / "demo" / "src"))
+
+    # A stand-in for uv that "builds" the module into the worktree it is run in.
+    uv = tmp_path / "bin" / "uv"
+    uv.parent.mkdir()
+    uv.write_text('#!/bin/sh\necho "VALUE = 1" > libs/demo/src/demo/_native.py\n', encoding="utf-8")
+    uv.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{uv.parent}{os.pathsep}{os.environ['PATH']}")
+
+    sel = flaky.select_changed_tests(base=base, root=repo)
+    assert sel.errors == ()
+    assert sel.direct == ("tests/test_native.py::test_new",)
+
+    uv.write_text("#!/bin/sh\necho 'no compiler' >&2\nexit 1\n", encoding="utf-8")
+    with pytest.raises(RuntimeError, match="building demo in the base worktree failed: no compiler"):
+        flaky.select_changed_tests(base=base, root=repo)
+
+
 def test_base_collection_uses_base_libraries_and_fails_loudly_on_error(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
