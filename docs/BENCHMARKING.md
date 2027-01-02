@@ -37,7 +37,7 @@ All six stages are optional and **always appear** in the JSON and markdown outpu
 
 | Stage | Case set version | Input | Key metrics | Quality metric |
 | --- | --- | --- | --- | --- |
-| `chat` | `chat-core-v3` (default) / `chat-base-v1` / `chat-extended-v1` | versioned real-core snapshot `core-chat-v3.json` (19 real tools including `announce`, `lists`, `alarms`, `reminders`, `calculator`, real system prompt, 24 turns) or legacy `household_cases` + 2-sentence reply probe | TTFT p50/p95 ms, decode tok/s (when >= 8 tokens and >= 50 ms span), reply wall ms | `correct_rate` (+ 95% Wilson CI, `arg_acc_mean`, `wrong_calls`, `missed`, `invalid_json_calls`, `over_cap`) |
+| `chat` | `chat-core-v4` (default) / `chat-base-v1` / `chat-extended-v1` | versioned real-core snapshot `core-chat-v4.json` (19 real tools including `announce`, `lists`, `alarms`, `reminders`, `calculator`, real system prompt, 24 turns) or legacy `household_cases` + 2-sentence reply probe | TTFT p50/p95 ms, decode tok/s (when >= 8 tokens and >= 50 ms span), reply wall ms | `correct_rate` (+ 95% Wilson CI, `arg_acc_mean`, `wrong_calls`, `missed`, `invalid_json_calls`, `over_cap`) |
 | `decision` | `decision-intents-v1` | `onmysayso_router.intents` test split (dev fits head if applicable) | p50/p95 ms, req/s | `skill_acc` (+ `skill_recall`, `wrong_skill_rate`, `false_fast_path_rate`, `param_exact`, `ambiguity_detection`) |
 | `stt` | `stt-synthetic-v1` / `stt-dir-v1` | 4 seeded 16 kHz synthetic clips (or `--stt-cases-dir` with 16 kHz mono `manifest.jsonl`) via `onmysayso_client.wyoming_client.WyomingTranscriber` | p50/p95 ms, xRT (audio s / wall s) | none for synthetic (timing probe only); `1-wer` (Unicode-aware) with `--stt-cases-dir` |
 | `tts` | `tts-phrases-v1` | 6 fixed household sentences via `onmysayso_client.wyoming_client.WyomingSynthesizer` | total & TTFA p50/p95 ms, xRT | `signal_ok_rate` (non-empty, no run of >= 3 full-scale samples, RMS >= 50) |
@@ -46,13 +46,15 @@ All six stages are optional and **always appear** in the JSON and markdown outpu
 
 ### Issuing a new core chat snapshot version
 
-The `chat` stage defaults to `--chat-cases core`, which loads `libs/onmysayso-bench/src/onmysayso_bench/chat_snapshots/core-chat-v3.json` (19 tools matching the routed core, including `announce`, `lists`, `alarms`, `reminders`, and `calculator`). Root test `tests/test_hardware_chat_snapshot.py` fails when what `core-py` builds drifts from the snapshot. Never overwrite an already-published snapshot file:
+`core-chat-v4` replaced `v3` when the description of `fetch_url` began to say which addresses it takes; the conversations are the same.
+
+The `chat` stage defaults to `--chat-cases core`, which loads `libs/onmysayso-bench/src/onmysayso_bench/chat_snapshots/core-chat-v4.json` (19 tools matching the routed core, including `announce`, `lists`, `alarms`, `reminders`, and `calculator`). Root test `tests/test_hardware_chat_snapshot.py` fails when what `core-py` builds drifts from the snapshot. Never overwrite an already-published snapshot file:
 
 ```sh
 uv run python -m evals.hardware.snapshot \
-  --write libs/onmysayso-bench/src/onmysayso_bench/chat_snapshots/core-chat-v4.json \
-  --version core-chat-v4 \
-  --case-set-version chat-core-v4
+  --write libs/onmysayso-bench/src/onmysayso_bench/chat_snapshots/core-chat-v5.json \
+  --version core-chat-v5 \
+  --case-set-version chat-core-v5
 ```
 
 Then review/update the conversations in the new JSON for any changed tool schemas, bump `CURRENT_CHAT_SNAPSHOT` in `libs/onmysayso-bench/src/onmysayso_bench/chat_snapshot.py`, re-run `tests/test_hardware_chat_snapshot.py`, and note the new snapshot version here.
@@ -227,3 +229,5 @@ Reports are built strictly from an allow-list of fields — never by scrubbing f
    ```
    A unit test checks that [`evals/hardware/results/README.md`](../evals/hardware/results/README.md) matches the generated output.
 2. **Issue form (fallback):** open a new issue using the **Hardware benchmark result** form (`.github/ISSUE_TEMPLATE/hardware-benchmark.yml`), paste the markdown summary, and attach or paste the JSON.
+
+To stay private, you may instead email the JSON report and its markdown summary to hello@onmysayso.org. It is an ordinary email, not an anonymous one: the maintainer sees your address and what you send. Nothing from it is published or added to this repository without your permission. The email is kept, with no date set for deleting it.

@@ -93,7 +93,7 @@ SPEAKER_SYNTHETIC_F0S: tuple[float, ...] = (115.0, 185.0, 260.0)
 SPEAKER_SYNTHETIC_DURS: tuple[float, ...] = (2.0, 3.0)
 
 CASE_SET_VERSIONS: dict[str, str] = {
-    "chat_core": "chat-core-v3",
+    "chat_core": "chat-core-v4",
     "chat_base": "chat-base-v1",
     "chat_extended": "chat-extended-v1",
     "decision": "decision-intents-v1",
@@ -2805,6 +2805,11 @@ def render_results_table(results_dir: Path = DEFAULT_RESULTS_DIR) -> str:
         "",
         "2. **Issue form (fallback):** open an issue using the **Hardware benchmark result** form",
         "   (`.github/ISSUE_TEMPLATE/hardware-benchmark.yml`) with the markdown summary and JSON report.",
+        "",
+        "To stay private, you may instead email the JSON report and its markdown summary to hello@onmysayso.org.",
+        "It is an ordinary email, not an anonymous one: the maintainer sees your address and what you send. Nothing",
+        "from it is published or added to this repository without your permission. The email is kept, with no date",
+        "set for deleting it.",
         "",
         "Rules:",
         "",
