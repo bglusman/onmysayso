@@ -356,6 +356,11 @@ def _speaker(v: Any) -> TurnSpeaker:
 # ------------------------------------------------------------------------------------------------ messages
 
 
+# ``hello.capabilities[SPEECH] = [HOSTED_SPEECH]``: this client speaks with a hosted voice. Only such a client is sent
+# ``hosted_voice`` marks.
+SPEECH, HOSTED_SPEECH = "speech", "hosted"
+
+
 @dataclass(frozen=True)
 class Hello:
     """First message from the client. The token is a paired-device token and never appears in a URL or a log."""

@@ -308,3 +308,16 @@ def test_other_words_put_in_place_of_a_marked_notice_are_local() -> None:
 
     run(core, t, script)
     assert local.said == ["A timer is done."] and service.asked == []
+
+
+@pytest.mark.parametrize("hosted", [True, False])
+def test_the_brain_hears_of_a_hosted_voice_only_when_there_is_one(hosted: bool) -> None:
+    told: list[bool] = []
+
+    class Brain(Marked):
+        def declare_hosted_voice(self) -> None:
+            told.append(True)
+
+    local = Aloud()
+    VoiceCore(transcriber=StubTranscriber(), synthesizer=voice(Service(), local) if hosted else local, brain=Brain([]))
+    assert told == ([True] if hosted else [])

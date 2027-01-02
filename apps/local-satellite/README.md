@@ -112,12 +112,14 @@ provider = "elevenlabs"        # or "openai", "gemini"
 # timeout_s = 5.0              # longest wait for audio before the local voice says it instead
 ```
 
-The local `[tts]` voice is still needed. It speaks everything the core has not marked as fit to leave the house (private
-and off-the-record turns, replies with private content, guests, lines of a game that say back somebody's words, a turn
-that ran a program and whatever that program announces), also timers and reminders that have a name, reminders for
-somebody else, whatever rings that a child, a guest or an unknown voice set, and this program's own short lines ("Yes?").
-Unnamed timers, alarms and reminders of a grown-up the household knows, and household announcements, use the hosted voice
-when the core marks them. It takes over when the service fails or is slow, for a minute before the service is tried again; if
+The local `[tts]` voice is still needed, and says most things that are about your household. A reply is handed to the hosted
+voice only when everything it was made from is known to be public: what you said this turn, the time, a sum, the weather,
+setting a timer, an announcement, and the game of questions. The local voice says the rest: lists, reminders, what is
+remembered about you, home devices and their state, web and MCP results, programs, private and off-the-record turns and
+guests. A conversation that has held one of those stays in the local voice for the model's replies, and once something is
+remembered about somebody, the model's replies to them usually do too. Timers and alarms without a name set by a grown-up
+the household knows, and household announcements, use the hosted voice when the core marks them; so does nothing else that
+rings. This program's own short lines ("Yes?") are local. It takes over when the service fails or is slow, for a minute before the service is tried again; if
 that happens partway through a sentence, the local voice says that part again from its start. A core that does not mark
 replies (an older one) gets the local voice for everything.
 

@@ -205,6 +205,7 @@ class _CoreClient:
         self._version = version if version is not None else read_version()
         self._stt_host = stt_host.strip() if isinstance(stt_host, str) and stt_host.strip() else None
         self._on_stt_hints = on_stt_hints
+        self.speaks_hosted = False  # this client says what it is given with a hosted voice
         self.english_replies = True  # the core's answer language, from hello.ok
         self.stt_names: tuple[str, ...] = ()
         self.stt_terms: tuple[str, ...] = ()
@@ -330,6 +331,8 @@ class _CoreClient:
             if not self._cfg.url.lower().startswith("wss:"):  # with wss the certificate has said who this is
                 _require_local_peer(response)
             caps = {k: list(v) for k, v in self._hello_caps.items()}
+            if self.speaks_hosted:
+                caps[m.SPEECH] = [m.HOSTED_SPEECH]
             hello = m.Hello(protocol=1, device_id=self._cfg.device_id, token=self._token,
                             client_kind="satellite", capabilities=caps, room=self._room or None, watch=list(self._watch) or None,
                             smoke=True if self._smoke else None, in_house=True if self._in_house else None,
@@ -1077,6 +1080,7 @@ class CoreBrain:
         self._version = version if version is not None else read_version()
         self._stt_host = stt_host.strip() if isinstance(stt_host, str) and stt_host.strip() else None
         self._on_stt_hints = on_stt_hints
+        self.speaks_hosted = False
         self.english_replies = True  # the core's answer language, from hello.ok
         self.stt_names: tuple[str, ...] = ()
         self.stt_terms: tuple[str, ...] = ()
@@ -1148,6 +1152,12 @@ class CoreBrain:
         """The device that was given a stream's address (``set_stream_url_handlers``) says ``playing``, ``paused`` or ``ended``."""
         for client in self._clients.values():
             client.url_playing(state)
+
+    def declare_hosted_voice(self) -> None:
+        """Said to the core on each connection made from now on: without it no reply is marked for a hosted voice."""
+        self.speaks_hosted = True
+        for client in self._clients.values():
+            client.speaks_hosted = True
 
     def _sync_hello_caps(self) -> None:
         self._hello_caps = _stream_hello_caps(
@@ -1258,6 +1268,7 @@ class CoreBrain:
                     self._introduced_role_source(acct) if self._introduced_role_source is not None else None
                 ),
             )
+            client.speaks_hosted = self.speaks_hosted
             self._clients[account_key] = client
 
             def connected(client: _CoreClient = client) -> None:

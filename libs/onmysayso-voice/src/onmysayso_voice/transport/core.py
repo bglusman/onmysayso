@@ -606,6 +606,8 @@ class VoiceCore:
         self._sleep = sleep
         self._rest_min_score = rest_min_score
         self._stt, self._tts, self._brain, self._voice_id = CarefulTranscriber(transcriber), synthesizer, brain, voice_id
+        if hasattr(synthesizer, "synthesize_shareable") and (declare := getattr(brain, "declare_hosted_voice", None)):
+            declare()
         self._person_picker = person_picker
         self._turn_checker, self._keep_history = turn_checker, keep_history
         self._policy: PlaybackPolicy = policy if policy is not None else MuteWhilePlaying()

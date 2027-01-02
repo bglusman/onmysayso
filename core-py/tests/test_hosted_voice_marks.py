@@ -25,8 +25,20 @@ from household.decisions import HostedVoiceFacts, decide, unwrap_decision
 from household.timers import DeviceTimers, PersistentTimerScheduler
 from test_context_private import ALICE, BOB, SECRET, TINA, House, ScriptedModel, join, say
 from test_everyday_skills_together import KAEL, _Conn
-from test_gateway_ws import _WSSession
+from test_gateway_ws import _WSSession as _GatewaySession
 from web_client.server import HostedVoiceText
+
+
+class _WSSession(_GatewaySession):
+    """A client that says in hello that it speaks with a hosted voice."""
+
+    async def send(self, payload: dict[str, Any]) -> None:
+        if payload.get("type") == "hello":
+            payload = payload | {"capabilities": payload["capabilities"] | {m.SPEECH: [m.HOSTED_SPEECH]}}
+        await super().send(payload)
+
+
+DECLARED = {m.SPEECH: [m.HOSTED_SPEECH]}
 
 
 async def marks(s: _WSSession, text: str, hint: str | None = None, *, account: str | None = None) -> list[bool]:
@@ -190,7 +202,7 @@ def test_what_a_child_or_guest_set_rings_in_the_house_voice(tmp_path: Path, kind
         sent: list[m.Notify] = []
 
         class Conn:
-            busy = False
+            busy, caps = False, DECLARED
 
             async def send_msg(self, msg: m.Notify) -> None:
                 sent.append(msg)
@@ -287,16 +299,17 @@ def test_a_later_reply_that_can_repeat_a_quoted_question_is_not_marked(tmp_path:
             await say(a, "stop the game", account=ALICE)
             said = await lines(a, "what did you just say", account=ALICE)
             assert said == [("You heard: " + QUESTION, False)], "the house hears it as before, in its own voice"
-        kept = [text for text, _, _ in house.rows()]
-        assert "(I repeated something said here.)" in kept, kept
-        assert not any(text.startswith("Back to the game") and QUESTION in text for text in kept), "memory outlives the connection"
+        assert any(text.startswith("Back to the game") and QUESTION in text for text, _, _ in house.rows()), "memory is as before"
+        async with _WSSession(house.app) as again:
+            await join(again, ALICE)
+            assert not any(marked for _, marked in await lines(again, "what did you just say", account=ALICE)), "recalled"
 
     house.run(case)
 
 
 # ------------------------------------------------------------------ what somebody else gave to remember
 
-def test_a_reminder_somebody_else_set_is_listed_in_the_house_voice(tmp_path: Path) -> None:
+def test_what_was_kept_for_this_household_is_read_out_in_the_house_voice(tmp_path: Path) -> None:
     house = House(tmp_path)
 
     async def case() -> None:
@@ -304,10 +317,22 @@ def test_a_reminder_somebody_else_set_is_listed_in_the_house_voice(tmp_path: Pat
             await join(a, ALICE)
             await join(b, BOB)
             await say(a, "remind Bob to water the ferns at 11 pm", account=ALICE)
-            own = await lines(a, "what reminders do I have", account=ALICE)
-            assert all(marked for _, marked in own) and "ferns" in own[0][0], own
             theirs = await lines(b, "what reminders do I have", account=BOB)
             assert "ferns" in theirs[0][0] and not any(marked for _, marked in theirs), theirs
+
+    house.run(case)
+
+
+def test_a_shared_list_is_read_out_in_the_house_voice(tmp_path: Path) -> None:
+    house = House(tmp_path)
+    house.brain._ha.todo_lists = lambda: [Device("Shopping", "todo", "todo.shopping")]
+    house.brain._ha.todo_get_items = lambda *a, **k: [{"summary": "nappies", "uid": "1", "status": "needs_action"}]
+
+    async def case() -> None:
+        async with _WSSession(house.app) as s:
+            await join(s, ALICE)
+            said = await lines(s, "what's on the shopping list", account=ALICE)
+            assert "nappies" in said[0][0] and not any(marked for _, marked in said), said
 
     house.run(case)
 
@@ -322,6 +347,58 @@ def test_telling_the_words_of_a_reminder_somebody_else_set_is_noted(tmp_path: Pa
     heard = threading.Event()
     assert "ferns" in DeviceTimers(sched, "d1", "alice", said_back=heard).tell_unsaid()
     assert heard.is_set() is others
+
+
+# ------------------------------------------------------------------ only what is known public
+
+@pytest.mark.parametrize("said,call,marked", [
+    ("what is six times seven", ("calculator", {"expression": "6*7"}), True),
+    ("what time is it over there", ("get_time", {}), True),
+    ("look that up for me", ("web_search", {"query": "x"}), False),
+    ("what did I ask you to keep", ("memory_search", {"query": "x"}), False),
+])
+def test_only_listed_tools_leave_a_reply_marked(tmp_path: Path, said: str, call: tuple[str, dict[str, Any]], marked: bool) -> None:
+    house = House(tmp_path)
+    house.local = house.brain._local_llm = _SetsTimers("local")
+    house.local.script[said] = call
+
+    async def case() -> None:
+        async with _WSSession(house.app) as s:
+            await join(s, ALICE)
+            got = await lines(s, said, account=ALICE)
+            assert (got[-1][1]) is marked, got
+            after = await lines(s, "hello there", account=ALICE)
+            if not marked:
+                assert not any(x for _, x in after), "what can repeat it stays in the house too"
+
+    house.run(case)
+
+
+def test_a_reply_made_with_something_remembered_is_not_marked(tmp_path: Path) -> None:
+    house = House(tmp_path)
+
+    async def case() -> None:
+        async with _WSSession(house.app) as s:
+            await join(s, ALICE)
+            await say(s, "remember that I like green tea", account=ALICE)
+        async with _WSSession(house.app) as s:
+            await join(s, ALICE)
+            assert not any(await marks(s, "do I like green tea", account=ALICE))
+            assert "green tea" in str(house.local.turns[-1]), "positive control: the prompt held it"
+
+    house.run(case)
+
+
+def test_a_client_that_did_not_say_it_has_a_hosted_voice_is_sent_no_mark(tmp_path: Path) -> None:
+    house = _timer_house(tmp_path, "start the countdown")
+
+    async def case() -> None:
+        async with _GatewaySession(house.app) as s:
+            await s.hello("hh-alice", "tok")
+            assert not any(await marks(s, "hello there"))
+            assert (await _rung(s, "start the countdown")).get("hosted_voice") is None
+
+    house.run(case)
 
 
 # ------------------------------------------------------------------ programs
@@ -368,6 +445,7 @@ def test_nothing_a_program_announces_or_says_is_marked(tmp_path: Path, call: tup
         try:
             devices = {d.device_id: d for d in cfg.web_devices().values()}
             office, phone = _Conn("office"), _Conn("phone")
+            office.caps = phone.caps = DECLARED
             arrived = asyncio.Event()
 
             def plays(notify_id: str) -> None:
@@ -399,7 +477,7 @@ def test_a_ring_is_marked_only_when_it_says_no_words_of_anybody(tmp_path: Path, 
         sent: list[m.Notify] = []
 
         class Conn:
-            busy = False
+            busy, caps = False, DECLARED
 
             async def send_msg(self, msg: m.Notify) -> None:
                 sent.append(msg)

@@ -474,7 +474,6 @@ class TurnPrograms:
         self.ran = True
         if (refused := _room_refusal(ctx, code=code)) is not None:
             return refused
-        ctx.assistant.own_voice_only = True  # it may say or queue anything it has read
         if self.goes_on is not None and not decision.guest and not decision.private_turn:
             return self._run_or_go_on(code, self.goes_on, ctx=ctx, decision=decision, still_valid=still_valid)
         from onmysayso_programs.runner import run_program

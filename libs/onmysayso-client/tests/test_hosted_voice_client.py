@@ -121,3 +121,21 @@ def test_a_key_put_where_its_variables_name_goes_is_not_echoed() -> None:
     with pytest.raises(ConfigError) as failed:
         spoken_voice(object(), cfg, {})
     assert "key_env" in str(failed.value) and pasted not in str(failed.value)
+
+
+async def _hello_of(declared: bool) -> dict[str, list[str]]:
+    sess = _FakeSession()
+    brain = CoreBrain(CoreConfig("ws://127.0.0.1:1/ws", "d1", "T"), "tok", session=sess)  # type: ignore[arg-type]
+    try:
+        if declared:
+            brain.declare_hosted_voice()
+        assert await brain.ensure_connected("rina") is None
+        return sess.hellos[-1]["capabilities"]
+    finally:
+        await brain.close()
+
+
+@pytest.mark.parametrize("declared", [True, False])
+def test_the_core_is_told_of_a_hosted_voice_only_by_a_client_that_has_one(declared: bool) -> None:
+    caps = asyncio.run(_hello_of(declared))
+    assert caps.get("speech") == (["hosted"] if declared else None)

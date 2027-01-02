@@ -21,7 +21,7 @@ import threading
 import time
 import uuid
 from collections.abc import Callable, Mapping
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Protocol, assert_never
 
@@ -176,6 +176,11 @@ class _QueuedAnnouncement:
         with self.lock:
             self.asking = False
             return self.playing if self.playing or not self.known.is_set() else None
+
+
+def speaks_hosted(conn: object) -> bool:
+    """The client said in hello that it speaks with a hosted voice. Others are sent no ``hosted_voice`` mark."""
+    return m.HOSTED_SPEECH in getattr(conn, "caps", {}).get(m.SPEECH, ())
 
 
 class PersistentTimerScheduler:
@@ -914,7 +919,7 @@ class PersistentTimerScheduler:
                 left = max(0, int(entry.expires_after_s - (self._clock() - entry.at)))
                 try:
                     await target.send_msg(m.Notify(kind="announcement", notify_id=entry.notify_id, text=entry.text, household=True, expires_in_s=left,
-                                                   hosted_voice=True if entry.hosted_voice else None))
+                                                   hosted_voice=True if entry.hosted_voice and speaks_hosted(target) else None))
                     break
                 except (ConnectionError, OSError, RuntimeError):
                     log.warning("announcement delivery failed device=%s", device_id)
@@ -1049,18 +1054,18 @@ class PersistentTimerScheduler:
             text = announcement(spoken, late=late)
         # Only words the core made up itself (no name somebody gave it) may be marked for a hosted voice.
         fixed = text == announcement("", late=late) or text == announcement(describe_duration(duration_s), late=late)
+        marked = fixed and not asked_quietly and self._may_say_hosted()
         msg = m.Notify(
             kind="timer",
             notify_id=f"timer-{tid}",
             text=text,
             label=clean_label,
             duration_s=duration_s,
-            hosted_voice=True if fixed and not asked_quietly and self._may_say_hosted() else None,
         )
         ok = False
         for target in targets:
             try:
-                await target.send_msg(msg)
+                await target.send_msg(replace(msg, hosted_voice=True) if marked and speaks_hosted(target) else msg)
                 ok = True
             except (ConnectionError, OSError, RuntimeError):
                 log.warning("timer notify delivery failed timer=%d device=%s", tid, device_id)
@@ -1195,7 +1200,7 @@ class PersistentTimerScheduler:
         ok = False
         for dev_id, conn, text in to if self.mode != AnnounceMode.HA_ONLY else ():
             try:
-                await conn.send_msg(_entry_notify(kind, tid, due, text, hosted_voice=text == fixed and self._may_say_hosted()))
+                await conn.send_msg(_entry_notify(kind, tid, due, text, hosted_voice=text == fixed and speaks_hosted(conn) and self._may_say_hosted()))
                 ok = True
             except (ConnectionError, OSError, RuntimeError):
                 log.warning("entry notify delivery failed id=%d device=%s", tid, dev_id)

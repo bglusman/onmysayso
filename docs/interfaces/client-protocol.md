@@ -77,7 +77,7 @@ client                                   server
   authorisation, identity or mode**.
 - `capabilities`: lists of short strings; unknown keys ignored. `audio_in`: upload formats the client can send
   (`pcm16le_16k`). `audio_out`: reply audio it can play (`pcm16le`); empty or absent means text-only replies.
-  `notify`: kinds it can show.
+  `notify`: kinds it can show. `speech`: `["hosted"]` when it speaks with a hosted voice.
 - `room`: optional printable string of 1-128 chars (no control characters) naming the room this connection serves.
   Honoured only for gateway devices (ignored otherwise) and fixed for the connection's life.
 - `in_house`: optional; `true` when `room` is a room of the house and this device speaks in it (a satellite). Household
@@ -359,9 +359,14 @@ and again if the final transcript tightens it ("off the record" spoken). The pag
 - `reply.text`: `delta`s in order (`seq` from 0); concatenate to show a streaming reply. The guest marker is part
   of the text the server sends.
 - `reply.text.hosted_voice` (optional, additive): `true` when this piece may be spoken by a hosted voice, one that sends
-  the text to an outside service. Absent on everything else: a private, off-the-record or guest turn, a reply with private
-  content in it, and a speaker whose words the household does not let go to a hosted model. A client uses a hosted voice only
-  for pieces that carry it; `notify.hosted_voice` is the same mark for a line outside a turn (below).
+  the text to an outside service. Only a client that said `capabilities.speech: ["hosted"]` in `hello` is sent it. It is an
+  allowlist: the piece is marked only when everything it was made from is known to be public, which is this turn's own words,
+  public facts and a few listed tools (time, calculator, weather, setting a timer, an announcement, the game of questions).
+  Everything else stays unmarked: anything remembered about the household, lists, reminders, home state and device control,
+  MCP servers, the web, programs, a game line that says somebody's words back, and any reply that the model makes, or that the
+  core repeats, while the connection's recent turns hold an unmarked one. Also never on a private, off-the-record or guest
+  turn, or for a speaker whose words the household does not let go to a hosted model. A client uses a hosted voice only for
+  pieces that carry it; `notify.hosted_voice` is the same mark for a line outside a turn (below).
 - `reply.text.interim` (optional, additive): `true` on one short line the core says itself while a tool runs and nothing
   has been said yet ("Just a moment."). Sent only in a voice call (a gateway turn with `listening_mode` or
   `reply_max_words`), at most once per turn, before any other `reply.text`. It is no part of the reply: a voice client

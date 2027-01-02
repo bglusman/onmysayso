@@ -52,7 +52,7 @@ class HistoryTurn:
     seen_by: EndpointKey | None = None  # the LLM endpoint that was already sent user_text and reply_text
     private_since: float | None = None  # when the private matter it belongs to was last named; turns beside it take that time over
     mark_tainted: bool = False  # True when private content beyond a person's own normal turns touched this turn
-    said_back: bool = False  # the reply repeats what somebody else said: later ones may too, so they stay in the house voice
+    public: bool = False  # everything this reply was made from was public; if not, what can repeat it stays in the house voice
 
 
 def _event(t: HistoryTurn, session_id: str, kind: str, text: str) -> Event:
@@ -94,8 +94,8 @@ class ConnectionHistory:
             for turn in self._turns
         )
 
-    def repeats_said_back(self) -> bool:
-        return any(turn.said_back for turn in self._turns)
+    def all_public(self) -> bool:
+        return all(turn.public for turn in self._turns)
 
     def just_offered_books(self) -> bool:
         return bool(self._turns) and self._turns[-1].offered_books
