@@ -77,11 +77,14 @@ PHRASE_TABLE: tuple[PhraseCase, ...] = (
     PhraseCase("timers", "timer_set", "put ten minutes on the timer for tea"),
     PhraseCase("timers", "timer_set", "count down ten minutes"),
     PhraseCase("timers", "timer_set", "start a five minute countdown"),
+    # Not read whole by code: the decision model places the candidates code found.
+    PhraseCase("timers", "timer_set", "for the pasta I want a timer going for half an hour and 5 minutes"),
+    PhraseCase("weather", "weather_query", "tell me about Friday's rain"),
     PhraseCase("timers", "timer_query", "how long is left on the pasta timer"),
-    PhraseCase("timers", "timer_query", "how much time is left", xfail_reason="timer_query_requires_timer_noun"),
+    PhraseCase("timers", "timer_query", "how much time is left"),
     PhraseCase("timers", "timer_list", "what timers are running"),
     PhraseCase("timers", "timer_cancel", "cancel all timers"),
-    PhraseCase("timers", "timer_set", "time five minutes", xfail_reason="timer_set_terse_verb_time"),
+    PhraseCase("timers", "timer_set", "time five minutes"),
     # lights (lights)
     PhraseCase("lights", "lights", "turn on the kitchen light"),
     PhraseCase("lights", "lights", "dim the office lamp to 30 percent"),
@@ -232,6 +235,8 @@ class _RoutingFakeDecisionClient:
             if any(w in low for w in ("remind", "nudge", "forget")):
                 return "set" if "set" in opts else "none"
             return "none"
+        if key in ("seconds", "label", "place", "question") and all(re.fullmatch(r"c\d+", k) for k in opts if k != "none"):
+            return next(iter(opts))
         if key == "change_now":
             return "now" if "now" in opts else "none"
         if key == "only_lights":
