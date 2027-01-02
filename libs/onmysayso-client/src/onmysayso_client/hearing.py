@@ -7,7 +7,7 @@ import enum
 import logging
 import math
 import time
-from collections.abc import Callable, Collection, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Collection, Mapping, Sequence
 from dataclasses import replace
 from typing import Any
 
@@ -18,7 +18,7 @@ from onmysayso_client.recording import check_recording_env, ready_recording_dir
 from onmysayso_client.settings import ConfigError
 from onmysayso_protocol.messages import SpeakerVoice, voice_is_assumed
 from onmysayso_voice.speakerid.picker import KnownBy, judged_from_turn
-from onmysayso_voice.speakerid.policy import ProfileStore, Role, Tier, VoiceChannel
+from onmysayso_voice.speakerid.policy import ProfileStore, Role, Tier, VoiceChannel, counted_roles
 from onmysayso_voice.transport import SAMPLE_RATE, Speaker
 from onmysayso_voice.transport.core import RECORDING_MAX_S, PersonPicker
 from onmysayso_voice.transport.raw_audio import ACCOUNT_ENV, DIR_ENV, EVERYONE, CallAudioLog, RawAudioCapture
@@ -63,6 +63,7 @@ class Recorder:
     def __init__(self, directory: str, account: str, *, by_voice: bool = False, reply_rate: int = SAMPLE_RATE) -> None:
         self.account, self._by_voice, self._open, self._all = account, by_voice, True, account == EVERYONE
         self._directory, self._reply_rate = directory, reply_rate
+        self.silent: Callable[[], bool] = lambda: False  # true while the device is set off the record: nothing is written
         self._log, self._mic = self._start()
 
     def _start(self) -> tuple[CallAudioLog, RawAudioCapture]:
@@ -98,6 +99,8 @@ class Recorder:
         old[0].close()
 
     def _begin(self, account: str) -> None:
+        if self.silent():
+            return
         self._roll()
         self._log.event("run_start", identity=account, offset_bytes=self._mic.bytes_written)
 
@@ -106,7 +109,7 @@ class Recorder:
             self._begin(account)
 
     def write(self, account: str, pcm: bytes) -> None:
-        if self._all or (not self._by_voice and account == self.account):
+        if not self.silent() and (self._all or (not self._by_voice and account == self.account)):
             self._mic.write(pcm)
 
     # A reply that can be talked over: what it was, and where in the microphone's sound it began and ended.
@@ -125,11 +128,11 @@ class Recorder:
             self._log.event(event, offset_bytes=self._mic.bytes_written, **details)
 
     def keeps(self, *accounts: str) -> bool:
-        return self._open and (self._all or (not self._by_voice and all(a == self.account for a in accounts)))
+        return self._open and not self.silent() and (self._all or (not self._by_voice and all(a == self.account for a in accounts)))
 
     def recognized(self, account: str, pcm: bytes, known: KnownBy | None = None, *, certain: bool = False) -> None:
         """``certain``: by this turn alone. What is only taken for theirs may be somebody else's voice."""
-        if not self._open:
+        if not self._open or self.silent():
             return
         if self._all:
             self._log.event("recognized", identity=account, **({} if known is None else {"how": known.how, "why": known.why, "nearest": known.nearest}))
@@ -297,9 +300,10 @@ class CeilingPicker(_CapsSoundsAlike):
 
     def __init__(self, picker: PersonPicker, people: People, *, private: bool, unknown_ceiling: Tier,
                  playback_mode: Callable[[], str] = lambda: "off",
-                 turn_source: Callable[[], TurnSource]) -> None:
+                 turn_source: Callable[[], TurnSource],
+                 newcomer_most: Callable[[], Role | None] = lambda: None) -> None:
         self._playback_mode = playback_mode
-        self._turn_source = turn_source
+        self._turn_source, self._newcomer_most = turn_source, newcomer_most
         self.drop = False  # this turn gets no answer
         self._inner: Any = picker
         self._people = people
@@ -366,6 +370,7 @@ class CeilingPicker(_CapsSoundsAlike):
         account = await (inner.pick(pcm, defer=defer, **words) if getattr(inner, "accepts_defer", False) else inner.pick(pcm, **words))
         known = getattr(self._inner, "known_by", None)
         roles, store_ok = await asyncio.to_thread(self._load_store)
+        roles = counted_roles(roles, self._introduced, self._newcomer_most())
         account, recognized, self.ceiling, _ = _apply_voice_guards(
             self._inner, self._people, self._unknown_ceiling, account, known, roles, self._introduced,
         )
@@ -420,7 +425,10 @@ class CallAccountPicker(_CapsSoundsAlike):
     accepts_defer = True
     accepts_default_speaker = True
 
-    def __init__(self, picker: PersonPicker, people: People, *, unknown_ceiling: Tier) -> None:
+    def __init__(self, picker: PersonPicker, people: People, *, unknown_ceiling: Tier,
+                 newcomer_most: Callable[[], Role | None] = lambda: None,
+                 learn_limit: Callable[[str], Awaitable[None]] | None = None) -> None:
+        self._newcomer_most, self._learn_limit = newcomer_most, learn_limit
         self._inner: Any = picker
         self._people = people
         self._unknown_ceiling = unknown_ceiling
@@ -499,6 +507,8 @@ class CallAccountPicker(_CapsSoundsAlike):
         followup: bool = False,
         **words: str,
     ) -> str:
+        if self._learn_limit is not None and default_speaker is not None:
+            await self._learn_limit(default_speaker.identity)  # before any voice is judged by it
         self.ceiling = default_speaker.ceiling if default_speaker is not None else Tier.RESTRICTED
         self.drop = False
         self._known_by = None
@@ -506,6 +516,7 @@ class CallAccountPicker(_CapsSoundsAlike):
         account = await (inner.pick(pcm, defer=defer, **words) if getattr(inner, "accepts_defer", False) else inner.pick(pcm, **words))
         known = getattr(inner, "known_by", None)
         roles, has_call_voices, store_ok = await asyncio.to_thread(self._load_store)
+        roles = counted_roles(roles, self._introduced, self._newcomer_most())
         is_between_nonempty = (
             not getattr(inner, "meeting_restricted", False)
             and known is not None

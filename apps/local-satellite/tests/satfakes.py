@@ -1,4 +1,8 @@
-"""A fake room: one thread per device plays the part of the hardware in real time, and the microphone can hear the speaker."""
+"""A fake room: each device of it plays the part of the hardware, and the microphone can hear the speaker.
+
+Under ``SimulatedTime`` (a test module sets ``SIMULATED_TIME = True``) the room and everything that listens to it share one
+made-up clock, so a busy machine makes a test slower but never changes what it hears. Otherwise, one thread per device plays
+in real time."""
 
 from __future__ import annotations
 
@@ -10,6 +14,7 @@ from collections.abc import Callable
 import numpy as np
 
 from onmysayso_voice.transport import EnergyVad
+from onmysayso_voice.transport.fake import SimulatedTime
 from local_satellite.audio_io import BLOCK_MS, DeviceInfo
 from local_satellite.config import Config, parse_config
 
@@ -31,6 +36,43 @@ def config(**sections) -> Config:
     for name, values in sections.items():
         raw[name] = {**raw.get(name, {}), **values}
     return parse_config(raw)
+
+
+class _SimStream:
+    """A device on the loop's own timers."""
+
+    latency_s = 0.01
+
+    def __init__(self, room: FakeRoom, name: str, tick: Callable[[], None]) -> None:
+        self._room, self._name, self._tick = room, name, tick
+        self._loop = asyncio.get_running_loop()
+        self._due = self._loop.time()
+        self._next: asyncio.TimerHandle | None = self._loop.call_soon(self._run)
+
+    def _run(self) -> None:
+        if self._name not in self._room.plugged:
+            self._next = None
+            return
+        self._tick()
+        self._due += BLOCK_MS / 1000
+        self._next = self._loop.call_at(self._due, self._run)
+
+    @property
+    def active(self) -> bool:
+        return self._next is not None
+
+    def close(self) -> None:
+        if self._next is not None:
+            self._next.cancel()
+            self._next = None
+
+
+def _stream(room: FakeRoom, name: str, tick: Callable[[], None]) -> _SimStream | _Stream:
+    try:
+        simulated = isinstance(asyncio.get_running_loop(), SimulatedTime)
+    except RuntimeError:  # opened from a device worker's thread
+        simulated = False
+    return (_SimStream if simulated else _Stream)(room, name, tick)
 
 
 class _Stream:
@@ -98,7 +140,7 @@ class FakeRoom:
                     x[:min(n, len(buf))] += buf[:n]
                     setattr(self, src, buf[n:])
             on_audio((np.clip(x, -1, 1) * 32767).astype("<i2").tobytes())
-        return _Stream(self, dev.name, tick)
+        return _stream(self, dev.name, tick)
 
     def open_output(self, dev, fill):
         n = dev.rate * BLOCK_MS // 1000
@@ -113,7 +155,7 @@ class FakeRoom:
                     m = self.rates["Desk Mic"] * BLOCK_MS // 1000
                     back = np.interp(np.linspace(0, n, m, False), np.arange(n), x) * self.echo
                     self._in_air = np.concatenate([self._in_air, back])
-        return _Stream(self, dev.name, tick)
+        return _stream(self, dev.name, tick)
 
     def sounding(self, within_s: float = 0.05) -> bool:
         now = time.monotonic()

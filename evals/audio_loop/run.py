@@ -358,7 +358,8 @@ async def one_run(level_name: str, duration: float, ports: dict[str, Any], *, st
         stt, tts, brain = SleepSTT(), SleepTTS(), SleepBrain()
     transport = PacedTransport()
     core = VoiceCore(transcriber=stt, synthesizer=tts, brain=brain, policy=BargeIn(min_speech_ms=POLICY_MS), guard_s=0.3,
-                     keep_history=False, game_timeout_s=0, reply_target_words=40, stream_first_sentence=stream_first_sentence)
+                     keep_history=False, game_timeout_s=0, reply_target_words=40, stream_first_sentence=stream_first_sentence,
+                     clock=perf)
     script = Script(transport, speech or noise_pool(4000, 150, 3), noise_pool(100, 50, 5))
     turns = TurnLog()
     voice_log = logging.getLogger("onmysayso_voice.transport")

@@ -2149,8 +2149,8 @@ async def test_p2_stop_during_save_cancels_and_deletes_nothing_left(tmp_path, mo
     from contextlib import contextmanager
 
     @contextmanager
-    def cancel_on_enter(p):
-        with orig_changing(p) as st:
+    def cancel_on_enter(p, **kw):
+        with orig_changing(p, **kw) as st:
             intro1b._in_flight_learn["theo"].cancel.set()
             yield st
 
@@ -2178,8 +2178,8 @@ async def test_p2_stop_during_save_cancels_and_deletes_nothing_left(tmp_path, mo
     from contextlib import contextmanager
 
     @contextmanager
-    def slow_commit_changing(p):
-        with orig_changing(p) as st:
+    def slow_commit_changing(p, **kw):
+        with orig_changing(p, **kw) as st:
             yield st
         loop.call_soon_threadsafe(committed_evt.set)
         after_commit_release.wait(timeout=5.0)
@@ -2251,8 +2251,8 @@ async def test_p2_stop_during_relearn_preserves_existing_adult_voice(tmp_path, m
     from contextlib import contextmanager
 
     @contextmanager
-    def pause_after_commit(p):
-        with orig_changing(p) as st:
+    def pause_after_commit(p, **kw):
+        with orig_changing(p, **kw) as st:
             yield st
         if not committed.is_set():
             loop.call_soon_threadsafe(committed.set)
@@ -2483,8 +2483,8 @@ async def test_window_closed_during_running_save_cancels_and_reverts(tmp_path, m
     release_b = threading.Event()
 
     @contextmanager
-    def pause_after_commit(p):
-        with orig_changing(p) as st:
+    def pause_after_commit(p, **kw):
+        with orig_changing(p, **kw) as st:
             yield st
         loop.call_soon_threadsafe(committed_b.set)
         release_b.wait(timeout=5.0)
@@ -2605,3 +2605,30 @@ async def test_a_note_about_the_last_turn_is_never_said_after_the_next(house, le
     setattr(house.device, left, "Something about the turn before.")
     await house.say(ALEX, "What time is it?")
     assert "turn before" not in house.device.take_notice("k-someone")
+
+
+@sync
+@pytest.mark.parametrize("asked_in_company", [False, True])
+async def test_the_answer_to_who_is_this_goes_by_who_listens_now(asked_in_company):
+    """The request kept while "Is this Kael or Theo?" was open is answered for those in the call now, not for those of then."""
+    class Listening(Brain):
+        accepts_others_listening = True
+
+        def __init__(self):
+            super().__init__()
+            self.others = []
+
+        async def reply(self, text, history, access, **kw):
+            self.others.append(kw.get("others_listening", False))
+            return "from the core"
+
+    intro = object.__new__(Introductions)
+    intro._brain, intro._clock = Listening(), lambda: 0.0
+    flag = {"others_listening": True}
+    intro._asked_pair, intro._asked_at = ("kael", "theo"), 0.0
+    intro._asked_request = ("what are my reminders", [], None, dict(flag) if asked_in_company else {})
+    intro._pair_asked_once, intro._said_in_pair, intro._pair_last_at = set(), None, 0.0
+    intro._expire_pair_state = lambda: None
+    answer = await intro._pair_answer("Theo.", [], None, {} if asked_in_company else dict(flag))
+    assert answer == "Got it, Theo. from the core"
+    assert intro._brain.others == [not asked_in_company]

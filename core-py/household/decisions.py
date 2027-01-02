@@ -24,6 +24,8 @@ from household.gateway import SlotState
 LOWERED_TO_TEEN = "gateway_limit"
 LOWERED_TO_RESTRICTED = "gateway_restricted"  # the voice may well not be the account holder's
 
+OTHERS_LISTENING = "others_listening"  # the speaker's own account and rights, in a call where others hear the reply
+OTHERS_LISTENING_TO_READER = "others_listening_to_reader"  # the same, for somebody who alone would hear their private memory
 PLAYING_UNRECOGNIZED = "playing_unrecognized"  # a source plays here and nobody we know spoke: it may be the television
 
 T = TypeVar("T")
@@ -77,6 +79,7 @@ class TurnAccessFacts:
     turn_source: str | None
     voice_recognized: bool
     place: str
+    others_listening: bool  # a call says that somebody besides the speaker hears the reply; a room cannot say
 
 
 class PrivateWarningKind(enum.StrEnum):
@@ -336,6 +339,17 @@ def is_lowered_adult(reason: str) -> bool:
     return reason == LOWERED_TO_TEEN
 
 
+def is_heard_by_others(reason: str) -> bool:
+    """Others in the call hear the reply: what is private to the speaker is not read out, all else stays as it is."""
+    return reason in (OTHERS_LISTENING, OTHERS_LISTENING_TO_READER)
+
+
+def is_judged_by_private_records(reason: str) -> bool:
+    """What the speaker says is compared with their private records, which are not shown: it may be about the same matter,
+    and is then as private as it is when they say it alone."""
+    return reason == OTHERS_LISTENING_TO_READER
+
+
 def is_lowered(reason: str) -> bool:
     """The gateway lowered this account for this turn."""
     return reason in (LOWERED_TO_TEEN, LOWERED_TO_RESTRICTED)
@@ -352,10 +366,13 @@ def is_child(device_profile: str) -> bool:
 
 
 def is_own_private_reader(*, profile: str, reason: str, own_memory: bool) -> bool:
-    """A teen reads their own private memory; an adult account lowered to teen for one turn does not.
+    """A teen reads their own private memory; an adult account lowered to teen for one turn does not, and nor does anybody
+    whose reply others in the call hear.
 
     This is the account's right. A turn whose voice is only assumed does not get to use it: see ``unsure_whose`` in
     ``decide_model_route`` and ``TurnMemoryView``."""
+    if is_heard_by_others(reason):
+        return False
     if own_memory:
         return True
     return profile == ProfileName.TEEN.value and not is_lowered_adult(reason)
@@ -466,6 +483,7 @@ def _gateway_access(
     speaker_caps: int,
     guest_hint: bool,
     limit: str | None,
+    others_listening: bool,
 ) -> TurnAccess:
     """Gateway-slot half of ``turn_access``."""
     state = SlotState(speaker_state)
@@ -485,6 +503,11 @@ def _gateway_access(
                 caps &= PROFILES[ProfileName.UNKNOWN.value]
                 if prof in (ProfileName.ADULT, ProfileName.TEEN, ProfileName.HOUSEHOLD):
                     prof, reason = ProfileName.CHILD, LOWERED_TO_RESTRICTED
+            if others_listening:  # as on a shared speaker; what the speaker may do is not touched
+                if not is_lowered(reason):  # a lowered turn reads nothing private anyway
+                    reads = Cap.READ_PRIVATE_MEMORY in caps or prof == ProfileName.TEEN
+                    reason = OTHERS_LISTENING_TO_READER if reads else OTHERS_LISTENING
+                caps &= ~Cap.READ_PRIVATE_MEMORY
             restricted = limit == "restricted" or prof in (ProfileName.CHILD, ProfileName.UNKNOWN)
             dp = DeviceProfile.CHILD if restricted else DeviceProfile.SHARED
             if prof == ProfileName.TEEN:
@@ -548,6 +571,7 @@ def _decide_turn_access(facts: TurnAccessFacts) -> DecisionResult[TurnAccessOutc
             speaker_caps=facts.speaker_caps,
             guest_hint=facts.guest_hint,
             limit=facts.limit,
+            others_listening=facts.others_listening,
         )
     else:  # a device record has no speaker to lower: a limit asked for there is a guest turn
         access = _device_access(

@@ -119,12 +119,21 @@
     "routes": [
       "timers",
       "lights",
+      "calendar",
       "weather",
       "alarms",
       "reminders",
       "announce",
       "calculator",
-      "media"
+      "media",
+      "clock",
+      "memory",
+      "web",
+      "devices",
+      "recipes",
+      "listening",
+      "learning",
+      "game"
     ],
     "target_picker": "exact",
     "addressed": "log",

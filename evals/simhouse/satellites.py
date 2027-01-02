@@ -26,6 +26,7 @@ from onmysayso_voice.speakerid.policy import Role, Tier
 from onmysayso_voice.transport import EnergyVad, Speaker, SpeakerStream
 from onmysayso_voice.transport.raw_audio import ACCOUNT_ENV, DIR_ENV, EVERYONE, recording_banner
 from onmysayso_voice.transport.segment import FRAME_BYTES
+from onmysayso_voice.transport.types import Transport, TransportCapabilities
 
 from evals.simhouse.clock import SimClock
 from evals.simhouse.schema import PersonSpec, Scene
@@ -291,7 +292,7 @@ class _SimAudioRoom:
         return _SimStream(self, dev.name, tick)
 
 
-class _InProcessCallTransport:
+class _InProcessCallTransport(Transport):
     """In-process LiveKit-like multi-participant ``Transport`` fed into real ``room_agent.build_core``."""
 
     def __init__(self, speakers: list[Speaker]) -> None:
@@ -303,6 +304,9 @@ class _InProcessCallTransport:
         self.played: list[tuple[bytes, int]] = []
         self.recorder: Any = None
         self.stops = 0
+
+    def capabilities(self) -> TransportCapabilities:
+        return TransportCapabilities(knows_listeners=True)  # as ``LiveKitTransport``
 
     async def join(self) -> None:
         for s in self.speakers:

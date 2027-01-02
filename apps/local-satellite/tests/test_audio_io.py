@@ -1,6 +1,8 @@
 """Devices by name, any sample rate, and a cable that is pulled and put back."""
 
 import asyncio
+import threading
+import time
 
 import numpy as np
 import pytest
@@ -8,9 +10,20 @@ from satfakes import FakeRoom, noise, until
 
 from local_satellite.audio_io import AudioLost, DeviceInfo, DeviceNotFound, DuplexAudio, Resampler, find_device
 
+SIMULATED_TIME = True  # the room and the satellite share a made-up clock: see satfakes
+
 
 def dev(i, name, inputs=1, outputs=0, **kw):
     return DeviceInfo(i, name, inputs, outputs, 48000, **kw)
+
+
+async def test_on_the_made_up_clock_work_takes_no_time_and_waiting_none_of_the_machines():
+    began = time.monotonic()
+    time.sleep(0.05)  # noqa: ASYNC251 - stands in for a slow machine
+    assert time.monotonic() == began
+    assert await asyncio.to_thread(threading.current_thread) is threading.current_thread()
+    await asyncio.sleep(3600)
+    assert time.monotonic() - began == pytest.approx(3600)
 
 
 def test_a_device_is_found_by_name_and_never_guessed():

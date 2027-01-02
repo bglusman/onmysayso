@@ -2,10 +2,14 @@
 
 Only uses the Python standard library so the closing CI job can verify counts and job results without syncing uv.
 
+To keep the timings (checks/pytest_timings.json) fresh, run ``timings-from-ci`` and commit the file: it reads the seconds per test
+file that the shards and the core job of a finished CI run measured (the latest green run on main, or RUN_ID). Needs ``gh``.
+
     python3 -m checks.pytest_parts plan --parts N
     python3 -m checks.pytest_parts collect --out FULL_JSON [-- PYTEST_ARGS...]
-    python3 -m checks.pytest_parts run K/N --counts-out PART_JSON [-- PYTEST_ARGS...]
-    python3 -m checks.pytest_parts run-suite --jobs auto|N [-- PYTEST_ARGS...]
+    python3 -m checks.pytest_parts run K/N --counts-out PART_JSON [--durations-out JSON] [-- PYTEST_ARGS...]
+    python3 -m checks.pytest_parts run-suite --jobs auto|N [--durations-out JSON] [-- PYTEST_ARGS...]
+    python3 -m checks.pytest_parts timings-from-ci [RUN_ID] [--timings PATH]
     python3 -m checks.pytest_parts refresh-timings [--timings PATH] [--replace] [-- PYTEST_ARGS...]
     python3 -m checks.pytest_parts verify --full FULL_JSON --parts N PART_JSON...
     python3 -m checks.pytest_parts check-needs --expected a,b,c --results JSON
@@ -20,6 +24,7 @@ import hashlib
 import json
 import math
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -107,9 +112,9 @@ def pytest_runtest_logreport(report) -> None:
     if _STATE["is_worker"]:
         return
     nid = report.nodeid
+    fp = _file_from_nodeid(nid)
+    _STATE["durations"][fp] = _STATE["durations"].get(fp, 0.0) + float(getattr(report, "duration", 0.0) or 0.0)
     if os.environ.get("PYTEST_PARTS_MODE") == "timings":
-        fp = _file_from_nodeid(nid)
-        _STATE["durations"][fp] = _STATE["durations"].get(fp, 0.0) + float(getattr(report, "duration", 0.0) or 0.0)
         return
     _STATE["seen"].add(nid)
     if report.when == "call" or (report.when == "setup" and report.outcome != "passed"):
@@ -136,6 +141,15 @@ def pytest_runtest_logreport(report) -> None:
 def pytest_sessionfinish(session, exitstatus: int) -> None:
     if _STATE["is_worker"]:
         return
+    durations_path = os.environ.get("PYTEST_PARTS_DURATIONS")
+    if durations_path and os.environ.get("PYTEST_PARTS_MODE") == "run":
+        # Added to what is there: the serial tests run in a pass of their own, and a file can have tests in both.
+        target = Path(durations_path)
+        total = json.loads(target.read_text(encoding="utf-8")) if target.is_file() else {}
+        for key, seconds in _STATE["durations"].items():
+            total[key] = round(total.get(key, 0.0) + seconds, 2)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(json.dumps(total, indent=2, sort_keys=True) + "\n", encoding="utf-8")
     out_path = os.environ.get("PYTEST_PARTS_OUT")
     if not out_path:
         return
@@ -301,6 +315,10 @@ def load_timings(path: Path = TIMINGS_PATH) -> dict[str, float]:
     return out
 
 
+def untimed_files(files: Iterable[str], timings: Mapping[str, float]) -> list[str]:
+    return sorted(set(files) - set(timings))
+
+
 def split_files(
     files: Sequence[str],
     total: int,
@@ -329,7 +347,7 @@ def split_files(
 def _child_env() -> dict[str, str]:
     """Environment for a child pytest invocation, free of an outer pytest-xdist worker's marker vars."""
     env = dict(os.environ)
-    for key in ("PYTEST_XDIST_WORKER", "PYTEST_XDIST_WORKER_COUNT", "PYTEST_CURRENT_TEST"):
+    for key in ("PYTEST_XDIST_WORKER", "PYTEST_XDIST_WORKER_COUNT", "PYTEST_CURRENT_TEST", "PYTEST_PARTS_DURATIONS"):
         env.pop(key, None)
     return env
 
@@ -341,6 +359,7 @@ def _run_with_plugin(
     *,
     root: Path = ROOT,
     part_name: str = "",
+    durations_out: Path | None = None,
 ) -> int:
     with tempfile.TemporaryDirectory(prefix="pytest-parts-") as tmp:
         plugin_dir = Path(tmp)
@@ -349,6 +368,8 @@ def _run_with_plugin(
         env["PYTEST_PARTS_MODE"] = mode
         env["PYTEST_PARTS_OUT"] = str(out_path.resolve())
         env["PYTEST_PARTS_NAME"] = part_name
+        if durations_out is not None:
+            env["PYTEST_PARTS_DURATIONS"] = str(durations_out.resolve())
         env["PYTHONPATH"] = f"{plugin_dir}{os.pathsep}{env['PYTHONPATH']}" if env.get("PYTHONPATH") else str(plugin_dir)
         cmd = [sys.executable, "-m", "pytest", "-p", "_pytest_parts_plugin", *pytest_args]
         proc = subprocess.run(cmd, cwd=root, env=env, check=False)
@@ -422,6 +443,7 @@ def run_part(
     *,
     root: Path = ROOT,
     timings_path: Path = TIMINGS_PATH,
+    durations_out: Path | None = None,
 ) -> int:
     """Collect the suite, pick part ``K/N``, and run only that part's files."""
     index, total = parse_part(spec)
@@ -468,7 +490,9 @@ def run_part(
             if non_serial_count > 0:
                 par_out = Path(tmp) / "par.json"
                 par_args = _with_marker_filter(pytest_args, "not serial")
-                rc_par = _run_with_plugin("run", par_out, [*par_args, *part_files], root=root, part_name=name)
+                rc_par = _run_with_plugin(
+                    "run", par_out, [*par_args, *part_files], root=root, part_name=name, durations_out=durations_out
+                )
                 if rc_par != 0 and not (user_expr and rc_par == 5):
                     rc_final = rc_par
                 if par_out.is_file():
@@ -476,7 +500,9 @@ def run_part(
             ser_out = Path(tmp) / "ser.json"
             print(f"== pytest part {name} (serial): {len(serial_in_part)} files", flush=True)
             ser_args = _with_marker_filter(_serial_args(pytest_args), "serial")
-            rc_ser = _run_with_plugin("run", ser_out, [*ser_args, *serial_in_part], root=root, part_name=name)
+            rc_ser = _run_with_plugin(
+                "run", ser_out, [*ser_args, *serial_in_part], root=root, part_name=name, durations_out=durations_out
+            )
             if rc_ser != 0 and not (user_expr and rc_ser == 5) and rc_final == 0:
                 rc_final = rc_ser
             if ser_out.is_file():
@@ -491,10 +517,11 @@ def run_part(
             counts_out.write_text(json.dumps(merged, sort_keys=True, separators=(",", ":")) + "\n", encoding="utf-8")
         return rc_final
 
-    if counts_out is not None:
-        return _run_with_plugin("run", counts_out, [*pytest_args, *part_files], root=root, part_name=name)
     with tempfile.TemporaryDirectory(prefix="pytest-parts-run-") as tmp:
-        return _run_with_plugin("run", Path(tmp) / "counts.json", [*pytest_args, *part_files], root=root, part_name=name)
+        return _run_with_plugin(
+            "run", counts_out or Path(tmp) / "counts.json", [*pytest_args, *part_files],
+            root=root, part_name=name, durations_out=durations_out,
+        )
 
 
 def run_suite(
@@ -502,12 +529,20 @@ def run_suite(
     pytest_args: Sequence[str],
     *,
     root: Path = ROOT,
+    durations_out: Path | None = None,
 ) -> int:
     """Run a pytest command in parallel (with ``jobs`` workers), isolating any ``@pytest.mark.serial`` tests."""
     parsed = parse_jobs(str(jobs))
     env = _child_env()
+
+    def run(args: Sequence[str]) -> int:
+        if durations_out is None:
+            return int(subprocess.run([sys.executable, "-m", "pytest", *args], cwd=root, env=env, check=False).returncode)
+        with tempfile.TemporaryDirectory(prefix="pytest-suite-run-") as out_dir:
+            return _run_with_plugin("run", Path(out_dir) / "counts.json", args, root=root, durations_out=durations_out)
+
     if parsed == 1:
-        return int(subprocess.run([sys.executable, "-m", "pytest", *_serial_args(pytest_args)], cwd=root, env=env, check=False).returncode)
+        return run(_serial_args(pytest_args))
     args = xdist_args(parsed)
     with tempfile.TemporaryDirectory(prefix="pytest-suite-collect-") as tmp:
         full_path = Path(tmp) / "full.json"
@@ -516,20 +551,18 @@ def run_suite(
             return rc
     serial_files = full.get("serial_files", ())
     if not serial_files:
-        return int(subprocess.run([sys.executable, "-m", "pytest", *args, *pytest_args], cwd=root, env=env, check=False).returncode)
+        return run([*args, *pytest_args])
     by_file_serial = full.get("by_file_serial", {})
     non_serial_count = sum(v - by_file_serial.get(k, 0) for k, v in full.get("by_file", {}).items())
     rc_final = 0
     if non_serial_count > 0:
         par_args = _with_marker_filter(pytest_args, "not serial")
-        rc_par = int(
-            subprocess.run([sys.executable, "-m", "pytest", *args, *par_args], cwd=root, env=env, check=False).returncode
-        )
+        rc_par = run([*args, *par_args])
         if rc_par != 0:
             rc_final = rc_par
     print(f"== serial pass: {len(serial_files)} file(s)", flush=True)
     ser_args = _with_marker_filter(_serial_args(pytest_args), "serial")
-    rc_ser = int(subprocess.run([sys.executable, "-m", "pytest", *ser_args], cwd=root, env=env, check=False).returncode)
+    rc_ser = run(ser_args)
     if rc_ser != 0 and rc_final == 0:
         rc_final = rc_ser
     return rc_final
@@ -646,6 +679,48 @@ def refresh_timings(
             measured = single
     total = _write_merged_timings(timings_path, measured, replace=replace, root=root)
     print(f"updated {len(measured)} file(s) ({total} total) -> {timings_path}")
+    return 0
+
+
+def timings_from_ci(
+    run_id: str | None,
+    timings_path: Path = TIMINGS_PATH,
+    *,
+    root: Path = ROOT,
+) -> int:
+    """Merge the ``pytest-durations-*`` artifacts of a finished CI run into ``timings_path``; no test runs here."""
+    gh = shutil.which("gh")
+    if gh is None:
+        print("FAIL: timings-from-ci needs the GitHub command line tool (gh)", file=sys.stderr)
+        return 1
+    if run_id is None:
+        listing = subprocess.run(
+            [gh, "run", "list", "--workflow", "ci.yml", "--branch", "main", "--status", "success", "--limit", "1",
+             "--json", "databaseId", "--jq", ".[].databaseId"],
+            cwd=root, capture_output=True, text=True, check=False,
+        )
+        run_id = listing.stdout.strip()
+        if listing.returncode != 0 or not run_id:
+            print(f"FAIL: no green ci run on main found {listing.stderr.strip()}", file=sys.stderr)
+            return 1
+    measured: dict[str, float] = {}
+    with tempfile.TemporaryDirectory(prefix="pytest-timings-ci-") as tmp:
+        download = subprocess.run(
+            [gh, "run", "download", run_id, "--pattern", "pytest-durations-*", "--dir", tmp], cwd=root, check=False
+        )
+        if download.returncode != 0:
+            print(f"FAIL: run {run_id} has no pytest-durations artifacts to download (they are kept 14 days)", file=sys.stderr)
+            return 1
+        for path in sorted(Path(tmp).rglob("*.json")):
+            # load_timings refuses anything but file -> finite seconds; names that are no file here are dropped.
+            for name, seconds in load_timings(path).items():
+                if (root / name).is_file():
+                    measured[name] = measured.get(name, 0.0) + seconds
+    if not measured:
+        print(f"FAIL: run {run_id} measured no test file of this checkout", file=sys.stderr)
+        return 1
+    total = _write_merged_timings(timings_path, measured, replace=False, root=root)
+    print(f"updated {len(measured)} file(s) ({total} total) from CI run {run_id} -> {timings_path}")
     return 0
 
 
@@ -772,9 +847,15 @@ def main(argv: Sequence[str] | None = None) -> int:
     p_run.add_argument("part")
     p_run.add_argument("--counts-out", type=Path, default=None)
     p_run.add_argument("--timings", type=Path, default=TIMINGS_PATH)
+    p_run.add_argument("--durations-out", type=Path, default=None)
 
     p_suite = sub.add_parser("run-suite")
     p_suite.add_argument("--jobs", default="auto")
+    p_suite.add_argument("--durations-out", type=Path, default=None)
+
+    p_ci = sub.add_parser("timings-from-ci")
+    p_ci.add_argument("run_id", nargs="?", default=None)
+    p_ci.add_argument("--timings", type=Path, default=TIMINGS_PATH)
 
     p_refresh = sub.add_parser("refresh-timings")
     p_refresh.add_argument("--timings", type=Path, default=TIMINGS_PATH)
@@ -813,7 +894,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         return rc
 
     if args.cmd == "run":
-        return run_part(args.part, args.counts_out, pytest_extra, timings_path=args.timings)
+        return run_part(args.part, args.counts_out, pytest_extra, timings_path=args.timings, durations_out=args.durations_out)
 
     if args.cmd == "run-suite":
         try:
@@ -821,7 +902,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         except ValueError as exc:
             print(f"FAIL: {exc}", file=sys.stderr)
             return 2
-        return run_suite(jobs, pytest_extra)
+        return run_suite(jobs, pytest_extra, durations_out=args.durations_out)
+
+    if args.cmd == "timings-from-ci":
+        return timings_from_ci(args.run_id, args.timings)
 
     if args.cmd == "refresh-timings":
         return refresh_timings(args.timings, pytest_extra, replace=args.replace)
@@ -835,6 +919,11 @@ def main(argv: Sequence[str] | None = None) -> int:
                 print(f"FAIL: {err}", file=sys.stderr)
             return 1
         print(f"ok: all {full['collected']} tests across {len(full['files'])} files ran in {args.parts} parts, {sum(int(p.get('skipped', 0)) for p in parts)} of them skipped")
+        untimed = untimed_files(full["files"], load_timings(TIMINGS_PATH) if TIMINGS_PATH.is_file() else {})
+        if untimed:
+            # A report, not a failure: the parts are only less even. A new test file has no seconds until someone refreshes them.
+            print(f"::notice::{len(untimed)} test file(s) have no seconds in checks/pytest_timings.json; "
+                  "refresh with: python3 -m checks.pytest_parts timings-from-ci")
         return 0
 
     if args.cmd == "check-needs":

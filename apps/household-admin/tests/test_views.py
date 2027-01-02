@@ -8,6 +8,7 @@ import os
 import re
 import shutil
 import subprocess
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -45,6 +46,24 @@ def test_every_tool_of_the_core_belongs_to_one_skill_that_describes_itself() -> 
     assert missing and wrong == ["no_such_tool"]
 
 
+# A group of decisions.routes and the skill that describes it, where the two are not named alike.
+_DESCRIBED_AS = {"timers": "timers", "lights": "home", "devices": "home", "media": "music"}
+# Declared and not yet usable: the core gives the books skill no books_host, so it stands under the planned "reading".
+_NOT_CONNECTED = {"books": "reading"}
+
+
+def test_what_is_built_is_not_called_planned_and_what_is_planned_is_not_built() -> None:
+    from onmysayso_tools.builtin_routes import BUILTIN_ROUTE_NAMES
+
+    there, planned = {a.name for a in ABOUTS}, {a.name for a in PLANNED}
+    for group in BUILTIN_ROUTE_NAMES:
+        if group in _NOT_CONNECTED:
+            assert _NOT_CONNECTED[group] in planned and group not in there
+        else:
+            assert _DESCRIBED_AS.get(group, group) in there and group not in planned, group
+    assert not there & planned
+
+
 def test_a_description_is_complete_and_honest() -> None:
     names = [a.name for a in abouts(planned=True)]
     assert len(set(names)) == len(names) and all(a.proof is Proof.PLANNED for a in PLANNED) and not any(a.proof is Proof.PLANNED for a in ABOUTS)
@@ -77,7 +96,7 @@ def test_every_switch_really_switches_the_skill_in_the_core(home: Home, page: Pa
     assert offered() is start
 
 
-@pytest.mark.parametrize("skill", ["lists", "alarms", "reminders"])
+@pytest.mark.parametrize("skill", ["lists", "alarms", "reminders", "announce"])
 def test_lists_alarms_and_reminders_are_there_unless_the_routes_leave_them_out(home: Home, page: Page, skill: str) -> None:
     def row() -> dict[str, Any]:
         return next(s for s in page.op("skills.list")["result"]["skills"] if s["name"] == skill)
@@ -146,13 +165,21 @@ def test_privacy_says_which_model_hears_whom(page: Page) -> None:
         return {w["who"]: w["outside"] for w in page.op("privacy.show")["result"]["who"]}
     def second_ways() -> list[dict[str, Any]]:
         return [w for w in page.op("privacy.show")["result"]["ways"] if "second chat model" in w["why"].lower()]
-    assert models() == {"Maya": True, "Jonas": True, "Ida": False, "Theo": False, UNKNOWN: False, "Maya, when it is private": False}
+    assert models() == {"Maya": True, "Jonas": True, "Ida": False, "Theo": False, UNKNOWN: False, "Maya, when it is private": True}  # "private" is from the household
     assert len(second_ways()) == 1 and second_ways()[0]["outside"] is True and "large-online-model" in second_ways()[0]["why"]
     page.do("models.set_second", {"on": False})
     assert not any(models().values())
     assert second_ways() == []
     page.do("models.set_chat", {"address": "https://chat.example.net/v1"})
     assert all(models().values())
+
+
+def test_a_device_set_to_private_is_shown_to_keep_its_words_from_companies(home: Home) -> None:
+    cfg = home.ws.config()
+    maya = speakers(cfg)[0]
+    assert turn(cfg, dispatcher(cfg), maya, mode="private").hosted_allowed  # said: only the household is kept out
+    set_so = replace(cfg, devices=tuple(replace(d, default_mode="private") if d.device_id == maya.device else d for d in cfg.devices))
+    assert not turn(set_so, dispatcher(set_so), maya, mode="private").hosted_allowed
 
 
 # ------------------------------------------------------------------ rules
@@ -605,6 +632,17 @@ def test_a_satellite_whose_file_is_here_is_seen_also_with_spaces_around_its_id()
 
     household = {"devices": [{"device_id": " kitchen-speaker ", "gateway": True}, {"device_id": "phone", "gateway": True}, {"device_id": "tablet"}]}
     assert unseen_satellites(household, {"kitchen-speaker": ""}, {"satellites": {}}) == ["Phone"]
+
+
+def test_the_skills_page_shows_announcements_off_when_home_assistant_alone_speaks(home: Home, page: Page) -> None:
+    def on(announce: dict[str, str]) -> bool:
+        household = home.household
+        household["decisions"].pop("routes", None)
+        household["announce"] = announce
+        (home.folder / "household.json").write_text(json.dumps(household))
+        return next(s for s in page.op("skills.list")["result"]["skills"] if s["name"] == "announce")["on"]
+
+    assert on({}) is True and on({"mode": "ha_only"}) is False
 
 
 def test_the_skills_page_lists_conversions_and_sums(page: Page) -> None:

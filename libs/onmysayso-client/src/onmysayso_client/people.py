@@ -17,7 +17,7 @@ from onmysayso_client.settings import ConfigError, flag, number
 from onmysayso_voice.speakerid.embedders import MODELS, ModelMissing, load_embedder, vendor_dir
 from onmysayso_voice.speakerid.introduce import Introductions
 from onmysayso_voice.speakerid.picker import SENSITIVITY, Embed, KnownBy, SavedVoices, VoicePicker, learn
-from onmysayso_voice.speakerid.policy import ROLE_TIER, Policy, ProfileStore, Role, Tier, VoiceChannel, VoiceCollision, changing, collisions_for, find_collisions
+from onmysayso_voice.speakerid.policy import ROLE_TIER, Policy, ProfileStore, Role, Tier, VoiceChannel, VoiceCollision, changing, collisions_for, find_collisions, relearn_notice, newcomer_cap
 from onmysayso_voice.speakerid.windows import MODEL_RATE
 from onmysayso_voice.transport import Brain, Speaker
 
@@ -226,7 +226,7 @@ _NO_CALL = ("A call agent does not start without it: in a call an unrecognized v
 def _embedder(model: str) -> Embed:
     try:
         return load_embedder(model)
-    except ModelMissing as e:
+    except (ModelMissing, ImportError) as e:  # both say what to get
         raise NoVoiceModel(f"[people] {e}") from e
     except Exception as e:
         raise NoVoiceModel(f"[people] cannot load the voice model {model!r} ({type(e).__name__}); its files are looked for in "
@@ -244,9 +244,9 @@ class _NobodyByVoice:
         return self._unknown
 
 
-def _store(path: Path) -> ProfileStore:
+def _store(path: Path, reads: str = "") -> ProfileStore:
     try:
-        return ProfileStore.load(path)
+        return ProfileStore.load(path, reads=reads)
     except (OSError, ValueError, KeyError) as e:
         raise ConfigError(f"[people] cannot read the voice profiles at {path} ({type(e).__name__})") from e
 
@@ -261,7 +261,7 @@ def _maker(people: People, embed: Embed, brain: Brain | None, clock: Callable[[]
                            keep_s=people.keep_s, stay_threshold=people.stay_threshold, judge_s=people.judge_s, close_call_ends=people.close_call_ends,
                            short_threshold=people.short_threshold,
                            joined=Policy(threshold=people.joined_threshold, margin=people.joined_margin), sessions=sessions,
-                           channel=channel, sounds_alike=people.sounds_alike, clock=clock)
+                           channel=channel, newcomer_most=lambda: newcomer_cap(brain), sounds_alike=people.sounds_alike, clock=clock)
     return picker
 
 
@@ -276,7 +276,8 @@ def load_picker(people: People, brain: Brain | None = None, *, clock: Callable[[
                 channel: VoiceChannel = VoiceChannel.HOUSE) -> SavedVoices:
     _all_enrolled(people)
     embed = _embedder(people.model)
-    return SavedVoices(people.profiles, people.accounts, people.unknown, _maker(people, embed, brain, clock, channel=channel))
+    return SavedVoices(people.profiles, people.accounts, people.unknown, _maker(people, embed, brain, clock, channel=channel),
+                       reads=getattr(embed, "front_end", ""))
 
 
 def introductions(people: People, brain: Brain | None, *, clock: Callable[[], float] = time.monotonic,
@@ -346,12 +347,14 @@ def build_people_wiring(
     if recorder is not None:
         picker = RecordingPicker(picker, recorder)
     if default_account_fallback:
-        picker = CallAccountPicker(picker, people, unknown_ceiling=unknown_ceiling)
+        picker = CallAccountPicker(picker, people, unknown_ceiling=unknown_ceiling, newcomer_most=lambda: newcomer_cap(core_brain),
+                                   learn_limit=getattr(core_brain, "learn_newcomer_limit", None))
     else:
         picker = CeilingPicker(
             picker, people, private=private, unknown_ceiling=unknown_ceiling,
             playback_mode=playback_mode,
             turn_source=turn_source or (lambda: TurnSource.FOLLOWUP),
+            newcomer_most=lambda: newcomer_cap(core_brain),
         )
     picker.voice_problem = problem
     if callable(set_source := getattr(core_brain, "set_introduced_role_source", None)):
@@ -371,6 +374,8 @@ def check_people(people: People, *, channel: VoiceChannel = VoiceChannel.HOUSE) 
         then = _NO_CALL if channel is VoiceChannel.CALL else "A satellite still starts without it, and treats every voice as an unknown one"
         raise ConfigError(f"{e}. {then}") from e
     known = sorted(set(people.accounts) | (set(people.newcomers) & set(picker.store.roles)))
+    if ignored := picker.store.ignored:
+        return f"voices of {', '.join(n for n in known if n not in ignored) or 'nobody'}. {relearn_notice(len(ignored))}"
     return f"voices of {', '.join(known)}"
 
 
@@ -388,8 +393,10 @@ def learn_voice(people: People, name: str, role: str, files: list[Path], *,
     new = ProfileStore()
     hits: list[VoiceCollision] = []
     try:
-        seconds = learn(new, name, Role(role), [read(f) for f in files], _embedder(people.model), channel=channel)
-        with changing(people.profiles) as store:  # a satellite may be running and learning voices, too
+        embed = _embedder(people.model)
+        new.reads = getattr(embed, "front_end", "")
+        seconds = learn(new, name, Role(role), [read(f) for f in files], embed, channel=channel)
+        with changing(people.profiles, reads=new.reads) as store:  # a satellite may be running and learning voices, too
             store.replace(name, new)
             hits = collisions_for(store, name, Policy(threshold=people.threshold, margin=people.margin), channel=channel)
     except (OSError, ValueError, KeyError) as e:
@@ -401,16 +408,21 @@ def learn_voice(people: People, name: str, role: str, files: list[Path], *,
             other = c.b if c.a == name else c.a
             parts.append(f"{other} (cannot be told apart)" if c.kind == "indistinguishable" else other)
         note = f"; sounds close to {', '.join(parts)} — when I'm not sure, I'll ask who it is"
+    if ignored := store.ignored:
+        note += f"; {relearn_notice(len(ignored))}"
     return f"learned {name!r} ({role}) from {seconds:.0f} s of speech" + ("" if seconds >= 30 else ": 30 s or more works much better") + note
 
 
 def who(people: People, files: list[Path], *, channel: VoiceChannel = VoiceChannel.HOUSE) -> list[str]:
-    embed, store = _embedder(people.model), _store(people.profiles)
+    embed = _embedder(people.model)
+    store = _store(people.profiles, getattr(embed, "front_end", ""))
     policy = Policy(threshold=people.threshold, margin=people.margin)
     out = []
     for f in files:
         scores = sorted(store.scores(embed(read(f)), channel=channel).items(), key=lambda kv: -kv[1])
         out.append(f"{f.name}: " + ", ".join(f"{n} {s:.2f}" for n, s in scores))
+    if store.ignored:
+        out.append(f"note: {relearn_notice(len(store.ignored))}")
     for c in find_collisions(store, policy, channel=channel):
         label = "cannot be told apart" if c.kind == "indistinguishable" else "sound close"
         out.append(f"note: voices {c.a} and {c.b} {label} ({c.a_as_b:.0%}/{c.b_as_a:.0%} confused at threshold {policy.threshold:g})")

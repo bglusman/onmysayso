@@ -22,6 +22,7 @@ non-optional ``TurnAccess`` and ``NewType`` principals).
 import ast
 import re
 import subprocess
+import sys
 import time
 from collections import Counter
 from pathlib import Path
@@ -390,6 +391,15 @@ def ext_diff_files() -> dict[str, str]:
 
 
 # ------------------------------------------------------------------ the real tree passes
+
+
+def test_a_core_test_file_collects_without_its_neighbours():
+    # This one imports `household` and does not add core-py to the path itself; the impacted runner may run it first or alone.
+    run = subprocess.run(
+        [sys.executable, "-m", "pytest", "--collect-only", "-q", "-p", "no:cacheprovider", "core-py/tests/test_attested_ceiling.py"],
+        cwd=ROOT, capture_output=True, text=True, timeout=60, check=False,
+    )
+    assert run.returncode == 0, run.stdout[-2000:]
 
 
 def test_git_patch_commands_disable_external_diff():

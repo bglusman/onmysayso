@@ -8,6 +8,7 @@ import random
 import re
 import shutil
 import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -21,12 +22,14 @@ from checks.pytest_parts import (
     _write_merged_timings,
     collect_counts,
     load_timings,
+    main as pytest_parts_main,
     parse_jobs,
     parse_part,
     refresh_timings,
     run_part,
     run_suite,
     split_files,
+    timings_from_ci,
     verify_counts,
     verify_job_results,
     xdist_args,
@@ -734,3 +737,117 @@ def test_shared_state_suites_are_xdist_grouped() -> None:
     assert 'pytest.mark.xdist_group("client_protocol_server")' in client_proto
     browser_conf = (ROOT / "apps/household-admin/tests/browser/conftest.py").read_text(encoding="utf-8")
     assert 'pytest.mark.xdist_group("admin-browser")' in browser_conf
+
+
+# ------------------------------------------------------------------ seconds per file from CI
+
+def _suite_with_a_serial_test(root: Path) -> None:
+    (root / "pyproject.toml").write_text(
+        '[tool.pytest.ini_options]\ntestpaths = ["tests"]\nmarkers = ["serial: one process"]\n', encoding="utf-8"
+    )
+    (root / "tests").mkdir()
+    (root / "tests" / "test_mixed.py").write_text(
+        "import time, pytest\n"
+        "def test_par(): time.sleep(0.3)\n"
+        "@pytest.mark.serial(reason='x')\n"
+        "def test_ser(): time.sleep(0.3)\n",
+        encoding="utf-8",
+    )
+
+
+def test_a_part_and_a_suite_write_the_seconds_of_both_passes(tmp_path: Path) -> None:
+    _suite_with_a_serial_test(tmp_path)
+    timings = tmp_path / "timings.json"
+    timings.write_text("{}\n", encoding="utf-8")
+    part_out, suite_out = tmp_path / "part-seconds.json", tmp_path / "suite-seconds.json"
+    assert run_part("1/1", None, ["-q", "-n", "2"], root=tmp_path, timings_path=timings, durations_out=part_out) == 0
+    assert run_suite(2, ["-q"], root=tmp_path, durations_out=suite_out) == 0
+    for out in (part_out, suite_out):
+        assert load_timings(out)["tests/test_mixed.py"] >= 0.55, out.name  # 0.3 in each pass
+
+
+def test_seconds_are_written_only_where_asked(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A test that runs a part of its own must not add its files to the seconds of the part it runs in."""
+    _suite_with_a_serial_test(tmp_path)
+    outer = tmp_path / "outer.json"
+    monkeypatch.setenv("PYTEST_PARTS_DURATIONS", str(outer))
+    assert run_part("1/1", None, ["-q"], root=tmp_path, timings_path=tmp_path / "none.json") == 0
+    assert not outer.exists()
+
+
+def _fake_gh(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, artifacts: dict[str, str]) -> Path:
+    """A `gh` that lists run 77 and "downloads" ``artifacts`` (artifact name to its JSON); it logs its arguments."""
+    log = tmp_path / "gh.log"
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    script = bin_dir / "gh"
+    script.write_text(
+        f"#!{sys.executable}\n"
+        "import pathlib, sys\n"
+        "args = sys.argv[1:]\n"
+        f"open({str(log)!r}, 'a').write(' '.join(args) + '\\n')\n"
+        "if args[:2] == ['run', 'list']:\n"
+        "    print(77)\n"
+        "else:\n"
+        "    for name, text in " + repr(artifacts) + ".items():\n"
+        "        folder = pathlib.Path(args[args.index('--dir') + 1]) / name\n"
+        "        folder.mkdir()\n"
+        "        (folder / 'durations.json').write_text(text)\n",
+        encoding="utf-8",
+    )
+    script.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{bin_dir}{os.pathsep}{os.environ['PATH']}")
+    return log
+
+
+def test_timings_come_from_the_artifacts_of_the_latest_green_run_on_main(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    (tmp_path / "tests").mkdir()
+    for name in ("test_a.py", "test_b.py", "test_kept.py"):
+        (tmp_path / "tests" / name).write_text("def test_ok(): pass\n", encoding="utf-8")
+    timings = tmp_path / "timings.json"
+    timings.write_text('{"tests/test_a.py": 99.0, "tests/test_kept.py": 3.0, "tests/test_gone.py": 5.0}\n', encoding="utf-8")
+    log = _fake_gh(tmp_path, monkeypatch, {
+        "pytest-durations-1-of-2": '{"tests/test_a.py": 1.5}',
+        "pytest-durations-2-of-2": '{"tests/test_b.py": 2.5, "tests/test_elsewhere.py": 4.0}',
+    })
+
+    assert timings_from_ci(None, timings, root=tmp_path) == 0
+    assert load_timings(timings) == {"tests/test_a.py": 1.5, "tests/test_b.py": 2.5, "tests/test_kept.py": 3.0}
+    calls = log.read_text(encoding="utf-8").splitlines()
+    assert "--branch main --status success" in calls[0]
+    assert calls[1].startswith("run download 77 --pattern pytest-durations-*")
+
+
+@pytest.mark.parametrize("artifacts", [{}, {"pytest-durations-1-of-1": '{"tests/test_elsewhere.py": 1.0}'}])
+def test_a_run_without_usable_seconds_leaves_the_timings_alone(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, artifacts: dict[str, str]
+) -> None:
+    timings = tmp_path / "timings.json"
+    timings.write_text('{"tests/test_a.py": 1.0}\n', encoding="utf-8")
+    log = _fake_gh(tmp_path, monkeypatch, artifacts)
+    assert timings_from_ci("12", timings, root=tmp_path) != 0
+    assert timings.read_text(encoding="utf-8") == '{"tests/test_a.py": 1.0}\n'
+    assert "run list" not in log.read_text(encoding="utf-8")
+
+
+def test_verify_says_which_files_have_no_seconds(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    report = {"by_file": {"tests/test_never_timed.py": 1}, "files": ["tests/test_never_timed.py"], "collected": 1, "exitstatus": 0}
+    (tmp_path / "full.json").write_text(json.dumps(report), encoding="utf-8")
+    (tmp_path / "part.json").write_text(json.dumps({**report, "part": "1/1", "run": 1}), encoding="utf-8")
+    assert pytest_parts_main(["verify", "--full", str(tmp_path / "full.json"), "--parts", "1", str(tmp_path / "part.json")]) == 0
+    assert "::notice::1 test file(s) have no seconds" in capsys.readouterr().out
+
+
+def test_every_part_and_the_core_job_upload_their_seconds() -> None:
+    ci, part = _load_yaml(CI_YML), _load_yaml(PART_YML)
+    for job, name in ((part["jobs"]["run"], "${{ steps.run.outputs.name }}"), (ci["jobs"]["core"], "pytest-durations-core")):
+        run = next(s for s in job["steps"] if "./scripts/check --part" in s.get("run", ""))
+        assert '--durations-out "$RUNNER_TEMP/durations.json"' in run["run"]
+        upload = next(s for s in job["steps"] if s.get("uses", "").startswith("actions/upload-artifact@"))
+        assert upload["with"]["name"] == name
+        assert upload["with"]["path"] == "${{ runner.temp }}/durations.json"
+    naming = next(s for s in part["jobs"]["run"]["steps"] if s.get("id") == "run")["run"].splitlines()[-1]
+    bash = shutil.which("bash")
+    assert bash is not None
+    out = subprocess.run([bash, "-c", naming.replace('>> "$GITHUB_OUTPUT"', "")], env={"PART": "3/8"}, capture_output=True, text=True, check=True)
+    assert out.stdout == "name=pytest-durations-3-of-8\n"

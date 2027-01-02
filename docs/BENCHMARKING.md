@@ -133,9 +133,10 @@ Use the same model and quantization on both machines when comparing hardware spe
 | --- | --- |
 | `campplus` | `sherpa-models/3dspeaker_speech_campplus_sv_en_voxceleb_16k.onnx` |
 | `wespeaker_resnet34` | `sherpa-models/wespeaker_en_voxceleb_resnet34.onnx` |
+| `wespeaker_campp` | `sherpa-models/wespeaker_en_voxceleb_CAM++.onnx` |
 | `ecapa` | `wespeaker-ecapa/voxceleb_ECAPA512.onnx` |
 
-*Not verified here:* download URLs and SHA-256 checksums for these speaker ONNX files are **not** pinned in this repository (unlike `deploy/llama-server/component.toml`). Obtain them from the upstream `sherpa-onnx` (`speaker-recongition-models` release, spelled so upstream, for `campplus`/`wespeaker_resnet34`) or WeSpeaker model distributions and place them at the paths above. Exact download URLs, checksums, and end-to-end execution against downloaded weights were not verified offline.
+*Not verified here:* download URLs and SHA-256 checksums for these speaker ONNX files are **not** pinned in this repository (unlike `deploy/llama-server/component.toml`). Obtain them from the upstream `sherpa-onnx` (`speaker-recongition-models` release, spelled so upstream, for `campplus`/`wespeaker_resnet34`/`wespeaker_campp`) or WeSpeaker model distributions and place them at the paths above. Exact download URLs, checksums, and end-to-end execution against downloaded weights were not verified offline.
 
 ## Starting servers
 
@@ -206,7 +207,7 @@ Checked against `uv.lock` (189 locked packages):
   - `mlx-metal` (0.32.5) — Apple Silicon (`darwin`) only.
   - `numba` (0.68.1), `llvmlite` (0.50.0), `tiktoken` (0.14.0) — pulled in only by `mlx-whisper`, which is `sys_platform == 'darwin'` in `pyproject.toml`.
   - `actionlint-py` (1.7.12.25) — `dev` group only, sdist-only (no wheels on any platform).
-  - `cryptography` (48.0.1) and `aioesphomeapi` (46.28.0) appear only under the `x86_64 and darwin` resolution marker; Linux `aarch64` resolves `cryptography` 51.0.1 and `aioesphomeapi` 46.35.1, both with `manylinux` `aarch64` wheels.
+- **Intel Macs (`x86_64` macOS)** are left out of `uv.lock` (`tool.uv.environments`): `cryptography` 49 and later, with security fixes, publish no wheel for them.
 
 ## Privacy guarantees
 

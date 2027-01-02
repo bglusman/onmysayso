@@ -329,7 +329,7 @@ def test_the_brain_hears_of_a_hosted_voice_only_when_there_is_one(hosted: bool) 
 @pytest.mark.parametrize("kept", [True, False])
 def test_what_was_talked_over_and_is_told_later_keeps_its_place(kept: bool) -> None:
     t, core, local, service = call(Marked([("All is well.", False)]))
-    core._untold[ADULT.identity] = [("The result came.", Cap.NONE, core._clock() + 60, kept)]
+    core._untold[ADULT.identity] = [("The result came.", Cap.NONE, core._clock() + 60, True, kept)]
     hear(t, core, lambda _n: local.said if kept else service.asked)
     used, unused = (local.said, service.asked) if kept else (service.asked, local.said)
     assert " ".join(used) == "The result came. All is well." and unused == []

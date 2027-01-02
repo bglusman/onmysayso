@@ -31,6 +31,7 @@ from onmysayso_tools.form import (
 )
 from onmysayso_tools.logic import describe_duration
 from onmysayso_tools.skill_spec import Skill, SkillLlm, speak_tool_result
+from onmysayso_tools.spoken_words import WAIT_ONLY_RE
 from onmysayso_voice.speakerid.access import Cap
 
 _LEAD = r"(?:(?:please|hey|hi|ok|okay|can\s+you|could\s+you|would\s+you|will\s+you|just)[ ,]+)*"
@@ -564,7 +565,7 @@ _UNIT_ONLY = re.compile(r"^(?:seconds?|secs?|minutes?|mins?|hours?|hrs?)$", re.I
 
 def _answer(text: str) -> dict[str, int | str] | None:
     """The answer to "how long?": ``seconds`` (and perhaps ``label``), a ``number`` with no unit, a ``unit`` alone, or ``wait``."""
-    if _WAIT_ANSWER.match(_one_spaced(text)):
+    if _WAIT_ANSWER.match(_one_spaced(text)) or WAIT_ONLY_RE.match(text):
         return {"wait": 1}
     bare = _ANSWER_TAIL.sub("", _ANSWER_LEAD.sub("", _one_spaced(text)))
     if _UNIT_ONLY.match(bare):

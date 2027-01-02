@@ -24,20 +24,21 @@ Verified by automated tests and live household use (as of 2026-12-28):
 
 - **Hosted-only install limits**:
   - Speech-to-text and speech generation still require **Wyoming** servers (there is no hosted STT/TTS client path yet). CPU options exist in `deploy/wyoming-faster-whisper` and `deploy/wyoming-piper`; Apple silicon options are in `apps/mlx-stt-server` and `apps/ha-chatterbox-tts`.
-  - Children, guests, and unknown voices (and private or off-the-record turns) are still answered by the main `llm` chat model whatever its host. The optional `hosted` setting is only a *second* model beside a local `llm` for recognized adults' normal turns.
+  - Children, guests, and unknown voices (and private or off-the-record turns) are still answered by the main `llm` chat model whatever its host. The optional `hosted` setting is only a *second* model beside a local `llm` for recognized adults' turns, also ones said "just for me" or "off the record" ([which words it does not get](#just-for-me-off-the-record-keep-it-at-home)).
   - A Home Assistant URL is currently required in `household.json` (use `"dry_run": true` if you are not controlling devices).
 - **Audiobooks on Sonos**: Playing audiobooks on a Sonos speaker (`Audiobookshelf` + `media` tool) does not work yet in live use.
 - **Plex music playback**: Plex music playback is not set up.
 - **Matrix end-to-end encrypted calls & chats**: Not implemented yet. Typed chat works in direct chats without encryption, and whoever runs the Matrix server can read it. Calls are joined only in unencrypted rooms with `allow_unencrypted_rooms = true`, a setting for a first test.
 - **In-place update rollbacks**: `onmysayso setup rollback` refuses to roll back a run that replaced code on an existing installation and prints how to set the desired `commit` in your site file and re-apply.
-- **The old name is still in it**: the default wake word of the computer satellite is "Librarian", from an earlier name of the project, and some settings and voices are called that too. You can set other phrases; the default will change.
+- **The old name is still in it**: a computer satellite whose config names no `phrases` still listens for "Librarian", from an earlier name of the project, and some settings and voices are called that too. The example config uses "Say So".
 - **Untested ESPHome hardware**: FutureProofHomes Satellite1, `linux-voice-assistant`, ReSpeaker XVF3800, and EchoMuse/echo-dot-assist are untested.
 
 ## What you need
 
 - **Hardware**:
   - A Debian/Ubuntu host or container for `core-py` (and optional local CPU `llama-server` or Wyoming services).
-  - A Mac (Apple silicon) or Linux machine to run `apps/local-satellite`, `apps/esphome-satellite`, and optionally `apps/mlx-stt-server` / `apps/ha-chatterbox-tts`.
+  - A Mac (Apple silicon; the default install needs macOS 14 or later) or Linux (x86_64 or 64-bit ARM) machine to run `apps/local-satellite`, `apps/esphome-satellite`, and optionally `apps/mlx-stt-server` / `apps/ha-chatterbox-tts`.
+  - **Intel Macs are not supported**: the current `cryptography` releases, which carry security fixes, do not publish for them. There `uv sync` stops with "The current Python platform is not compatible with the lockfile's supported environments". The hardware can still be a satellite if it runs Linux instead of macOS (not tried by us on Mac hardware).
   - Optionally, an ESPHome-class voice device (such as Home Assistant Voice Preview Edition) on your LAN.
 - **Accounts & services**:
   - Home Assistant URL and long-lived access token (optional: set `"dry_run": true` in `ha` to test without controlling devices).
@@ -46,7 +47,7 @@ Verified by automated tests and live household use (as of 2026-12-28):
 - **Language & speech models (hosted or local)**:
   - **Core LLM (`llm` in `household.json`)**: Any OpenAI-compatible `/v1/chat/completions` endpoint. Local/private-network URLs (or endpoints with `"private_capable": true`) handle private turns and private memories. `deploy/llama-server` can install a small local CPU model (`Qwen3.5-0.8B`) for first tries.
   - **Weather without Home Assistant**: set `"weather": {"place": {"name": "...", "latitude": ..., "longitude": ...}}` in `household.json`; only coordinates rounded to one decimal (~10 km), days and units go to Open-Meteo (never who asked or the words, and never on private turns; ordinary turns of children, guests and unknown voices may still get the weather). Weather data by [Open-Meteo.com](https://open-meteo.com/), CC BY 4.0.
-  - **Optional hosted LLM (`hosted` in `household.json`)**: A second OpenAI-compatible endpoint used only on non-private, non-guest, non-child turns.
+  - **Optional hosted LLM (`hosted` in `household.json`)**: A second OpenAI-compatible endpoint used only for recognized adults' turns. Saying "just for me" or "off the record" does not keep a turn from it; what was saved as private, "keep this at home", and a device or client set to a privacy mode do.
   - **Speech servers (for voice)**: A Wyoming STT server (e.g., `apps/mlx-stt-server` on Apple silicon or `deploy/wyoming-faster-whisper`) and a Wyoming TTS server (e.g., `apps/ha-chatterbox-tts` or `deploy/wyoming-piper`).
 
 ## Renting the models
@@ -114,7 +115,7 @@ run `sudo onmysayso-admin-apply --refresh-page` so the page sees the file.
 **Change, update, remove.** Always `sudo .venv/bin/onmysayso setup plan`, and then the command in its last line.
 
 - Settings are in `onmysayso.site.toml`; every one is described in `deploy/<component>/component.toml`.
-- Update: `git pull`, `uv sync --locked`, and put what `git rev-parse HEAD` prints into `commit` in that file.
+- Update: `git pull`, `uv sync --locked` (add `--extra wake` if a local satellite runs from this checkout), and put what `git rev-parse HEAD` prints into `commit` in that file.
 - Home Assistant: `ha_url = "http://<address>:8123"` and `ha_token_env = "HA_TOKEN"` under `[components.core.config]`, and the token in
   `secrets.env` as above. From then on it really switches things. By itself that is only one light called `light.office_lamp`: for the
   rest of the home set `"home_tool": true` under `ha` in `/etc/onmysayso/household.json`, then
@@ -138,15 +139,15 @@ This is the path by hand, with a microphone and a speaker, and without services.
 1. **Install Python dependencies** (Python 3.12 and `uv` 0.14.0):
    ```sh
    unset UV_ENV_FILE
-   uv sync --locked
+   uv sync --locked --extra wake      # `wake` is what the local satellite example's wake phrase needs
    ```
-   *How to tell it worked:* exits 0 and creates `.venv` (about 1 GB).
+   *How to tell it worked:* exits 0 and creates `.venv` (1 to 2 GB; 1.8 GB on an Apple silicon Mac).
 2. **Prepare a household config and device token** (do not commit your copy):
    ```sh
    cp docs/examples/household.example.json household.json
    python3 -c 'import hashlib, secrets; t = secrets.token_urlsafe(32); print("token:", t); print("sha256:", hashlib.sha256(t.encode()).hexdigest())'
    ```
-   Edit `household.json`: replace `token_sha256` with the printed hash, `state_dir` with a writable directory, and `llm.url` / `llm.model` with your OpenAI-compatible chat endpoint. Keep `ha.dry_run: true` if you are not connecting Home Assistant yet (and remove `ha.token_env` if you have no `HA_TOKEN`). Save the printed `<token>` for terminal 2 in step 5, and export the core's keys in terminal 1:
+   Edit `household.json`: replace `token_sha256` with the printed hash, `state_dir` with a writable directory outside this checkout (memory is kept there), and `llm.url` / `llm.model` with your OpenAI-compatible chat endpoint. If that model is on your own network, also delete `"private_capable": false`, or private turns are warned about and private memories withheld. Keep `ha.dry_run: true` if you are not connecting Home Assistant yet (and remove `ha.token_env` if you have no `HA_TOKEN`). Save the printed `<token>` for terminal 2 in step 5, and export the core's keys in terminal 1:
    ```sh
    export LLM_API_KEY="<your-llm-key>"
    export OPENCODE_GO_API_KEY="<your-key>"     # the decision model; for one at home see `decisions` in core-py/README.md
@@ -172,14 +173,14 @@ This is the path by hand, with a microphone and a speaker, and without services.
    - Download the wake-word and VAD models (~18 MB) as shown in [`apps/local-satellite/README.md`](apps/local-satellite/README.md#first-try) step 1.
    - Copy `apps/local-satellite/config.example.toml` to `~/.config/onmysayso/satellite.toml`. Set `[device]` from `uv run local-satellite devices`, `[core] device_id = "kitchen-satellite"`, and `[core] url = "ws://127.0.0.1:18765/ws"` (use an SSH tunnel or TLS if core runs on another host).
    - **Room identity warning:** `config.example.toml` defaults to `kind = "private"`, which treats **every** speaker at that microphone as `[room] account` (with that person's permissions and memory). For a **shared room**, set `kind = "shared"` and `account = "kitchen-unknown"` (it may do less than a `guest` account, the other choice for a shared room) — or add `[people]` with enrolled voices. Only set `kind = "private"` and `account = "kitchen-adult-one"` in a room only Adult One uses.
-   - **Speech server settings:** `config.example.toml` defaults `[tts]` to `ha-chatterbox-tts` (`port = 10210`, `voice = "librarian"`, `sample_rate = 24000`). If you started `deploy/wyoming-piper` in step 4, set `[tts]` `port = 10200`, `voice = "en_US-lessac-low"` (or the voice configured in its `component.toml`), and `sample_rate = 16000` (`22050` for `medium` Piper voices; `local-satellite check` prints the server's rate on a mismatch). Set `[stt]` `host` and `port` (default `10300`) to match your STT server.
+   - **Speech server settings:** `config.example.toml` defaults `[tts]` to `ha-chatterbox-tts` (`port = 10210`, `voice = "sayso"`, `sample_rate = 24000`). If you started `deploy/wyoming-piper` in step 4, set `[tts]` `port = 10200`, `voice = "en_US-lessac-low"` (or the voice configured in its `component.toml`), and `sample_rate = 16000` (`22050` for `medium` Piper voices; `local-satellite check` prints the server's rate on a mismatch). Set `[stt]` `host` and `port` (default `10300`) to match your STT server.
    - Export the device token from step 2 in terminal 2, then check and run:
    ```sh
    export ONMYSAYSO_SATELLITE_TOKEN="<token>"  # the token printed in step 2
    uv run local-satellite check
    uv run local-satellite run
    ```
-   *How to tell it worked:* `check` prints `ok` for audio devices, wake word, voice activity model, core connection, TTS, and STT understanding TTS. In `run`, grant microphone access if macOS asks, then say `"Librarian, what time is it?"`. (Live first-run on an outside machine with this exact hosted example is **not tested by us**.)
+   *How to tell it worked:* `check` prints `ok` for audio devices, wake word, voice activity model, core connection, TTS, and STT understanding TTS. In `run`, grant microphone access if macOS asks, then say `"Hey say so, what time is it?"`. (Live first-run on an outside machine with this exact hosted example is **not tested by us**.)
 6. **Optional extras** (skip for a first spoken answer):
    - Home Assistant control: set `ha.url`, `ha.token_env`, `ha.dry_run: false` and `ha.home_tool: true`. Without `home_tool` the only light it can switch is `light.office_lamp`.
    - Music via Music Assistant: set `media.music.backend` to `"music_assistant"` and your `media.speakers` entity.
@@ -199,6 +200,7 @@ The repository uses Python 3.12 (`>=3.12,<3.13`) and `uv` pinned to `0.14.0` (`s
    ```sh
    ./scripts/check
    ```
+   The gate syncs without extras, so run `uv sync --locked --extra wake` again before starting a local satellite from the same checkout.
    Use `./scripts/check --fast` to skip the `gitleaks` commit-history scan locally. (`spec/check` Dafny proofs run when `dafny` is installed.)
 3. **Check your site and components** (after creating your uncommitted config files):
    - Infrastructure health & config check: `uv run onmysayso doctor --site <site.toml>`
@@ -223,7 +225,7 @@ The repository uses Python 3.12 (`>=3.12,<3.13`) and `uv` pinned to `0.14.0` (`s
 "Keep this at home" works only with both a local decision model (`decisions.local`) and a local chat model (a private-capable `llm`), both at an address on your own network (`private_capable = true` on a company's model does not count); without them it answers that it cannot, and asks no model. Once something is kept at home, the rest of that conversation is answered at home too. It works in `core-py` only, not in the older programs below. It cannot hold back what already happened or what a device does: your `[stt]` server has heard the request before the core does (it says so when that server is known to be outside the house), a satellite's text-to-speech server speaks the reply (the core holds back only the web page's voice, and writes the answer, when its own voice server is outside the house), and a chat network keeps its own copy of a message. Planned: saying what "private" means the first time, setup telling you when "keep this at home" is not available, and standing rules for a person, a device or a subject such as health.
 
 - **What is recorded and logged**:
-  - **Raw audio recording** (`ONMYSAYSO_RAW_AUDIO_DIR` + `ONMYSAYSO_RAW_AUDIO_ACCOUNT`, or `[recording]` in satellite config) is **off by default**. When enabled, it saves WAV files and `events.jsonl` locally for 7 days. Setting the account to `*` records **everyone in the room or call, including children and guests**. **Saying "off the record" takes that request and its reply out of the recording again** (silence is written over them, once the words are known); "private" and "keep this at home" do not. It goes by the words, not by a device's `default_mode`, and does not reach clips of a child's practice session: to be sure, turn recording off first.
+  - **Raw audio recording** (`ONMYSAYSO_RAW_AUDIO_DIR` + `ONMYSAYSO_RAW_AUDIO_ACCOUNT`, or `[recording]` in satellite config) is **off by default**. When enabled, it saves WAV files and `events.jsonl` locally for 7 days. Setting the account to `*` records **everyone in the room or call, including children and guests**. **Saying "off the record" takes that request and its reply out of the recording again** (silence is written over them, once the words are known); "private" and "keep this at home" do not. A device with `"default_mode": "off_the_record"` records no sound at all, and no device records any until the core has told it how it is set. The words do not reach clips of a child's practice session: to be sure, turn recording off first.
   - **Core debug request log** (`"debug": {"save_requests": true}` in `household.json`) is **off by default**. When on, it writes exact model prompts and raw replies to `<state_dir>/request-log/requests-YYYY-MM-DD.jsonl` (mode `0600`) for `keep_days` (default 7). **"Private" turns are written too, marked as private.** Guest and off-the-record turns are excluded (unless `"save_everyone": true`, which still never saves off-the-record turns). Asking the assistant to `"forget that"` hides items from memory queries, **not** from `request-log` files.
   - **"That was wrong"** saves the last few turns, with the words of an adult or a teen, to `<state_dir>/marked-moments/` for 30 days, **also when the request log is off**. Private and off-the-record turns are left out, and a child's moment is saved without the words.
   - **Persistent memory & timers**: Non-guest, non-off-the-record turns are saved locally in `<state_dir>/memory.sqlite` (a child's only when `people.<name>.memory` is `true`; it is off by default) and timers in `<state_dir>/timers.sqlite`. Service logs are meant to record turn metadata (lengths, timings, access tier) and not spoken words, but the error text of a tool that failed is logged as it is and can hold a piece of what was said.
@@ -232,7 +234,7 @@ The repository uses Python 3.12 (`>=3.12,<3.13`) and `uv` pinned to `0.14.0` (`s
 - **Older programs are not covered here.** `apps/ptt-demo` and `apps/ha-voice-shim` have their own settings and send normal turns to hosted models by default. Do not speak real household matters to them without reading their own documentation.
 - **What goes to a hosted model. Read this one first:**
   - **The main `llm` setting is where most turns go.** If it points at a hosted service, what everyone says goes there, including children, guests, voices it does not recognize, and private or off-the-record turns. Off the record means it is not saved here; it does not keep it in the house. To keep speech in the house, point `llm` at a model on your own network.
-  - The optional `hosted` model (used when `hosted.prefer = true`) receives only a recognized adult's normal turns.
+  - The optional `hosted` model (used when `hosted.prefer = true`) receives only a recognized adult's turns. That includes ones said "just for me" or "off the record": their words, never the memories saved as private. It gets nothing kept at home, and nothing from a device or client set to a privacy mode.
   - **The decision router is on by default** (`decisions.router = "auto"`). With an OpenCode key set, a recognized adult's normal requests also go to a hosted decision model (Gemini Decision), with the names of the lights it may pick from, and, when the core checks whether they were speaking to it (`decisions.addressed`, `"log"` by default), with the start of the assistant's previous reply (up to 300 characters). "Just for me" and "off the record", when said, do not stop this, also for the later questions inside a skill; a device or client set to either mode does. A request made while something private from the household is in the conversation goes there too, to ask only whether it was meant for the assistant and which skill it is for: the words of that request, never the memories and never an earlier reply. Guest and children's requests, ones kept at home, and what follows one kept at home in the same conversation, go only to `decisions.local`, if you set one. After a request kept at home, nothing later in that conversation goes to any hosted model, for deciding or for answering. Set `decisions.router` to `"local"` to keep everything off the hosted one.
   - `questions_judge` set to `gemini-decision-2` (default `local`) also sends game text to the hosted decision model.
   - `core-py` treats `[llm]` as private-capable **only** when `llm.url` is on the house network (loopback, private IP, `.local`, single-label name) or `"private_capable": true` is set. Otherwise private memories are withheld and private turns speak a warning.

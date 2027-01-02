@@ -22,6 +22,9 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from household.brain import NO_MODEL_FOR_PRIVATE, CANNOT_KEEP_HOME, UNSURE_WAKE_QUESTION
 from household.config import LLMEndpoint, endpoint_is_private_capable
 from household.memory_view import MAX_HISTORY_TURNS
+from household.request_log import RequestLog
+from household.llm import CancelHandle
+from household.skill_router import SkillRouter, pick_listed
 from household.policy import decide_turn
 from test_gateway_ws import _text_of, _WSSession
 from test_skill_router import FakeDecisionClient, FakeLLM, _dice_registry, _make_app
@@ -99,6 +102,7 @@ class House:
                                 turn["privacy_hint"] = hint
                             await s.send(turn)
                             replies.append(_text_of(await s.until("reply.done")))
+                            self.state = next(iter(self.brain._sessions.values()))
                             n += 1
                 self.brain._log_memory.db.commit()
                 self.rows = {r[0]: r[1] for r in self.brain._log_memory.db.execute("SELECT text, visibility FROM events")}
@@ -384,3 +388,55 @@ def test_without_a_model_at_home_it_says_it_cannot_read_what_was_saved(tmp_path:
     house = House(tmp_path, hosted_chat=True, private_llm=False)
     reply = _asked_after_saving(house, ABOUT_IT)
     assert reply.startswith(NO_MODEL_FOR_PRIVATE) and "Thursday" not in _asking(house.hosted_llm, "what was the biopsy")
+
+
+# ------------------------------------------------------------------------------------------ a refusal writes nothing
+
+
+def test_a_refused_request_to_keep_at_home_is_written_nowhere(tmp_path: Path) -> None:
+    house = House(tmp_path, decisions={"addressed": "off"})
+    cfg = house.brain._cfg
+    house.brain._cfg = replace(cfg, llm=LLMEndpoint(url="https://models.example.com/v1", model="m", private_capable=True))
+    house.brain._request_log = RequestLog(tmp_path / "requests", keep_days=1)
+    replies = house.say(f"keep this at home: {SECRET}", "what is a good soup?", NEW, "what did I say about the biopsy?")
+    assert replies[0] == CANNOT_KEEP_HOME
+    asked = json.dumps(house.local.requests)  # the fake that stands in for the company's model here
+    assert "a good soup" in asked and "the biopsy?" in asked and "Thursday" not in asked
+    assert "Thursday" not in json.dumps(house.rows)
+    assert "Thursday" not in repr(house.brain._marked_moments._ring if hasattr(house.brain._marked_moments, "_ring") else vars(house.brain._marked_moments))
+    logged = "".join(p.read_text() for p in (tmp_path / "requests").rglob("*") if p.is_file())
+    assert "a good soup" in logged and "Thursday" not in logged
+
+
+@pytest.mark.parametrize("kept", [True, False])
+def test_kept_at_home_stays_when_the_same_voice_goes_on_at_another_access_level(tmp_path: Path, kept: bool) -> None:
+    house = House(tmp_path, room=True, hosted_chat=True, decisions={"addressed": "off"})
+    # The first turn is limited to a teen's rights: its history is another one than that of the turns after it.
+    house.say(f"keep this at home: {SECRET}" if kept else "roll a die", "what is a good soup?", hint="teen")
+    assert {k.level for k in house.state.histories} == {"teen", "adult"}, "positive control: two histories"
+    assert ("a good soup" in json.dumps(house.hosted_llm.requests)) is not kept
+
+
+@pytest.mark.parametrize("words", ["off-the-record, marigold", "Off - the - record: marigold", "keep-this-private, marigold"])
+def test_a_hyphen_is_heard_like_a_space(tmp_path: Path, words: str) -> None:
+    assert Privacy().phrase_mode(words) == ("private" if "private" in words else "off_the_record")
+    house = House(tmp_path)
+    house.say(words)
+    if "record" in words.lower():
+        assert "marigold" not in json.dumps(house.rows)
+
+
+@pytest.mark.parametrize("words", ["keep this, at home: marigold", "Keep that, at home, marigold"])
+def test_a_comma_does_not_hide_keep_this_at_home(words: str) -> None:
+    assert keeps_at_home(words)
+    assert not keeps_at_home("keep the dog. At home it is quiet")
+
+
+@pytest.mark.parametrize("private_in_talk", [False, True])
+def test_a_pick_from_a_fixed_list_is_not_asked_of_a_hosted_model_once_something_private_is_in_the_talk(private_in_talk: bool) -> None:
+    client = FakeDecisionClient(scores={"solo": 0.99, "none": 0.01})
+    turn = replace(decide_turn(ceiling="adult", user="Alice", mode="normal", guest_hint=False), context_private=private_in_talk)
+    assert turn.decision_model_may_hear, "its words alone may go"
+    pick_listed(SkillRouter(client), "let us play", {"solo": "one player"}, "Which?", decision=turn, cancel=CancelHandle(),
+                remaining_s=5.0)
+    assert bool(client.calls) is not private_in_talk

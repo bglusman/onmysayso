@@ -6,7 +6,7 @@ a private turn or to a child, and the dispatcher refuses it there too. No connec
 ``ToolContext.opener`` (the injectable opener ``web_search`` uses), to one fixed host.
 
 The tool keeps no per-person state: each step call carries the recipe id and the step number. The core's recipe route
-(``household/recipe_route.py``) keeps a short-lived cursor per device, account and tier so a plain "next step" knows where
+(``onmysayso_tools/recipe_steps.py``) keeps a short-lived cursor per device, account and tier so a plain "next step" knows where
 it is; when the model calls the tool itself it reads both from the conversation (a step result says "step 2 of 5").
 
 ``file``: the household's own recipes, a JSON list of ``{"name", "also": [other names], "ingredients": [...], "steps": [...]}``.

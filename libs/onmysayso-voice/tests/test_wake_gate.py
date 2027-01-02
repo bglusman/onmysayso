@@ -11,7 +11,7 @@ from onmysayso_voice.speakerid.access import Cap
 from onmysayso_voice.speakerid.picker import KnownBy
 from onmysayso_voice.speakerid.policy import Tier
 from onmysayso_voice.transport import BargeIn, Speaker, TranscriptWakeDetector, VoiceCore, WakeGate
-from onmysayso_voice.transport.fake import FakeTransport, StubBrain, StubSynthesizer, StubTranscriber
+from onmysayso_voice.transport.fake import FakeTransport, StubBrain, StubSynthesizer, StubTranscriber, run_simulated
 from onmysayso_voice.transport.wake_gate import PLAIN_STOP_PAUSE, WakeMatch, asks_stop_or_pause, is_closer
 
 ADULT = Speaker("acct-adult", Tier.ADULT)
@@ -26,12 +26,35 @@ def pcm(ms: int, amp: int) -> bytes:
 
 
 def run(coro):
-    return asyncio.run(asyncio.wait_for(coro, 20))
+    return run_simulated(asyncio.wait_for(coro, 20))  # the pauses below are made-up time: all work is done first
 
 
 async def speak(t: FakeTransport, who: Speaker, ms: int = 600) -> None:
     t.feed(who.identity, pcm(300, 20) + pcm(ms, 8000) + pcm(900, 20))
     await asyncio.sleep(0.15)  # the turn is transcribed, answered and played
+
+
+async def all_joined(core: VoiceCore, speakers: int) -> None:
+    while len(core._speakers) < speakers:  # noqa: ASYNC110 - run() bounds the wait
+        await asyncio.sleep(0.01)
+
+
+async def speak_to_end(core: VoiceCore, t: FakeTransport, who: Speaker, ms: int = 600) -> None:
+    """``speak``, and on a slow or stalled loop go on waiting until the turn has ended."""
+    ended: list[str] = []
+    told = core._on_event
+
+    def on_event(event: str, detail: str) -> None:
+        if event == "turn" and detail != "start":
+            ended.append(detail)
+        if told is not None:
+            told(event, detail)
+
+    core._on_event = on_event
+    await speak(t, who, ms)
+    while not ended:  # noqa: ASYNC110 - run() bounds the wait
+        await asyncio.sleep(0.01)
+    core._on_event = told
 
 
 async def drive(core, t, script):
@@ -1017,13 +1040,13 @@ def test_stop_uses_picked_speakers_flags_not_room_account(flags, picked, forward
         t.add_speaker(ADULT)
         t.add_speaker(TEEN)
         t.add_speaker(GUEST)
-        await asyncio.sleep(0.05)  # register all room speakers
+        await all_joined(core, 3)
         gate.open_window(ADULT.identity, 30.0)
-        core._rest[ADULT.identity] = ("rest of long reply", float("inf"), False, Cap.NONE)
+        core._rest[ADULT.identity] = ("rest of long reply", float("inf"), False, Cap.NONE, True, False)
         if picked.identity != ADULT.identity:
             gate.open_window(picked.identity, 30.0)
-            core._rest[picked.identity] = ("picked rest", float("inf"), False, Cap.NONE)
-        await speak(t, ADULT)
+            core._rest[picked.identity] = ("picked rest", float("inf"), False, Cap.NONE, True, False)
+        await speak_to_end(core, t, ADULT)
         assert picker.calls == 1
         if forwards:
             assert brain.calls == [(picked.identity, "stop")]
@@ -1064,10 +1087,10 @@ def test_stop_drops_unrecognised_voice_when_picker_drops(flags):
         t.add_speaker(ADULT)
         t.add_speaker(TEEN)
         t.add_speaker(GUEST)
-        await asyncio.sleep(0.05)
+        await all_joined(core, 3)
         gate.open_window(ADULT.identity, 30.0)
-        core._rest[ADULT.identity] = ("rest of long reply", float("inf"), False, Cap.NONE)
-        await speak(t, ADULT)
+        core._rest[ADULT.identity] = ("rest of long reply", float("inf"), False, Cap.NONE, True, False)
+        await speak_to_end(core, t, ADULT)
         assert picker.calls == 1
         assert brain.calls == []
         assert tts.said == []
@@ -1075,7 +1098,7 @@ def test_stop_drops_unrecognised_voice_when_picker_drops(flags):
         assert ADULT.identity not in core._rest
         assert ("turn", "no_wake") in events
         # A subsequent "go on" must not speak the dropped held rest.
-        await speak(t, ADULT)
+        await speak_to_end(core, t, ADULT)
         assert "rest of long reply" not in tts.said
 
     run(drive(core, t, script))
@@ -1227,10 +1250,10 @@ def test_stop_forwards_known_by_and_picker_ceiling_when_early_pick_passes(
         t.add_speaker(ADULT)
         t.add_speaker(TEEN)
         t.add_speaker(GUEST)
-        await asyncio.sleep(0.05)
+        await all_joined(core, 3)
         gate.open_window(ADULT.identity, 30.0)
-        core._rest[ADULT.identity] = ("room held rest", float("inf"), False, Cap.NONE)
-        await speak(t, ADULT)
+        core._rest[ADULT.identity] = ("room held rest", float("inf"), False, Cap.NONE, True, False)
+        await speak_to_end(core, t, ADULT)
         assert picker.calls == 1
         assert picker.saw_defer == [True]
         assert picker.commits == 1 and picker.discards == 0
@@ -1264,10 +1287,10 @@ def test_unsure_stop_for_unflagged_room_speaker_closes_window_and_reports_still_
         t.add_speaker(ADULT)
         t.add_speaker(TEEN)
         t.add_speaker(GUEST)
-        await asyncio.sleep(0.05)
+        await all_joined(core, 3)
         gate.open_window(ADULT.identity, 30.0)
-        core._rest[ADULT.identity] = ("room held rest", float("inf"), False, Cap.NONE)
-        await speak(t, ADULT)
+        core._rest[ADULT.identity] = ("room held rest", float("inf"), False, Cap.NONE, True, False)
+        await speak_to_end(core, t, ADULT)
         assert picker.calls == 1
         assert picker.saw_defer == [True]
         assert picker.commits == 0 and picker.discards == 1
@@ -1311,9 +1334,9 @@ def test_short_stop_with_real_voice_picker_counts_as_single_program_owner_only()
         t_one.add_speaker(ADULT)
         t_one.add_speaker(TEEN)
         t_one.add_speaker(GUEST)
-        await asyncio.sleep(0.05)
+        await all_joined(core_one, 3)
         gate_one.open_window(GUEST.identity, 30.0)
-        await speak(t_one, GUEST, ms=500)
+        await speak_to_end(core_one, t_one, GUEST, ms=500)
         assert brain_one.calls == [(TEEN.identity, "stop")]
         assert brain_one.seen[0][1] == "unknown"
         assert brain_one.seen[0][2].how == "none" and brain_one.seen[0][2].why == "too_short"
@@ -1333,10 +1356,10 @@ def test_short_stop_with_real_voice_picker_counts_as_single_program_owner_only()
         t_two.add_speaker(ADULT)
         t_two.add_speaker(TEEN)
         t_two.add_speaker(GUEST)
-        await asyncio.sleep(0.05)
+        await all_joined(core_two, 3)
         gate_two.open_window(GUEST.identity, 30.0)
-        core_two._rest[GUEST.identity] = ("guest rest", float("inf"), False, Cap.NONE)
-        await speak(t_two, GUEST, ms=500)
+        core_two._rest[GUEST.identity] = ("guest rest", float("inf"), False, Cap.NONE, True, False)
+        await speak_to_end(core_two, t_two, GUEST, ms=500)
         assert brain_two.calls == []
         assert tts_two.said == ["I stopped listening, but programs are still running."]
         assert not gate_two.window_open(GUEST.identity)
@@ -1509,10 +1532,10 @@ def test_picker_without_known_by_fails_closed_on_stop(flags, picked):
         t.add_speaker(ADULT)
         t.add_speaker(TEEN)
         t.add_speaker(GUEST)
-        await asyncio.sleep(0.05)
+        await all_joined(core, 3)
         gate.open_window(ADULT.identity, 30.0)
-        core._rest[ADULT.identity] = ("room held rest", float("inf"), False, Cap.NONE)
-        await speak(t, ADULT)
+        core._rest[ADULT.identity] = ("room held rest", float("inf"), False, Cap.NONE, True, False)
+        await speak_to_end(core, t, ADULT)
         assert brain.calls == []
         assert tts.said == ["I stopped listening, but a program is still running."]
         assert not gate.window_open(ADULT.identity)
@@ -1534,10 +1557,10 @@ def test_unsure_pick_for_unflagged_speaker_while_room_flagged_reports_still_runn
         t.add_speaker(ADULT)
         t.add_speaker(TEEN)
         t.add_speaker(GUEST)
-        await asyncio.sleep(0.05)
+        await all_joined(core, 3)
         gate.open_window(ADULT.identity, 30.0)
-        core._rest[ADULT.identity] = ("room held rest", float("inf"), False, Cap.NONE)
-        await speak(t, ADULT)
+        core._rest[ADULT.identity] = ("room held rest", float("inf"), False, Cap.NONE, True, False)
+        await speak_to_end(core, t, ADULT)
         assert picker.saw_defer == [True]
         assert picker.commits == 0 and picker.discards == 1
         assert brain.calls == []
@@ -1595,10 +1618,10 @@ def test_drop_on_stop_or_normal_turn_does_not_hand_over_or_steal_bare_wake(utter
         t.add_speaker(ADULT)
         t.add_speaker(TEEN)
         t.add_speaker(GUEST)
-        await asyncio.sleep(0.05)
+        await all_joined(core, 3)
         gate.open_window(ADULT.identity, 30.0, woke=True)
-        core._rest[ADULT.identity] = ("held rest", float("inf"), False, Cap.NONE)
-        await speak(t, ADULT)
+        core._rest[ADULT.identity] = ("held rest", float("inf"), False, Cap.NONE, True, False)
+        await speak_to_end(core, t, ADULT)
         assert picker.calls == 1
         assert picker.saw_defer == [expect_defer]
         assert picker.commits == 0 and picker.discards == (1 if expect_defer else 0)
@@ -1770,10 +1793,10 @@ def test_short_stop_while_playing_still_ends_single_running_program(here, known_
     async def script():
         for s in (ADULT, TEEN, GUEST):
             t.add_speaker(s)
-        await asyncio.sleep(0.05)
+        await all_joined(core, 3)
         gate.open_window(ADULT.identity, 30.0)
-        core._rest[ADULT.identity] = ("held rest", float("inf"), False, Cap.NONE)
-        await speak(t, ADULT)
+        core._rest[ADULT.identity] = ("held rest", float("inf"), False, Cap.NONE, True, False)
+        await speak_to_end(core, t, ADULT)
         assert brain.calls == [(ADULT.identity, "stop")]
         assert brain.seen[0][1] == "unknown"
         assert picker.discards == 1 and picker.commits == 0
@@ -1796,10 +1819,10 @@ def test_short_stop_while_playing_with_two_programs_does_not_guess():
     async def script():
         for s in (ADULT, TEEN, GUEST):
             t.add_speaker(s)
-        await asyncio.sleep(0.05)
+        await all_joined(core, 3)
         gate.open_window(ADULT.identity, 30.0)
-        core._rest[ADULT.identity] = ("held rest", float("inf"), False, Cap.NONE)
-        await speak(t, ADULT)
+        core._rest[ADULT.identity] = ("held rest", float("inf"), False, Cap.NONE, True, False)
+        await speak_to_end(core, t, ADULT)
         assert brain.calls == []
         assert ADULT.identity not in core._rest
         assert not gate.window_open(ADULT.identity)

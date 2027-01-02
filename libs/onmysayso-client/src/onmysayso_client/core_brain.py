@@ -258,10 +258,12 @@ class _CoreClient:
         self._reports: set[asyncio.Task[None]] = set()
         self._seen_notify: list[str] = []  # recent notify ids: a repeated delivery is spoken once
         self.core_saves_requests = False  # the core keeps a debug log of what is said
+        self.keeps_no_sound = False  # the core's setting for this device is off the record: none of its sound is recorded
         self.knows_voice_sessions = False  # the core knows a turn that is only taken for the person recognized a moment ago
         self.knows_smoke_check = False  # the core honours hello.smoke and keeps household timers off this connection
         self.announce_ha_only = False  # the core announces timers only through Home Assistant (no websocket notify)
         self.voice_newcomers_can_manage = False  # household setting: voice-introduced people may introduce/change/forget others
+        self.voice_newcomer_most: str | None = None  # household setting: the most they count as; None: the core does not say
         self.router_features: tuple[str, ...] = ()
         self.web_voice: str | None = None  # on smoke checks: on, text_only, off or down; None when the core does not say
         self.on_connected: Callable[[], None] | None = None
@@ -305,7 +307,11 @@ class _CoreClient:
             except asyncio.QueueEmpty:
                 break
 
-    async def _connect_and_identify(self, check: TurnCheck | None = None) -> None:
+    async def read_mode(self) -> None:
+        """Hello and nothing else, to hear how this device is set (``keeps_no_sound``)."""
+        await self._connect_and_identify(identify=False)
+
+    async def _connect_and_identify(self, check: TurnCheck | None = None, *, identify: bool = True) -> None:
         await self.close()
         self._identified = False
         self._sent_introduced_role = None
@@ -380,9 +386,16 @@ class _CoreClient:
                             "a problem heard here cannot be replayed (%s and %s=%s turn it on)", DIR_ENV, ACCOUNT_ENV, EVERYONE)
             self.core_saves_requests = saves
             self.knows_voice_sessions = "voice_session" in features
+            self.keeps_no_sound = data.get("mode") == "off_the_record"
             self.knows_smoke_check = "smoke_check" in features
             self.announce_ha_only = "announce_ha_only" in features
-            self.voice_newcomers_can_manage = "voice_newcomers_can_manage" in features
+            # One feature says both. A core that does not name the kind lets nobody introduced by voice manage others.
+            self.voice_newcomer_most, self.voice_newcomers_can_manage = None, False
+            for kind in ("child", "teen", "adult"):  # most protective first
+                manages = f"voice_newcomers_{kind}_manage" in features
+                if manages or f"voice_newcomers_{kind}" in features:
+                    self.voice_newcomer_most, self.voice_newcomers_can_manage = kind, manages
+                    break
             self.router_features = tuple(
                 f for f in features
                 if f in ("router_hosted", "router_local", "router_timers", "router_off", "router_none")
@@ -406,6 +419,9 @@ class _CoreClient:
             await ws.close()
             raise
 
+        if not identify:
+            await ws.close()
+            return
         self._ws = ws
         self._reader_task = asyncio.create_task(self._reader(ws))
         role = self._role_for() if self._role_for is not None else None
@@ -783,7 +799,7 @@ class _CoreClient:
     async def turn(self, text: str, check: TurnCheck | None, *, game_timeout: bool = False,
                    listening_mode: str | None = None, reply_max_words: int | None = None,
                    turn_source: str | None = None, spoken_question: str | None = None,
-                   known_by: KnownBy | None = None,
+                   known_by: KnownBy | None = None, others_listening: bool = False, company: str | None = None,
                    limit: str | None = "keep", on_delta: Callable[[str], None] | None = None,
                    on_interim: Callable[[str], None] | None = None, voice_permit: VoicePermit | None = None) -> str:
         """``limit`` lowers the speaker's ceiling in the core (None: no limit); "keep" repeats the last spoken turn's."""
@@ -844,7 +860,9 @@ class _CoreClient:
             speaker_block = m.TurnSpeaker(account=self._account, check=m.InlineSpeakerCheck(
                 score=check.score, mixed=bool(check.mixed)) if check is not None else None,
                 voice=m.SpeakerVoice(how=known_by.how, why=known_by.why or None, nearest=known_by.nearest or None,
-                                     saved=known_by.saved, alike=known_by.alike) if known_by is not None else None)
+                                     saved=known_by.saved, alike=known_by.alike) if known_by is not None else None,
+                others_listening=True if others_listening else None,
+                company=company if others_listening else None)
             playing = bool(self._is_playing()) if self._is_playing is not None else None
             start_frame = m.TurnStart(turn_id=turn_id, input="game_timeout" if game_timeout else "text",
                                       text=None if game_timeout else text, speaker=speaker_block,
@@ -1046,6 +1064,8 @@ class CoreBrain:
 
     accepts_check = True
     accepts_voice_context = True  # reply() takes ``listening_mode`` and ``reply_max_words``
+    accepts_others_listening = True  # reply() takes ``others_listening``: somebody else in the call hears the reply, too
+    accepts_company = True  # reply() takes ``company``: which listeners those are
     accepts_known_by = True  # reply() takes ``known_by``: how a shared microphone knows whose turn this is
     accepts_turn_source = True  # reply() takes ``turn_source``: "wake" or "followup"
     accepts_spoken_question = True  # reply() takes ``spoken_question``: last question spoken to the end on a follow-up
@@ -1098,10 +1118,14 @@ class CoreBrain:
         self._owns_session = session is None
         self._clients: dict[str, _CoreClient] = {}
         self._last_turns: dict[str, tuple[str, str]] = {}
+        self._off_record_device: bool | None = None  # by what the core said when a connection was last made; None: never yet
         self.knows_voice_sessions = False  # by what the core said when a connection was last made
         self.knows_smoke_check = False  # by what the core said when a connection was last made
         self.announce_ha_only = False  # by what the core said when a connection was last made
         self.voice_newcomers_can_manage = False  # by what the core said when a connection was last made
+        # by what the core said when a connection was last made; until one was, nobody introduced by voice counts as more than a child
+        self.voice_newcomer_most: str | None = "child"
+        self._limit_heard = False
         self.router_features: tuple[str, ...] = ()
         self.web_voice: str | None = None  # on smoke checks: on, text_only, off or down; None when the core does not say
         self.last_protocol_error: str | None = None
@@ -1277,9 +1301,12 @@ class CoreBrain:
 
             def connected(client: _CoreClient = client) -> None:
                 self.knows_voice_sessions = client.knows_voice_sessions
+                self._off_record_device = client.keeps_no_sound
                 self.knows_smoke_check = client.knows_smoke_check
                 self.announce_ha_only = client.announce_ha_only
                 self.voice_newcomers_can_manage = client.voice_newcomers_can_manage
+                self.voice_newcomer_most = client.voice_newcomer_most
+                self._limit_heard = True
                 self.router_features = client.router_features
                 self.web_voice = client.web_voice
                 self.core_version = client.core_version
@@ -1291,6 +1318,27 @@ class CoreBrain:
         client.notify_sink = self._notify_sink
         client.household_notify_sink = self._household_notify_sink
         return client
+
+    @property
+    def keeps_no_sound(self) -> bool:
+        """Whether none of this device's sound may be recorded: it is set off the record, or the core has not yet said."""
+        return self._off_record_device is not False
+
+    async def learn_device_mode(self) -> None:
+        """Ask the core how this device is set, before anybody speaks, and again until it answers. The look is a smoke check, so
+        that no timer or announcement is delivered to it."""
+        wait = 1.0
+        while self._off_record_device is None:
+            probe = _CoreClient(self._cfg, self._token, self._room, "", self._get_session, self._records_all, smoke=True,
+                                version=self._version, satellite_kind=self._satellite_kind)
+            try:
+                await probe.read_mode()
+            except Exception as e:  # noqa: BLE001 - the core is away: nothing is recorded until it has answered
+                log.warning("how this device is set is not known, so no sound is recorded yet: %s", type(e).__name__)
+                await asyncio.sleep(wait)
+                wait = min(wait * 2, 30.0)
+            else:
+                self._off_record_device = probe.keeps_no_sound
 
     def set_introduced_role_source(self, source: Callable[[str], str | None] | None) -> None:
         """Where to look up the saved role of a voice-introduced account for ``speaker.identify``."""
@@ -1362,6 +1410,8 @@ class CoreBrain:
         reply_max_words: int | None = None,
         turn_source: str | None = None, spoken_question: str | None = None,
         known_by: KnownBy | None = None,
+        others_listening: bool = False,
+        company: str | None = None,
         on_delta: Callable[[str], None] | None = None,
         on_interim: Callable[[str], None] | None = None,
         voice_permit: VoicePermit | None = None,
@@ -1380,8 +1430,8 @@ class CoreBrain:
         try:
             out = await client.turn(text, check, listening_mode=listening_mode, reply_max_words=reply_max_words,
                                     turn_source=turn_source, spoken_question=spoken_question, known_by=known_by,
-                                    limit=_limit_for(access), on_delta=on_delta, on_interim=on_interim,
-                                    voice_permit=voice_permit)
+                                    others_listening=others_listening, company=company, limit=_limit_for(access),
+                                    on_delta=on_delta, on_interim=on_interim, voice_permit=voice_permit)
         except CoreProtocolError as exc:
             self.last_protocol_error = str(exc)
             log.error("core protocol error at %s: %s", self._cfg.url, exc)
@@ -1423,6 +1473,12 @@ class CoreBrain:
             await client.close()
             return "core_down"
         return None
+
+    async def learn_newcomer_limit(self, identity: str) -> None:
+        """Connect as ``identity`` unless the core has said already what newcomers count as, for a transport that does not
+        connect at startup. When it cannot be reached they stay children, and the next turn asks again."""
+        if not self._limit_heard:
+            await self.ensure_connected(identity)
 
     async def check_voice_name(self, name: str) -> str | None:
         """Ask the core whether a fresh voice-introduced account for ``name`` would be accepted."""

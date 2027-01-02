@@ -87,6 +87,7 @@ module PolicyVectors {
       J.Field("guest", J.Bool(P.GuestTurn(d))),
       J.Field("hosted_allowed", J.Bool(P.HostedAllowed(d))),
       J.Field("may_use_hosted", J.Bool(P.MayUseHosted(d, prefer))),
+      J.Field("may_use_hosted_if_set", J.Bool(P.MayUseHostedIfSet(d, prefer))),
       J.Field("logs_text", J.Bool(P.LogsText(d))),
       J.Field("own_private_reader", J.Bool(P.OwnPrivateReader(d))),
       J.Field("offered_tools", StrArr(P.Offered(d))),

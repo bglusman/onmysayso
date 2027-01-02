@@ -47,5 +47,13 @@ jobs:
         env:
           PART: ${{ inputs.part }}
         run: |
-          ./scripts/check --part "pytest:$PART" --counts-out "$RUNNER_TEMP/counts.json"
+          ./scripts/check --part "pytest:$PART" --counts-out "$RUNNER_TEMP/counts.json" --durations-out "$RUNNER_TEMP/durations.json"
           printf 'counts=%s\n' "$(cat "$RUNNER_TEMP/counts.json")" >> "$GITHUB_OUTPUT"
+          printf 'name=pytest-durations-%s\n' "${PART/\//-of-}" >> "$GITHUB_OUTPUT"
+      # Seconds per test file, for `python3 -m checks.pytest_parts timings-from-ci` to refresh checks/pytest_timings.json.
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ steps.run.outputs.name }}
+          path: ${{ runner.temp }}/durations.json
+          overwrite: true
+          retention-days: 14

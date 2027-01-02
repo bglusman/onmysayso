@@ -132,18 +132,24 @@ ABOUTS: tuple[About, ...] = (
     About("lists", "Shopping and to-do lists", "Adds to the lists you keep in Home Assistant, reads them out and ticks things off.",
           ("add milk to the shopping list", "what is on the shopping list?"), "", Proof.TESTED, route="lists",
           note="Needs the to-do lists of Home Assistant. Guests may not use them."),
+    About("calendar", "Calendar", "Reads what is on the calendars you keep in Home Assistant: today, tomorrow or this week.",
+          ("what's on today?", "do we have anything on this week?"), "", Proof.TESTED, route="calendar",
+          note="Off until you list calendars under skills.calendar. It only reads. A person's calendar is read to that person."),
     About("alarms", "Alarms", "Wakes you at a set time, once or on the days you say.",
           ("wake me at half past six", "what alarms do I have?"), "", Proof.TESTED, route="alarms"),
     About("reminders", "Reminders", "Reminds you, or somebody else at home, of something at a set time.",
           ("remind me to call the dentist at ten",), "", Proof.TESTED, route="reminders"),
+    About("announce", "Announcements", "Says your message out loud at home: to everybody, to one room, or to one person.",
+          ("tell everybody dinner is ready", "tell the kitchen the parcel is here"), "", Proof.TESTED, route="announce",
+          note="Guests and unrecognized voices reach only their own room. Not on private turns. Off when announce.mode is ha_only."),
     About("listening", "How it listens", "Changes, for one conversation, whether it needs its name first.",
           ("you don't need to wait for your name", "only answer when I say your name"), "", Proof.TESTED, ("set_listening_mode",)),
 )
 
 # Agreed next steps, listed so that a household can see what is missing.
 PLANNED: tuple[About, ...] = (
-    About("calendar", "Calendar", "Reads your day, and asks before it adds anything.",
-          ("what is on tomorrow?",), "", Proof.PLANNED),
+    About("calendar_changes", "Adding to a calendar", "Adds an event, and asks before it does.",
+          ("put the dentist on the calendar on Friday",), "", Proof.PLANNED),
     About("news", "News, radio and podcasts", "Plays or reads from the sources you choose.",
           ("play the morning news",), "", Proof.PLANNED),
     About("reading", "Your own ebooks", "Reads a book aloud from the page you were on.",

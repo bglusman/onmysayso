@@ -737,6 +737,8 @@ def _dispatch_chosen(
             turn_log.must_hear = True
         if result.private:
             _mark_private_reply(turn_log, ctx)
+        if result.outside:
+            turn_log.outside_reply = result.outside
         if cancel.is_set() or not still_valid():
             if chosen.tool is not None and isinstance(result.value, (Outcome, Looked)):
                 turn_log.facts.add(target_name, call_args, result.value)
@@ -816,6 +818,8 @@ def _execute_form_skill(
         if isinstance(own := skill_extra.get(chosen.name), Mapping):
             extra.update(own)
     extra["just_about"] = just_about
+    if allow_decision:
+        extra["picked"] = True  # not the code step: something chose this skill for the turn
     skill_settings = getattr(ctx.assistant, "skill_settings", None)
     if isinstance(skill_settings, Mapping) and chosen.name in skill_settings:
         extra["skill_settings"] = skill_settings[chosen.name]
@@ -1207,7 +1211,7 @@ def _run_skill_body(
         chosen, args, command=command, registry=registry, ctx=ctx, decision=decision, still_valid=still_valid,
         cancel=cancel, on_tool=on_tool, turn_log=turn_log, on_result=on_result,
     )
-    if cancel.is_set() or not still_valid():
+    if cancel.is_set() or not still_valid() or _handed_back(chosen, result, ctx):
         return None
     if dispatched is not None and result.status is SkillStatus.OK:
         dispatched.append((args, None if _only_asks(result) else result))
@@ -1445,7 +1449,14 @@ def run_routed_skill(
         chosen = picked_route
         active_group = next((g for g in groups if chosen in g.skills), None)
     if chosen is None and active_group is None:
-        return None
+        late = [s for s in permitted if s.form is not None and s.form.reads_unpicked]
+        if not router_can_run or not late:  # where the model may not run, the code step above has had its turn
+            return None
+        return _run_form_code_step(
+            command, registry=registry, permitted=late, form_store=form_store, form_handons=form_handons, form_key=form_key,
+            room=room, ctx=ctx, decision=decision, still_valid=still_valid, cancel=cancel, on_tool=on_tool, turn_log=turn_log,
+            on_result=on_result, record_handon=False, just_about=just_about, remaining_s=pick_remaining_s,
+        )
     announce_kind = False
     private_offer = False
     runner_up_rest: tuple[StoredOffer, ...] = ()
@@ -1567,7 +1578,7 @@ def run_routed_skill(
             chosen, args, command=command, registry=registry, ctx=ctx, decision=decision, still_valid=still_valid,
             cancel=cancel, on_tool=on_tool, turn_log=turn_log, on_result=on_result,
         )
-        if cancel.is_set() or not still_valid():
+        if cancel.is_set() or not still_valid() or _handed_back(chosen, result, ctx):
             return None
         if result.status is SkillStatus.OK:
             dispatched.append((args, None if _only_asks(result) else result))
@@ -1593,3 +1604,12 @@ def run_routed_skill(
         else:
             offer_store.clear(offer_key)
     return spoken
+
+
+def pick_listed(router: SkillRouter, command: str, options: Mapping[str, str], instructions: str, *,
+                decision: TurnDecision, cancel: CancelHandle, remaining_s: float | None) -> str | None:
+    """One key of a fixed list, picked by the decision model under this turn's gate; ``None`` to go on without it."""
+    if not decision.decision_model_may_hear and router.local_client is None:  # and a "pick" is kept from the hosted one by choose_option
+        return None
+    return router.choose_option(command, options, instructions=instructions, decision=decision, cancel=cancel,
+                                remaining_s=remaining_s, stage="pick")

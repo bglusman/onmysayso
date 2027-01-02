@@ -1080,6 +1080,8 @@ def test_a_midnight_alarm_is_called_that_when_it_rings_and_when_it_was_missed(tm
     ("wake me in ten ten minutes", "Wed 10 14:10"), ("wake me at ten ten thirty", "Thu 11 10:30"), ("wake me every every weekday at seven", "Thu 11 07:00 weekdays"),
     ("remind me at at 5 pm to to call mum", "Wed 10 17:00 call mum"), ("remind re- remind me at five five pm to call mum", "Wed 10 17:00 call mum"), ("remind me at 5 pm to say bye bye", "Wed 10 17:00 say bye bye"),
     ("remind me to say bye bye at at five five pm", "Wed 10 17:00 say bye bye"), ("remind me to buy two two euro stamps at 5 pm", "Wed 10 17:00 buy two two euro stamps"), ("remind me at 5 pm to log in in the kitchen", "Wed 10 17:00 log in in the kitchen"),
+    ("remind me at 5 pm to put the heating on", "Wed 10 17:00 put the heating on"), ("remind me to turn the porch light on at 5 pm", "Wed 10 17:00 turn the porch light on"),
+    ("remind me at 5 pm to hand the form in", "Wed 10 17:00 hand the form in"),
     ("remind me at 5 pm to re-read the letter", "Wed 10 17:00 re-read the letter"), ("remind me m-me tomorrow at t-ten to six pm to leave", "Thu 11 17:50 leave"),
 ])
 def test_what_is_said_twice_is_one_word(tmp_path: Path, said: str, row: str) -> None:

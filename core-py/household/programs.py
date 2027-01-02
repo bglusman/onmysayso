@@ -70,7 +70,7 @@ def require_programs_runtime() -> None:
 REPLY_S = 2.0  # what a program leaves of the turn for the reply
 TOLD_MAX_CHARS = 400  # of what a program printed, said without being asked for
 STARTED = "Okay, I've started that. Say stop to end it."
-_STARTED_TOO = "the rest has started, and you can say stop to end it"  # the same beside a failure
+STARTED_TOO = "the rest has started, and you can say stop to end it"  # the same beside a failure
 _STARTED_RESULT = ("started: the program goes on by itself after this reply. The user has been told that it started and how to stop it. "
                    "It is not finished, so do not say that it is, and do not start it again.")
 REFUSED_LATER_LOCKS = Failed("refused: a program may not touch locks or covers after the turn that asked for it",
@@ -581,7 +581,7 @@ class TurnPrograms:
                 self._cancel.remove_listener(job.cancel)
         self.made.extend(made)
         if job.later is not None:
-            return Changed(_STARTED_RESULT, _STARTED_TOO)
+            return Changed(_STARTED_RESULT, STARTED_TOO)
         if job.refused is not None:
             return job.refused
         return self._told(job.result, limits, made) if job.result is not None else STEP_FAILED
@@ -602,7 +602,7 @@ class TurnPrograms:
     def turn_over(self, *, reply: str, failed: bool, ended: str = "") -> None:
         """The turn ended, and what it started no longer ends with it. A program that the person was not told of in ``reply`` is
         ended when the turn ``failed``. ``ended``: why the turn was ended on purpose, which ends its programs too."""
-        told = any(text.lower() in reply.lower() for text in (STARTED, _STARTED_TOO))
+        told = any(text.lower() in reply.lower() for text in (STARTED, STARTED_TOO))
         for job in self.started:
             if self._cancel is not None:
                 self._cancel.remove_listener(job.cancel)

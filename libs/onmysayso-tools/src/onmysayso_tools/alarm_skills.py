@@ -4,7 +4,7 @@ from __future__ import annotations
 import datetime as dt
 import re
 import time
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, replace
 from typing import Any
 
@@ -17,7 +17,7 @@ from onmysayso_tools.form import (
     FormStore, FormTurnCall, FormTurnOutcome, HandOn, MultiChoiceClient, OpenForm,
 )
 from onmysayso_tools.skill_spec import Asker, PolicyLimit, Skill, SkillLlm, SkillResult, SkillStatus, speak_tool_result
-from onmysayso_tools.spoken_words import TAKEN_BACK_RE
+from onmysayso_tools.spoken_words import ASKED_AFTER_RE, HELD_BACK_RE, TAKEN_BACK_RE, WAIT_ONLY_RE, set_aside_waits
 from onmysayso_voice.speakerid.access import Cap
 
 REMIND_OTHERS_DECISION, ALARM_STOP_DECISION, DEFAULT_SNOOZE_MIN = "remind_others", "alarm_stop", 9
@@ -137,12 +137,16 @@ def _words(s: str) -> list[str]:
     return re.findall(r"[a-z0-9']+", s.lower())
 
 
+# Left at the end of a task once its time is taken out. Not "on" or "in": "put the heating on", "hand the form in".
+_DANGLING = r"\s+(?:at|for|by|of|to|about|that|every|each|this|next|from)$"
+
+
 def _clean_task(raw: str) -> tuple[str, str]:
     """Return ``(connector, label)`` preserving word order; ``connector`` is ``not to``, ``to``, or ````."""
-    s = re.sub(r"\s+(?:at|on|in|for|by|of|to|about|that|every|each|this|next|from)$", "", " ".join(raw.split()).strip(" ,.;:"), flags=re.I).strip(" ,.;:")
+    s = re.sub(_DANGLING, "", " ".join(raw.split()).strip(" ,.;:"), flags=re.I).strip(" ,.;:")
     conn, body = (("not to" if m.group(1).lower().startswith("not") else ("to" if m.group(1).lower() == "to" else "")), m.group(2).strip(" ,.;:")) if (m := re.match(r"^(not\s+to|to|about|that|of|for|on)\s+(.+)$", s, re.I)) else ("", s)
     body = re.sub(r"^(?:at|on|in|for|by|of|to|about|that)\s+", "", body, flags=re.I).strip(" ,.;:")
-    return conn, re.sub(r"\s+(?:at|on|in|for|by|of|to|about|that|every|each|this|next|from)$", "", body, flags=re.I).strip(" ,.;:")
+    return conn, re.sub(_DANGLING, "", body, flags=re.I).strip(" ,.;:")
 
 
 _LABEL_LEAD = re.compile(r"^(?:and\s+(?:name|call|title)\s+it|named|called|titled|notification)\s+", re.I)
@@ -177,6 +181,14 @@ def _hm_from_reply(h: int, m: int, rep: str) -> tuple[int, int]:
 def _ask(q: str, form_name: str, field: str, values: dict[str, Any], store: FormStore, key: FormKey) -> FormTurnOutcome:
     store.put(key, f := OpenForm(form_name=form_name, values=values, asked_field=field))
     return Ask(question=q, form=f)
+
+
+def _asked_to_wait(kind: str, call: FormTurnCall) -> FormTurnOutcome | None:
+    """ "Hold on" to our question: it stays open, its time starts again, and nothing is done."""
+    open_f = call.store.peek(call.ctx.key)
+    if open_f is None or open_f.form_name != kind or not WAIT_ONLY_RE.match(call.text):
+        return None
+    return Ask(question="Okay.", form=call.store.put(call.ctx.key, open_f))
 
 
 def _day_values(pw: ParsedWhen) -> dict[str, Any]:
@@ -541,13 +553,13 @@ def _ask_day(kind: str, pw: ParsedWhen, call: FormTurnCall, extra: dict[str, Any
     return _ask("What day is that?", kind, "day", {**extra, **clock}, call.store, call.ctx.key)
 
 
-def _ask_when(call: FormTurnCall, rest: str, extra: dict[str, Any]) -> FormTurnOutcome:
+def _ask_when(call: FormTurnCall, rest: str, extra: dict[str, Any], put_back: Callable[[str], str]) -> FormTurnOutcome:
     """What it is for is clear, and when is not. If neither is, somebody else has to understand the sentence."""
     m = re.search(r"\b(?P<c>not\s+to|to)\s+(?P<what>[a-z].*)$", rest, re.I)
     conn, label = _clean_task(m.group(0)) if m else ("", "")
     if not label or _TIME_LEFT_RE.search(label) or _CUT_END_RE.search(label):
         return HandOn("unaccounted_words")
-    return _ask("I'm not sure when. Please say just the day and the time.", "reminders", "time", {**extra, "label": label, "conn": conn}, call.store, call.ctx.key)
+    return _ask("I'm not sure when. Please say just the day and the time.", "reminders", "time", {**extra, "label": put_back(label), "conn": conn}, call.store, call.ctx.key)
 
 
 def _alarm_on_some_day(pw: ParsedWhen) -> bool:
@@ -611,6 +623,8 @@ def _alarm_turn(call: FormTurnCall) -> FormTurnOutcome | None:
     text, is_q = _prep(call.text)
     if not text or _SECURITY_RE.search(text) or (_TIMER_RE.search(text) and not _ALARM_RE.search(text)):
         return None if call.open_only else HandOn("not_alarm")
+    if (waiting := _asked_to_wait("alarms", call)) is not None:
+        return waiting
     open_f = call.store.peek(call.ctx.key)
     if (open_f is not None and open_f.form_name == "alarms") or _ALARM_RE.search(text) or _WAKE_RE.search(text) or _WAKE_LEAD_RE.match(text):
         asked, again = _double_hour("alarms", call, text)
@@ -708,6 +722,8 @@ def _reminder_turn(call: FormTurnCall) -> FormTurnOutcome | None:
     text, is_q = _prep(call.text)
     if not text or ((_ALARM_RE.search(text) or _TIMER_RE.search(text)) and not _REMIND_RE.search(text)):
         return None if call.open_only else HandOn("not_reminder")
+    if (waiting := _asked_to_wait("reminders", call)) is not None:
+        return waiting
     open_f = call.store.peek(call.ctx.key)
     if (open_f is not None and open_f.form_name == "reminders") or _REMIND_RE.search(text):
         asked, again = _double_hour("reminders", call, text)
@@ -717,6 +733,8 @@ def _reminder_turn(call: FormTurnCall) -> FormTurnOutcome | None:
             return _reminder_turn(replace(call, text=again, open_only=call.store.peek(call.ctx.key) is not None))
     if (resumed := _resume_open("reminders", call, text, now, tz, people)) is not None or call.open_only:
         return resumed
+    if (asked_to := _REMIND_RE.search(text)) and (HELD_BACK_RE.search(text) or ASKED_AFTER_RE.search(text[asked_to.end():])):
+        return HandOn("negated" if HELD_BACK_RE.search(text) else "question")  # neither done, nor kept as the reminder's words
     if _REMIND_RE.search(text) and (back := _run_back("reminders", call, text, now, tz)) is not None:
         return back
     if _LEAD_NEG_RE.match(text) or _COND_RE.search(text):
@@ -758,6 +776,7 @@ def _reminder_turn(call: FormTurnCall) -> FormTurnOutcome | None:
         if not can_others or (target := who_raw.lower()) not in people:
             return Executed(spoken="I can only set reminders for other people for an adult." if not can_others else f"I don't know who {who_raw} is.", changed=False, failed=True)
     rest = _CAL_PHRASE_RE.sub(" ", rest)
+    rest, put_back = set_aside_waits(rest)
     if (own := _own_day(rest, now, tz)) is not None:
         pw, conn, label = own
         words = label
@@ -765,16 +784,18 @@ def _reminder_turn(call: FormTurnCall) -> FormTurnOutcome | None:
         pw = parse_when(rest, now_epoch=now, tz_name=tz, allow_period_default=True)
         words = " ".join(pw.pieces)
         conn, label = _clean_task(words)
+    unread = label  # the checks of the time read the words with any "hold on" or "wait" of theirs set aside
+    label = put_back(label)
     extra = {"label": label, "target_owner": target, "conn": conn}
-    if own is None and (pw.extra_time or pw.kind not in ("past_date", "bad_date", "relative_to_event", "unsupported") and _time_not_understood(pw, label)):  # with a day of its own the words are kept as said
-        return _ask_when(call, words, extra)
+    if own is None and (pw.extra_time or pw.kind not in ("past_date", "bad_date", "relative_to_event", "unsupported") and _time_not_understood(pw, unread)):  # with a day of its own the words are kept as said
+        return _ask_when(call, words, extra, put_back)
     if own is None and pw.kind in ("clock", "ambiguous_ampm", "missing", "unclear_half", "relative") and (task := _day_not_understood(pw)) is not None:
         conn, label = _clean_task(" ".join(task.replace("|", " ").split()))
         if not label or pw.kind in ("unclear_half", "relative"):
             return HandOn("unaccounted_words")
         if pw.kind == "clock":  # "at nine" on a day we do not know yet is not the nine o'clock of this evening
             pw = parse_when(rest, now_epoch=now, tz_name=tz, allow_period_default=True, on_other_days=True)
-        return _ask_day("reminders", pw, call, {**extra, "label": label, "conn": conn})
+        return _ask_day("reminders", pw, call, {**extra, "label": put_back(label), "conn": conn})
     if (blocked := _guard_pw(pw)) is not None:
         return blocked
     if pw.kind == "ambiguous_ampm":

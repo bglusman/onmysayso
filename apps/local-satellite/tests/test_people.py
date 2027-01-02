@@ -22,6 +22,8 @@ from onmysayso_voice.speakerid.policy import ProfileStore, Role, Tier, changing
 ALEX, KID, SOMEONE, ROBIN = "office-alex", "office-kid", "office-someone", "office-robin"
 PEOPLE = {"people": {"profiles": "/nowhere/voices.npz", "unknown": SOMEONE, "accounts": {"alex": ALEX, "kid": KID}}}
 
+SIMULATED_TIME = True  # the room and the satellite share a made-up clock: see satfakes
+
 
 class Picker:
     certain = True
@@ -291,13 +293,15 @@ async def test_recording_with_people_records_only_certain_turns_of_consenting_vo
     assert len(pcm) > 16000 and np.abs(pcm).max() > 0.35 * 32767
 
 
-async def test_recording_everyone_with_people_logs_recognized_events(tmp_path):
+@pytest.mark.parametrize("off", [False, True])
+async def test_recording_everyone_with_people_logs_recognized_events(tmp_path, off):
     profiles = tmp_path / "voices.npz"
     _write_profiles(profiles, {"alex": (Role.ADULT, np.eye(4)[0]), "kid": (Role.CHILD, np.eye(4)[1])})
     env = {"ONMYSAYSO_RAW_AUDIO_DIR": str(tmp_path / "raw"), "ONMYSAYSO_RAW_AUDIO_ACCOUNT": "*"}
     cfg = config(room={"kind": "shared"}, recording={"consent": True}, people=PEOPLE["people"] | {"profiles": str(profiles)})
     room, brain, stt, tts = FakeRoom(), Brain(), Stt("Librarian, one", "two"), Tts(0.2)
     s = Session(cfg, room, stt=stt, tts=tts, brain=brain, picker=Picker(ALEX, SOMEONE), **{**parts(), "environ": env})
+    brain.keeps_no_sound = off  # the device is set off the record
     task = asyncio.create_task(s.run())
     try:
         await until(lambda: s.transport.audio.up)
@@ -310,7 +314,7 @@ async def test_recording_everyone_with_people_logs_recognized_events(tmp_path):
         await asyncio.wait_for(task, 5)
     (call,) = (tmp_path / "raw").iterdir()
     events = [json.loads(line) for line in (call / "events.jsonl").read_text().splitlines()]
-    assert [e["identity"] for e in events if e["event"] == "recognized"] == [ALEX, SOMEONE]
+    assert [e["identity"] for e in events if e["event"] == "recognized"] == ([] if off else [ALEX, SOMEONE])
 
 
 async def test_check_reports_known_voices_and_fails_when_missing(tmp_path, monkeypatch, capsys):

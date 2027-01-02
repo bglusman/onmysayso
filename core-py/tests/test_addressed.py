@@ -516,6 +516,7 @@ def test_on_mode_never_drops_on_binary_local_backend_and_warns_at_startup(
 def test_voice_core_uses_gate_decision_kind_and_exempts_engaged_and_held_go_on() -> None:
     from onmysayso_voice.speakerid.policy import Tier
     from onmysayso_voice.transport import Speaker, TranscriptWakeDetector, VoiceCore, WakeGate
+    from onmysayso_voice.transport.types import TransportCapabilities
 
     async def run() -> None:
         seen: list[dict[str, Any]] = []
@@ -527,7 +528,7 @@ def test_voice_core_uses_gate_decision_kind_and_exempts_engaged_and_held_go_on()
             if False:
                 yield b""
 
-        t = SimpleNamespace(floor=asyncio.Lock(), play=_noop, drain=_noop, stop=_noop)
+        t = SimpleNamespace(floor=asyncio.Lock(), play=_noop, drain=_noop, stop=_noop, capabilities=TransportCapabilities)
 
         class _Brain:
             accepts_voice_context = True
@@ -562,7 +563,7 @@ def test_voice_core_uses_gate_decision_kind_and_exempts_engaged_and_held_go_on()
         assert "turn_source" not in seen[-1]
         # Held "go on" falling through because of caps check omits turn_source too.
         from onmysayso_voice.speakerid.access import Cap
-        core._rest[a.identity] = ("rest of reply", time.monotonic() + 60.0, False, Cap.LOCKS)
+        core._rest[a.identity] = ("rest of reply", time.monotonic() + 60.0, False, Cap.LOCKS, True, False)
         await core._turn_body(t, a, b"\x00\x00", None, 0.0, {}, (), [], heard_text="go on")
         assert "turn_source" not in seen[-1]
 

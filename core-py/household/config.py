@@ -113,7 +113,7 @@ def normalize_llm_base(url: str) -> str:
 
 def _parse_sha256_hex(raw: str) -> bytes:
     if not isinstance(raw, str) or len(raw) != 64:
-        raise ValueError("token_sha256 must be a 64-character hex string")
+        raise ValueError("token_sha256 must be a 64-character hex string: the SHA-256 of the device's token, not the token itself")
     try:
         digest = bytes.fromhex(raw)
     except ValueError as e:
@@ -616,6 +616,40 @@ def _parse_debug(raw: Any) -> DebugConfig:
 
 
 @dataclass(frozen=True)
+class ToolShadowConfig:
+    """Validated core ``tool_shadow`` section: a small model on the house network, asked only to see what it would have called."""
+
+    url: str
+    model: str
+    api_key: str | None = field(default=None, repr=False)
+    timeout_s: float = 10.0  # a server that has not seen these tools yet takes several seconds
+
+
+_TOOL_SHADOW_KEYS = frozenset({"url", "model", "api_key", "api_key_env", "timeout_s"})
+
+
+def _parse_tool_shadow(raw: Any, *, environ: Mapping[str, str]) -> ToolShadowConfig | None:
+    if raw is None:
+        return None
+    if not isinstance(raw, dict):
+        raise ValueError("tool_shadow must be an object")
+    if extra := set(raw) - _TOOL_SHADOW_KEYS:
+        raise ValueError(f"unknown tool_shadow config key(s): {sorted(extra)}")
+    url = str(raw.get("url") or "").strip()
+    model = str(raw.get("model") or "").strip()
+    if not url or not model:
+        raise ValueError("tool_shadow requires non-empty url and model")
+    # By the address itself: unlike the other models, no flag makes a server elsewhere count as one at home.
+    base = normalize_llm_base(url)
+    if urlsplit(base).username is not None or urlsplit(base).password is not None:
+        raise ValueError("tool_shadow.url must not carry credentials (userinfo); use api_key_env")
+    if not on_house_network(base):
+        raise ValueError("tool_shadow.url must be an address on the house network")
+    return ToolShadowConfig(url=url, model=model, api_key=_secret(raw, "api_key", "api_key_env", name="tool_shadow", environ=environ),
+                            timeout_s=_positive_float(raw.get("timeout_s", 10.0), "tool_shadow.timeout_s"))
+
+
+@dataclass(frozen=True)
 class AudiobookshelfConfig:
     url: str
     token: str = field(repr=False)
@@ -1068,6 +1102,7 @@ class HouseholdConfig:
     mcp: McpConfig | None = None  # tools of MCP servers; None = there are none
     wait_line_after_s: float = DEFAULT_AFTER_S  # a tool this slow, with nothing said yet, gets "One moment." in a call; 0 = never
     timezone: str | None = None  # IANA timezone for alarms and reminders; None = system local timezone
+    tool_shadow: ToolShadowConfig | None = None  # a log-only trial of a small tool-picking model; None = off
 
     def __post_init__(self) -> None:
         if not self.places:
@@ -1534,6 +1569,7 @@ def parse_config(
     skills = _parse_skills(raw.get("skills"))
     policy = _parse_policy(raw.get("policy"), config_dir=_config_dir, engines=policy_engines)
     debug = _parse_debug(raw.get("debug"))
+    tool_shadow = _parse_tool_shadow(raw.get("tool_shadow"), environ=env)
     gathering = _parse_gathering(raw.get("gathering"))
     wait_line_after_s = _non_negative_float(raw.get("wait_line_after_s", DEFAULT_AFTER_S), "wait_line_after_s")
     language = _parse_language(raw.get("language", "English"))
@@ -1672,6 +1708,7 @@ def parse_config(
         debug=debug,
         timezone=timezone,
         gathering=gathering,
+        tool_shadow=tool_shadow,
     )
 
 

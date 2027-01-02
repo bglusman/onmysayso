@@ -20,7 +20,7 @@ import pytest
 from onmysayso_voice.speakerid.policy import Tier
 from onmysayso_voice.transport import BargeIn, Speaker, VoiceCore
 from onmysayso_voice.transport.core import QUEUE_WARN_S, STALE_TURN_S, WAIT_SIGN_TEXT
-from onmysayso_voice.transport.fake import FakeTransport, StubBrain, StubSynthesizer, StubTranscriber
+from onmysayso_voice.transport.fake import FakeTransport, StubBrain, StubSynthesizer, StubTranscriber, run_simulated
 from onmysayso_voice.transport.types import SpeakerStream, Transport
 
 SEED = 20261230
@@ -46,7 +46,7 @@ def quiet(ms: int) -> bytes:
 
 
 def run(coro):
-    return asyncio.run(asyncio.wait_for(coro, 15))
+    return run_simulated(asyncio.wait_for(coro, 15))  # the pauses below are made-up time: all work is done first
 
 
 async def drive(core: VoiceCore, t: FakeTransport, script) -> None:
@@ -513,13 +513,16 @@ def test_never_mind_takes_back_what_was_waiting():
 def test_what_came_of_an_adults_request_is_not_told_to_a_lower_voice():
     core = VoiceCore(transcriber=StubTranscriber("hello"), synthesizer=(tts := StubSynthesizer()), brain=StubBrain("Hi."), guard_s=0)
     from onmysayso_voice.speakerid.access import Cap
-    core._untold[CHILD.identity] = [("The front door is unlocked.", Cap.WEB_EGRESS | Cap.LOCKS, core._clock() + 60)]
+    core._untold[CHILD.identity] = [("The front door is unlocked.", Cap.WEB_EGRESS | Cap.LOCKS, core._clock() + 60, True, False)]
     t = FakeTransport()
 
     async def script():
         t.add_speaker(CHILD)
         say(t, CHILD)
-        await asyncio.sleep(0.15)
+        while not tts.said:  # noqa: ASYNC110 - closing the call gives up a turn that has not answered yet; run() bounds the wait
+            await asyncio.sleep(0.01)
+        # still held for a voice that may hear it (looked at before the call ends, which drops it)
+        assert [entry[0] for entry in core._untold[CHILD.identity]] == ["The front door is unlocked."]
 
     run(drive(core, t, script))
     assert tts.said == ["Hi."]

@@ -121,3 +121,35 @@ test a function the product never exposes. Run `tests/conformance/household/test
 docstring lists what the protocol cannot show (the caps themselves, logging, persistence). A core in another language writes a
 small in-process adapter for those, against the same files. List the vectors it is known to differ on as
 `id field[,field...]` and pass `--spec-known-gaps`.
+
+## Other compile targets
+
+Tried on 2027-01-02 with Dafny 4.11.0 on macOS arm64. "All vectors" means that the translated vector generator printed
+exactly the committed `spec/vectors` (4847 lines, order aside).
+
+| target | result |
+|---|---|
+| Python | in use: `generate.sh` writes the vectors with it |
+| C# (.NET 8.0) | builds unchanged; all vectors. The 1014 `room_policy` inputs read from the files also give the expected output |
+| Java (JDK 27) | same results, but **only after editing the generated code**: Dafny writes a bare `@Override`, and the model's `datatype Override` hides `java.lang.Override` |
+| JavaScript (Node) | all vectors, with the `bignumber.js` package installed; not part of the script below |
+| Rust | on the branch `spike/dafny-rust-narrow`, with a checked front; not rerun here |
+| Go | translated only: neither Go nor `goimports` was installed, so never built |
+| C++ (experimental in Dafny) | translation fails: the backend does not support the model's unbounded integers |
+
+`spike/dafny-targets/build.sh <directory outside the repo>` repeats the C# and Java rows. It is not run by CI.
+
+* **Only the rules in the table above are covered, not a core.** There is no protocol, audio, brain or storage in the
+  translated code. Of the vector kinds, only `room_policy` was fed from the files into C# and Java from outside; the
+  rest ran inside the translated generator.
+* **Generated code does not check preconditions.** This is how Dafny is designed, not a compiler bug or a gap in the
+  proofs: `requires` is proved for every caller that Dafny verifies and, like other specifications, is left out of the
+  compiled code ([reference manual](https://dafny.org/latest/DafnyRef/DafnyRef)). A caller written in another language
+  is checked by nothing, and that includes `nat`: the script calls `Half(n: nat) requires n % 2 == 0` from C# and from
+  Java with 7 and -7 and gets 3 and -4 back. So each language needs its own checked front, as the Rust branch has.
+  Verified entry points with no preconditions, written once in Dafny, are planned.
+* **The vectors are what guard against drift** between targets and hand-written cores. A translation is only as good as
+  its last run against them, and nothing runs the C# or Java ones automatically.
+* **An integration usually needs none of this.** A Teams bot or a JVM app talks to a running core over the
+  [client protocol](../docs/interfaces/client-protocol.md), and the core applies the rules. Compiling them is for
+  something that has to make the same decisions itself, such as another core.

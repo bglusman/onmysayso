@@ -146,6 +146,8 @@ module Policy {
   predicate HostedAllowed(d: Decision) { !d.contextPrivate && !GuestTurn(d) && Allows(d.access, HostedModels) }
   predicate LogsText(d: Decision) { AccessLogsText(d.access) && !HoldsPrivate(d) && !GuestTurn(d) }
   predicate MayUseHosted(d: Decision, preferHosted: bool) { preferHosted && HostedAllowed(d) }
+  // The same mode, when a device or client is SET to it and nobody said it: that setting was promised to keep words at home.
+  predicate MayUseHostedIfSet(d: Decision, preferHosted: bool) { !PrivateTurn(d) && MayUseHosted(d, preferHosted) }
   // A teen reads their own private memory; an adult account lowered to teen for one turn does not.
   predicate OwnPrivateReader(d: Decision) { d.access.profile == Teen && !d.access.loweredAdult }
   // Only an identified adult changes how a call listens.
@@ -320,6 +322,8 @@ module Policy {
     // Utterance text is logged only for a full adult turn that holds nothing private and is not a guest's.
     ensures LogsText(d) ==> d.access.profile == Adult && !HoldsPrivate(d) && !GuestTurn(d)
     ensures GuestTurn(d) ==> !LogsText(d) && !HostedAllowed(d)
+    // A device or client set to private or off the record reaches no hosted model.
+    ensures forall prefer :: PrivateTurn(d) ==> !MayUseHostedIfSet(d, prefer)
     ensures PrivateTurn(d) ==> HoldsPrivate(d)
   {
   }
@@ -357,6 +361,8 @@ module Policy {
     ensures LogsText(DecideTurn("adult", Some("Alice"), Normal, false))
     ensures HostedAllowed(DecideTurn("adult", Some("Alice"), Private, false))
     ensures HostedAllowed(DecideTurn("adult", Some("Alice"), OffTheRecord, false))
+    ensures MayUseHostedIfSet(DecideTurn("adult", Some("Alice"), Normal, false), true)
+    ensures !MayUseHostedIfSet(DecideTurn("adult", Some("Alice"), Private, false), true)
     ensures !HostedAllowed(DecideTurn("adult", Some("Alice"), Normal, true))
     ensures !HostedAllowed(DecideTurn("household", None, Normal, false))
     ensures !LogsText(DecideTurn("adult", Some("Alice"), OffTheRecord, false))

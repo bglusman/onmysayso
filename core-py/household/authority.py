@@ -26,7 +26,7 @@ from onmysayso_tools.home import FORECAST_TOOL, HOME_CONTROL_TOOLS, HOME_TOOL, N
 from onmysayso_tools.media import MEDIA_TOOL, BookOffer, MediaTool
 from onmysayso_tools.media import changes as media_changes
 from onmysayso_tools.outcome import Changed, Closed, Failed, Looked, LookupFailed, Malformed, Outcome, went_wrong
-from onmysayso_tools.outside import CLOSED, NOT_AN_ADDRESS, TurnOutside, mark_printed, plain
+from onmysayso_tools.outside import NOT_AN_ADDRESS, TurnOutside, mark_printed, plain
 from onmysayso_tools.recipes import RECIPE_TOOL, RecipeTool, run_in_turn
 from onmysayso_tools.tools import BY_NAME, RESULT_MAX_CHARS, Tool, ToolContext, dispatch, offered
 from onmysayso_voice.speakerid.access import HIGH_HARM, Cap, TurnAccess
@@ -87,6 +87,7 @@ def access_for_turn(*, ceiling: str, user: str | None, guest_hint: bool) -> Turn
             turn_source=None,
             voice_recognized=False,
             place="home",
+            others_listening=False,
         ),
     )
     return to_turn_access(unwrap_decision(result))
@@ -308,7 +309,7 @@ def _outside_refusal(name: str, args: dict[str, Any], outside: TurnOutside, skil
         outside.refuses(name, args, leaves_house=False) if name not in _ONLY_TELLS else None)
     if refusal is None or not may_change(name, args, skills=skills):
         return refusal
-    return Closed(refusal, CLOSED)
+    return Closed(refusal, outside.closed_line())
 
 
 def _note_source(skill: Skill, outside: TurnOutside) -> None:
@@ -409,7 +410,7 @@ def offered_tools(
         out = [t for t in out if not _closed_by_data(t.name, mcp)]
         out += [o for o in mcp.offers() if mcp_refusal(o.server, o.tool, decision=decision, place=mcp.place) is None]
     if skills is not None:
-        out += [_SkillOffer(s) for s in permitted_skills(skills, decision=decision, mcp=mcp, has_home=has_home, has_open_forecast=has_open_forecast) if s.tool is None]
+        out += [_SkillOffer(s) for s in permitted_skills(skills, decision=decision, mcp=mcp, has_home=has_home, has_open_forecast=has_open_forecast) if is_chat_tool(s)]
     if outside is not None:  # checked again at the call, whoever makes it
         out = [t for t in out if _closed_by_outside(t.name, outside, skills.get(t.name) if skills is not None else None) is None]
     return out
@@ -443,6 +444,11 @@ def target_context(
         if offer.name == tool_name and isinstance(offer, _HomeToolOffer):
             return offer.target_context()
     return {}
+
+
+def is_chat_tool(skill: Skill) -> bool:
+    """Whether a chat model may be offered ``skill`` and call it."""
+    return skill.tool is None and skill.chat_tool and not skill.router_only
 
 
 def skill_refusal(
@@ -527,14 +533,16 @@ def dispatch_skill(
     if skill.tool is not None:
         if skill.tool not in TOOL_CAP:
             return SkillResult(SkillStatus.FAILED, reason=f"failed: unknown target tool {skill.tool!r}")
-        out = plain(dispatch_tool(  # said as it is, and not read by the model
-            skill.tool,
-            dict(args),
-            ctx,
-            decision=decision,
-            still_valid=still_valid,
-            retry_on_miss=skill.retry_on_miss,
-        ))
+        def call(call_args: dict[str, Any]) -> str:  # said as it is, and not read by the model
+            return plain(dispatch_tool(skill.tool or "", call_args, ctx, decision=decision, still_valid=still_valid,
+                                       retry_on_miss=skill.retry_on_miss))
+
+        if skill.through is not None:
+            result = skill.through(args, ctx, call)
+            if result.status is SkillStatus.OK:
+                _note_source(skill, ctx.outside)
+            return result
+        out = call(dict(args))
         if went_wrong(out):
             status = SkillStatus.REFUSED if str(out).startswith("refused") else SkillStatus.FAILED
             return SkillResult(status, value=out, reason=str(out))
@@ -737,11 +745,13 @@ def _checked_dispatch(
         return mark_printed(out) if own.sources else out
     if name not in BY_NAME:
         skills: SkillRegistry | None = getattr(ctx.assistant, "skills", None)
-        if skills is not None and name not in TOOL_CAP and (skill := skills.get(name)) is not None and skill.tool is None:
+        if skills is not None and name not in TOOL_CAP and (skill := skills.get(name)) is not None and is_chat_tool(skill):
             result = dispatch_skill(skill, args, ctx, decision=decision, still_valid=still_valid)
             if result.private and result.status is not SkillStatus.REFUSED:  # a refusal holds nothing of the list
                 ctx.assistant.core_private_reply = True
             spoken = safe_speak(skill, result)
+            if result.private and result.status is SkillStatus.OK and (heard := getattr(ctx.assistant, "private_said", None)) is not None:
+                heard.append(spoken)  # the words for a person, whoever asked for them
             return skill_result_outcome(skill, result, spoken)
         return f"error: unknown tool {name!r}"
     cap = cap_for_tool(name)

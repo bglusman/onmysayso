@@ -5,6 +5,9 @@ members = ["libs/*", "apps/*"]
 
 [tool.uv]
 default-groups = ["dev", "speech"]
+# Intel Macs (x86_64 macOS) are not supported: cryptography 49 and later, which fix three advisories, publish nothing
+# for them. Everything else resolves: Apple silicon, Linux on x86_64 and arm64.
+environments = ["sys_platform != 'darwin' or platform_machine != 'x86_64'"]
 
 [dependency-groups]
 # Runtime deps of the demo and the speech evaluations that no lib declares yet.
@@ -41,7 +44,8 @@ prior = [
 
 [tool.pytest.ini_options]
 testpaths = ["tests", "libs", "apps", "evals/latency", "evals/audio_loop", "evals/scorecard", "evals/wake", "evals/voice_bench", "evals/voice_id", "evals/simhouse", "evals/own_words", "evals/perf"]
-pythonpath = ["."]
+# core-py too: a file of core-py/tests run without its neighbours must still import `household` and `endpoint`.
+pythonpath = [".", "core-py"]
 # Lib test dirs have no __init__.py, so same-named test files in two libs must not collide.
 addopts = "--import-mode=importlib"
 # Dump every thread's traceback if a single test hangs past 2 minutes so CI logs show where it stopped.

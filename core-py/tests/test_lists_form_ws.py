@@ -30,6 +30,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from household.brain import build_household_config
+from household.programs import STARTED
 from household.config import parse_config
 from household.skill_offers import build_clash_groups
 from household.skill_spec import SkillRegistry
@@ -86,6 +87,8 @@ def _make_app(
     decision_client: Any = None,
     local_decision_client: Any = None,
     llm_client: Any = None,
+    adult_one_caps: str | None = None,
+    programs: dict[str, Any] | None = None,
 ) -> tuple[Any, Any, Any, FakeTodoHa, ListSkill]:
     llm = llm_client if llm_client is not None else FakeLLM()
     ha = fake_ha if fake_ha is not None else FakeTodoHa()
@@ -130,10 +133,14 @@ def _make_app(
             "routes": routes if routes is not None else ["lists"],
         },
     }
+    if adult_one_caps is not None:
+        raw["devices"][0]["attested_accounts"]["@adult_one:example.org"]["caps"] = adult_one_caps
     if list_settings is not None:
         raw["skills"] = {"lists": list_settings}
     if policy_cfg is not None:
         raw["policy"] = policy_cfg
+    if programs is not None:
+        raw["programs"] = programs
 
     hh_cfg = parse_config(raw, _config_dir=tmp_path)
     store = FormStore(clock=clock) if clock is not None else FormStore()
@@ -1542,11 +1549,18 @@ def test_review_3_clear_confirm_drops_on_other_turn_negations_non_yes_and_change
                     return _text_of(await s.until("reply.done"))
 
                 # 1. Negations keep items.
-                for idx, neg in enumerate(("no don't", "don't", "wait", "no wait", "hold on", "yes wait no don't")):
+                for idx, neg in enumerate(("no don't", "don't", "no wait", "yes wait no don't")):
                     await say(f"n-ask-{idx}", "clear the shopping list")
                     r = await say(f"n-ans-{idx}", neg)
                     assert "left everything" in r, (neg, r)
                     assert ha.write_ops() == []
+
+                # Asked to wait: nothing is cleared, and the question stays for the answer (test_talk_properties has the rest).
+                for idx, held in enumerate(("wait", "hold on")):
+                    await say(f"h-ask-{idx}", "clear the shopping list")
+                    assert await say(f"h-ans-{idx}", held) == "Okay.", held
+                    assert ha.write_ops() == []
+                    assert "left everything" in await say(f"h-no-{idx}", "no")
 
                 # 2. "ok", "okay", "on" must NOT clear (and drop the confirm so a following "yes" does nothing).
                 for idx, weak in enumerate(("ok", "okay", "on")):
@@ -2605,3 +2619,44 @@ def test_a_pronoun_from_the_chat_model_asks_what_to_add(tmp_path: Path) -> None:
     replies = _say(app, cfg, ["add that to the shopping list"])
     assert ha.write_ops() == []
     assert "What would you like to add?" in replies[0]
+
+
+_READ = 'call("lists", {action = "read", list = "Private Notes"})'
+
+
+@pytest.mark.parametrize("how", ["beside another call", "printed by a program", "read by a program that prints nothing",
+                                 "by a program that then fails", "by a program that goes on"])
+def test_what_a_private_list_holds_does_not_go_back_to_a_companys_model(tmp_path: Path, how: str) -> None:
+    ha = FakeTodoHa({"todo.private_notes": ("Private Notes", [("secret gift", "needs_action")])})
+    read = {"id": "c1", "name": "lists", "args": {"action": "read", "list": "Private Notes"}}
+    other = {"id": "c2", "name": "calculator", "args": {"expression": "2+2"}}
+    code = {"printed by a program": f"print({_READ})", "read by a program that prints nothing": f"local x = {_READ}",
+            "by a program that then fails": f"local x = {_READ}\nerror('boom')",
+            "by a program that goes on": f"local x = {_READ}\nsleep(2)"}.get(how)
+    program = {"id": "c1", "name": "run_program", "args": {"code": code}}
+    hosted = _ScriptedLLM([[("tool_calls", [read, other] if code is None else [program])]])
+    hosted.name = "hosted:scripted"
+    app, cfg, _local, ha, _ = _make_app(
+        tmp_path, fake_ha=ha, list_settings={"private": ["Private Notes"]}, routes=["lists", "calculator"],
+        programs={"foreground_s": 0.2, "max_sleep_s": 5.0, "max_runtime_s": 5.0},
+    )
+    cfg.brain._hosted_llm = hosted
+    replies: list[str] = []
+
+    async def case() -> None:
+        await cfg.brain.startup()
+        try:
+            async with _WSSession(app) as s:
+                await s.hello("personal-adult", "personal-secret-token")
+                await s.send({"type": "turn.start", "turn_id": "p0", "input": "text", "text": "please help me out here"})
+                replies.append(_text_of(await s.until("reply.done")))
+        finally:
+            await cfg.brain.shutdown()
+
+    asyncio.run(case())
+    reply = replies[0]
+    assert "secret gift" in reply, "positive control: the list was read, and said"
+    assert hosted.requests and "secret gift" not in json.dumps(hosted.requests)
+    for internal in ("do not start it again", "tool call", "refused:", "error (", "boom"):
+        assert internal not in reply, reply
+    assert (STARTED in reply) is (how == "by a program that goes on"), reply

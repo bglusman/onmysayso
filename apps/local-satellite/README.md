@@ -33,6 +33,9 @@ Only the config file changes this. Asking it to listen all the time does nothing
 
 On Linux first: `sudo apt install libportaudio2 bzip2`.
 
+First, from the repository root: `uv sync --locked --extra wake`. The example's wake phrase, "say so", needs the tokenizer this adds;
+a later `uv sync` without `--extra wake` removes it again.
+
 1. **Models** (once, about 18 MB, both Apache-2.0 or MIT). The satellite looks in `~/.local/share/onmysayso/models` unless `[listening] models_dir`
    says otherwise:
    ```
@@ -71,7 +74,8 @@ On Linux first: `sudo apt install libportaudio2 bzip2`.
      -L 18765:127.0.0.1:18765 -L 10300:<stt address>:10300 -L 10210:<tts address>:10210 <user>@<host>
    ```
 6. **Check, then talk.** `check` neither listens nor makes a sound.
-   On macOS:
+   On macOS (Apple silicon; Intel Macs are not supported, though one running Linux can be a satellite: not tried by us on Mac
+   hardware):
    ```sh
    export ONMYSAYSO_SATELLITE_TOKEN="$(security find-generic-password -s onmysayso-satellite -w)"
    uv run local-satellite check
@@ -87,7 +91,7 @@ On Linux first: `sudo apt install libportaudio2 bzip2`.
    allow the terminal in System Settings, Privacy & Security, Microphone. Without permission macOS delivers silence, and the state
    line says so.
 
-Say "Librarian, what time is it?". Keys: space talk, `m` mute, `s` stop talking, `q` quit; from another terminal, `kill -USR1 <pid>` toggles mute.
+Say "Hey say so, what time is it?". Keys: space talk, `m` mute, `s` stop talking, `q` quit; from another terminal, `kill -USR1 <pid>` toggles mute.
 It runs only while you run it: nothing is installed.
 
 **The talk key** does what the button on a room speaker does. Press it and talk: no wake word is needed, a short tone says it

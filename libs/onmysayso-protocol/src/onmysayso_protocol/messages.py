@@ -225,8 +225,8 @@ def _stream_path(v: Any) -> str:
 
 
 def _features(v: Any) -> list[str]:
-    if not isinstance(v, list) or len(v) > 16 or not all(isinstance(x, str) and 1 <= len(x) <= 32 for x in v):
-        raise _bad("features", "expected a list of up to 16 short strings")
+    if not isinstance(v, list) or len(v) > 32 or not all(isinstance(x, str) and 1 <= len(x) <= 32 for x in v):
+        raise _bad("features", "expected a list of up to 32 short strings")
     return list(v)
 
 
@@ -350,7 +350,9 @@ def _speaker(v: Any) -> TurnSpeaker:
     account = _account(v["account"])
     check = None if v.get("check") is None else _inline_check(v["check"])
     voice = parse_voice_wire(v.get("voice"))
-    return TurnSpeaker(account=account, check=check, voice=voice)
+    others = _opt(_bool("speaker.others_listening"))(v.get("others_listening"))
+    company = _opt(_ident_check("speaker.company"))(v.get("company"))
+    return TurnSpeaker(account=account, check=check, voice=voice, others_listening=others, company=company)
 
 
 # ------------------------------------------------------------------------------------------------ messages
@@ -406,6 +408,8 @@ class TurnSpeaker:
     account: str
     check: InlineSpeakerCheck | None = None
     voice: SpeakerVoice | None = None
+    others_listening: bool | None = None  # True: the reply is also heard by somebody else in this call, as far as the call can tell
+    company: str | None = None  # with ``others_listening``: an opaque name for who they are, the same only while they are
 
 
 @dataclass(frozen=True)
@@ -813,6 +817,10 @@ def _encode_value(v: Any) -> Any:
             out["check"] = _encode_value(v.check)
         if v.voice is not None:
             out["voice"] = _encode_value(v.voice)
+        if v.others_listening is not None:
+            out["others_listening"] = v.others_listening
+        if v.company is not None:
+            out["company"] = v.company
         return out
     if isinstance(v, SpeakerVoice):
         return {"how": v.how, **({"why": v.why} if v.why else {}), **({"nearest": v.nearest} if v.nearest else {}),

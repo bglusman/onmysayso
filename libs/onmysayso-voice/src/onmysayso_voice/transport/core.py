@@ -9,6 +9,7 @@ a time, so the room has a single voice. Transcripts are household content and ar
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import inspect
 import json
 import logging
@@ -17,8 +18,8 @@ import re
 import time
 import uuid
 from pathlib import Path
-from collections import deque
-from collections.abc import AsyncIterator, Awaitable, Callable, Collection, Coroutine
+from collections import Counter, deque
+from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, Collection, Coroutine
 from dataclasses import dataclass, field, replace
 from typing import Any, NewType, Protocol, cast
 
@@ -47,6 +48,7 @@ NOTIFY_FOLLOWUP_S = 10.0  # after the assistant speaks first (a timer is due), a
 NOTIFY_LEAST = {"timer": "A timer is done.", "alarm": "An alarm is ringing.", "reminder": "You have a reminder."}
 # A due timer is announced once by the core, so a speaker that fails just then is tried again, for about ten minutes.
 ANNOUNCE_RETRY_S = (5.0, 10.0, 20.0, 40.0, 80.0, 160.0, 300.0)
+ROSTER_S = 0.5  # how long a turn waits to hear who is in the call; longer counts as others being there
 HOUSEHOLD_KEPT_S = 120.0  # what somebody announces to a room is not begun later than this after it came
 DRAIN_TIMEOUT_S = 30.0  # a playout that has not finished after this long is cut, so it cannot hold the reply lock forever
 ECHO_GUARD_S = 0.3  # keep muting this long after a reply has been drained: the room's own echo outlives the queue
@@ -67,6 +69,24 @@ WAIT_SIGN_S = 2.0  # one short spoken sign if a reply takes longer than this to 
 WAIT_SIGN_TEXT = "One moment, please."  # matches core-py/household/wait_line.py
 QUEUE_WARN_S = 2.0  # warn in voice_turn when queue wait exceeds this
 UNTOLD_S = 60.0  # how long what came of a request that was talked over is worth telling with the next answer
+# What is told of it instead when it was asked for alone and others listen now. The second does not say that it worked: a failure
+# may be worded in a way that is not recognized as one.
+UNTOLD_FAILED = "Something you asked for earlier didn't work. Ask me again when we are alone."
+UNTOLD_RESULT = "I have a result for something you asked for earlier. Ask me again when we are alone."
+WAITING_TEXT = "Somebody joined, so my answer is waiting. Ask me again when we are alone."  # said instead of the answer
+# Who else is in a call, one entry per participant ("?": somebody unknown); None: the call cannot say. () outside calls.
+Audience = tuple[str, ...] | None
+
+
+def _somebody_joined(before: Audience, now: Audience) -> bool:
+    return before is not None and (now is None or bool(Counter(now) - Counter(before)))
+
+
+def _company(audience: Audience) -> str | None:
+    """An opaque name for exactly these listeners. None: alone, or somebody there is not known."""
+    if not audience or "?" in audience:
+        return None
+    return hashlib.sha256("\n".join(audience).encode()).hexdigest()[:32]
 _PREEMPT_PHRASES = frozenset({
     "never mind", "nevermind", "forget it", "forget about it", "cancel", "cancel that",
     "wait", "wait a second", "wait a minute", "wait a moment", "hold on", "one second", "one moment",
@@ -259,6 +279,7 @@ class _Talk:
 
     cut = False
     paused = False  # it fell silent for somebody once already
+    held = False  # somebody joined the call: ``WAITING_TEXT`` was said in its place
     announcement = False  # a due timer, not an answer: ``hold_replies`` leaves it alone
     household = False  # a room-wide household announcement: keep text intact, open no follow-up window, treat no '?' as asked
 
@@ -286,7 +307,10 @@ class _EarlyReply(_Talk):
 
     def __init__(self, core: VoiceCore, transport: Transport, limit: int | None, mark: Callable[[str], None],
                  identity: str, *, stays_home: Callable[[], VoicePermit | None], is_superseded: Callable[[], bool] = lambda: False,
-                 on_talk: Callable[[_Talk], None] = lambda _t: None) -> None:
+                 on_talk: Callable[[_Talk], None] = lambda _t: None,
+                 joined: Callable[[], Awaitable[bool]] | None = None) -> None:
+        super().__init__()
+        self._joined = joined
         self._core, self._transport, self._limit, self._mark = core, transport, limit, mark
         self._identity = identity
         self._stays_home = stays_home  # whether what is written so far has to be spoken at home
@@ -383,13 +407,15 @@ class _EarlyReply(_Talk):
                             unmarked[0] = False
 
                     heard = await self._core._speak(
-                        self._transport, "", pieces=tracked_source(part), talk=self,
+                        self._transport, "", pieces=tracked_source(part), talk=self, joined=self._joined, ungated=int(interim),
                         stays_home=lambda unmarked=unmarked: None if unmarked[0] else self._stays_home(),
                         first_audio=(lambda: self._mark("tts_first_audio")) if first else None,
                         first_queued=(lambda: self._mark("tts_first_queued")) if first else None)
                     first = False
                     if not heard:
                         return False
+                    if self.held:  # nothing more of this reply is said
+                        return True
                     if not interim:
                         self.heard_len = max(self.heard_len, end_pos)
             interim = False
@@ -592,7 +618,7 @@ class VoiceCore:
                  barge_pause: bool = True, open_room: bool = False,
                  on_event: Callable[[str, str], None] | None = None,
                  stale_turn_s: float = STALE_TURN_S, wait_sign_s: float = WAIT_SIGN_S,
-                 clock: Callable[[], float] = time.perf_counter,
+                 clock: Callable[[], float] = lambda: time.perf_counter(),  # looked up at each use: tests make up time
                  sleep: Callable[[float], Awaitable[None]] = asyncio.sleep) -> None:
         # Told what the loop is doing, for a state display or a microphone gate: ("turn", "start" | the outcome),
         # ("speech", "start" | "end") around each playback, ("cut", "") when a speaker interrupts,
@@ -627,6 +653,7 @@ class VoiceCore:
         self._child_training: ChildTraining | None = None
         self._captures: dict[str, RawAudioCapture | None] = {}  # each speaker's microphone track in the open recording
         self._off_record: dict[int, bool] = {}  # requests under way that were said off the record, by their sound
+        self._unrecorded: set[str] = set()  # what an off-the-record turn left to be said later: not recorded then either
         self._floor = asyncio.Lock()  # one reply voice
         self._playing = False
         self._guard_s, self._muted_until, self._drain_timeout_s = guard_s, 0.0, drain_timeout_s
@@ -662,14 +689,17 @@ class VoiceCore:
         # This microphone hears a whole room (a television, people talking to each other), not one person's telephone: words
         # without the wake phrase end an answer being worked on only when the voice is clearly the asker's.
         self._open_room = open_room
-        self._untold: dict[str, list[tuple[str, Cap, float, bool]]] = {}  # person -> [(reply, caps, expiry, stays home), ...] talked over while acting
+        # person -> [(reply, caps, expiry, asked alone, stays home), ...] talked over while acting
+        self._untold: dict[str, list[tuple[str, Cap, float, bool, bool]]] = {}
         # Spoken-reply limits in words (None: no limit). The reply is only ever cut, never lengthened; see reply_budget.
         self._reply_target, self._reply_absolute, self._reply_detail = reply_target_words, reply_absolute_words, reply_detail_words
         self._abandoned = self._mic_closed = 0
         self._spoken_question: str | None = None
         self._ack_owed: dict[str, str] = {}  # identity -> a "Yes?" held back because more words seemed to follow
-        # identity -> (unspoken rest, expiry, detail, caps of the turn it came from, may go to a hosted voice): "go on" speaks it
-        self._rest: dict[str, tuple[str, float, bool, Cap, bool]] = {}
+        # identity -> (unspoken rest, expiry, detail, caps of the turn it came from, whether that was alone,
+        # whether it stays home): "go on" speaks it
+        self._rest: dict[str, tuple[str, float, bool, Cap, bool, bool]] = {}
+        self._rest_audience: dict[str, Audience] = {}  # identity -> who else heard the reply that ``_rest`` is the rest of
         self._speaker_streams: dict[str, SpeakerStream] = {}  # which stream registered each speaker (a rejoin replaces it)
         self._unfinished_wait_s = unfinished_wait_s  # how much longer to wait for the rest of a sentence that trails off (0: not)
         self._stream_first = stream_first_sentence  # speak the reply's first sentence while the brain writes the rest
@@ -851,6 +881,8 @@ class VoiceCore:
         if callable(set_room := getattr(self._brain, "set_household_notify_sink", None)):
             set_room(self._on_household_notify)
         self._tell("ready")
+        if callable(learn := getattr(self._brain, "learn_device_mode", None)):
+            self._keep(cast(Callable[[], Coroutine[Any, Any, None]], learn)())  # until it has answered, a device's sound is not recorded
         try:
             async for stream in transport.streams():
                 t = asyncio.create_task(self._serve(transport, stream))
@@ -1122,7 +1154,7 @@ class VoiceCore:
                         capture.close()
                         capture, capture_log = self._capture(who), self._audio_log
                         self._captures[who.identity] = capture
-                if capture is not None and not self._recording_stopped:
+                if capture is not None and not self._recording_stopped and not self._device_off_record:
                     capture.write(frame)  # best effort: a write failure stops the capture, not the call
                 loop_now = asyncio.get_running_loop().time()
                 if not self._policy.listen(who, playing=self._playing or loop_now < self._muted_until):
@@ -1664,16 +1696,28 @@ class VoiceCore:
         audio_log = self._audio_log
         reply_from = audio_log.reply.bytes_written if audio_log is not None else 0
         own_from = transport.recording_mark()
+        held = self._held_for_later()
         try:
             await self._answer_turn(transport, who, utt, *args, **kwargs)
         finally:
-            if self._off_record.pop(id(utt), False):
+            said_off = self._off_record.pop(id(utt), False)
+            if said_off:
+                self._unrecorded |= self._held_for_later() - held
+            if said_off or self._device_off_record:  # also the first turn, before which the setting was not known
                 if (capture := self._captures.get(who.identity)) is not None:
                     capture.forget(utt)
                 if audio_log is not None:
                     audio_log.reply.erase(reply_from)
                     audio_log.event("forgotten", identity=who.identity)
                 transport.forget_recording(utt, own_from)
+
+    def _held_for_later(self) -> set[str]:
+        return {r[0] for r in self._rest.values()} | {e[0] for entries in self._untold.values() for e in entries}
+
+    @property
+    def _device_off_record(self) -> bool:
+        """The brain says that this device is set off the record: a standing setting, not something said."""
+        return bool(getattr(self._brain, "keeps_no_sound", False))
 
     async def _answer_turn(self, transport: Transport, who: Speaker, utt: bytes,
                     bg_tasks: set[asyncio.Task[None]] | None = None, *, speech_end: float | None = None,
@@ -1791,7 +1835,7 @@ class VoiceCore:
             mark("stt_end")
         if OFF_THE_RECORD.search(text):
             self._off_record[id(utt)] = True  # read by ``_turn``, which holds ``utt`` until then
-        if self._child_training is not None and not self._recording_stopped:
+        if self._child_training is not None and not self._recording_stopped and not self._device_off_record:
             training_reply = self._child_training.handle(who.identity, who.ceiling, text, utt)
             if training_reply is not None:
                 async with self._floor:
@@ -1946,11 +1990,18 @@ class VoiceCore:
         if stop_core:
             self._gate.close_window(room_who.identity)
             self._gate.close_window(who.identity)
+        audience = await self._audience(transport, room_who.identity)
+        others_listening = audience != ()
+
+        async def joined() -> bool:  # asked again just before anything of an answer is spoken
+            return _somebody_joined(audience, await self._audience(transport, room_who.identity))
         held = self._rest.pop(who.identity, None)  # the rest of a long reply: "go on" speaks it, anything else drops it
         voice = await self._voice_id.identify(utt) if self._voice_id is not None else None
         # The account is the transport's authenticated identity (never what was said): the brain may name the speaker with it.
         access = replace(access_for(who.ceiling, voice), person=who.identity)
         held_go_on = False
+        if held is not None and held[4] and others_listening:
+            held = None  # somebody joined: the rest of a reply that began without them is not read out to them
         if held is not None and held[1] > time.monotonic() and is_continue(text):
             held_go_on = True
             if check is not None and (check.mixed or check.score is None or check.score < self._rest_min_score):
@@ -1958,7 +2009,9 @@ class VoiceCore:
                 # rest is dropped, and the turn goes to the core with the check, which counts a failed check.
                 log.info("held reply not spoken: the voice check did not pass")
             elif not held[3] & ~access.caps:  # a lower voice on the account is not read the rest of a higher turn's reply
-                return await self._speak_rest(transport, who, held[0], held[2], access.caps, stays_home=held[4])
+                if held[0] in self._unrecorded:
+                    self._off_record[id(utt)] = True
+                return await self._speak_rest(transport, who, held[0], held[2], access.caps, alone=held[4], stays_home=held[5])
             else:
                 log.info("held reply not spoken: this voice holds fewer capabilities than the turn it came from")
         if is_superseded() and state is not None and state.pending:  # they went on speaking before anybody was asked
@@ -1985,6 +2038,10 @@ class VoiceCore:
             kwargs["check"] = check
         if known is not None and getattr(self._brain, "accepts_known_by", False):
             kwargs["known_by"] = known
+        if others_listening and getattr(self._brain, "accepts_others_listening", False):
+            kwargs["others_listening"] = True
+        if (company := _company(audience)) is not None and getattr(self._brain, "accepts_company", False):
+            kwargs["company"] = company
         if getattr(self._brain, "accepts_voice_context", False):
             if self._gate.switchable:  # without it the core offers no way to change the mode
                 kwargs["listening_mode"] = self._gate.mode  # the model is told what the call is doing, not left to guess
@@ -2017,17 +2074,22 @@ class VoiceCore:
             entries = self._untold.get(who.identity)
             if entries:
                 now = self._clock()
-                ready = [e for e in entries if e[2] > now and not e[1] & ~access.caps]
-                kept = [e for e in entries if e[2] > now and (e[1] & ~access.caps)]
+                fresh = [e for e in entries if e[2] > now]
+                ready = [e for e in fresh if not e[1] & ~access.caps]
+                kept = [e for e in fresh if e not in ready]
                 if kept:
                     self._untold[who.identity] = kept
                 else:
                     self._untold.pop(who.identity, None)
                 if ready:
                     taken_untold.extend(ready)
+                    if any(e[0] in self._unrecorded for e in ready):
+                        self._off_record[id(utt)] = True
                     ordered = sorted(ready, key=lambda e: 0 if _is_action_failure(e[0]) else 1)
-                    told = " ".join(e[0] for e in ordered) + " "
-                    permit.note(any(e[3] for e in ready))
+                    lines = [(UNTOLD_FAILED if _is_action_failure(e[0]) else UNTOLD_RESULT) if e[3] and others_listening else e[0]
+                             for e in ordered]
+                    told = " ".join(dict.fromkeys(lines)) + " "
+                    permit.note(any(e[4] for e in ready))
             return told + start
 
         def restore_untold() -> None:
@@ -2045,7 +2107,7 @@ class VoiceCore:
         interim = getattr(self._brain, "accepts_interim", False)
         if stream or interim or self._wait_sign_s > 0:
             early = _EarlyReply(self, transport, self._reply_detail if detail else self._reply_target, mark, who.identity,
-                                stays_home=reply_kept, is_superseded=is_superseded, on_talk=set_talk)
+                                stays_home=reply_kept, is_superseded=is_superseded, on_talk=set_talk, joined=joined)
             early_holder.append(early)
             if stream:
                 kwargs["on_delta"] = lambda delta, e=early: e.feed(with_untold(delta))
@@ -2103,7 +2165,8 @@ class VoiceCore:
                     past.append(_Turn(access.caps, text, reply or None))
                     del past[:-HISTORY_TURNS]
                 if reply:
-                    self._untold.setdefault(who.identity, []).append((reply, access.caps, self._clock() + UNTOLD_S, permit.stays_home))
+                    self._untold.setdefault(who.identity, []).append(
+                        (reply, access.caps, self._clock() + UNTOLD_S, not others_listening, permit.stays_home))
                 log.info("detached action turn finished for %s", who.identity)
                 return "superseded"
             if not reply:
@@ -2116,9 +2179,10 @@ class VoiceCore:
                 return "no_reply"
             notice_heard = False
             try:
+                answer = reply
                 reply = with_untold(reply) if told is None else told + reply
-                reply = self._fit(who.identity, reply, detail=detail, verbatim=verbatim, caps=access.caps,
-                                  stays_home=permit.stays_home)
+                reply = self._fit(who.identity, reply, detail=detail, verbatim=verbatim, caps=access.caps, alone=not others_listening,
+                                  audience=audience, stays_home=permit.stays_home)
                 defer_notice = last_question(plain_speech(reply)) is not None and who.identity not in self._rest
                 if not defer_notice and callable(take_notice := getattr(self._brain, "take_notice", None)):
                     notice_text = str(take_notice(who.identity))
@@ -2130,6 +2194,7 @@ class VoiceCore:
                 said = f"{reply} {notice_text}" if notice_text else reply
                 if early is not None and early.first is not None:  # the first sentence is already playing: add the rest
                     heard = await early.finish(said)
+                    waiting = early.held
                 else:
                     talk = _Talk()
                     set_talk(talk)
@@ -2139,7 +2204,11 @@ class VoiceCore:
                         mark("tts_start")
                         heard = await self._speak(transport, said, stays_home=reply_kept, talk=talk,
                                                   first_audio=lambda: mark("tts_first_audio"),
-                                                  first_queued=lambda: mark("tts_first_queued"))
+                                                  first_queued=lambda: mark("tts_first_queued"), joined=joined)
+                    waiting = talk.held
+                if waiting:  # "waiting" was said instead: the answer is not heard, and is kept for when they are alone
+                    heard = False
+                    self._hold(who.identity, answer, access.caps, stays_home=permit.stays_home)
                 notice_heard = heard
                 untold_heard = heard
                 if heard and turn is not None:  # an answer that was cut before it was heard is not remembered
@@ -2161,7 +2230,13 @@ class VoiceCore:
             del past[:-HISTORY_TURNS]
         return "heard" if heard else "cut"
 
-    def _fit(self, identity: str, reply: str, *, detail: bool, verbatim: bool, stays_home: bool, caps: Cap = Cap.NONE) -> str:
+    def _hold(self, identity: str, answer: str, caps: Cap, *, stays_home: bool) -> None:
+        """An answer that somebody joined before: told with the next one, as what came of a request made alone is."""
+        self._rest.pop(identity, None)
+        self._untold.setdefault(identity, []).append((answer, caps, self._clock() + UNTOLD_S, True, stays_home))
+
+    def _fit(self, identity: str, reply: str, *, detail: bool, verbatim: bool, stays_home: bool, caps: Cap = Cap.NONE,
+             alone: bool = True, audience: Audience = ()) -> str:
         """The part of ``reply`` to speak now. A game ruling is spoken whole; otherwise a reply over the limit is cut at a
         sentence boundary with an offer to go on, and the rest is kept for "go on" (never lengthened, never padded)."""
         self._rest.pop(identity, None)
@@ -2170,18 +2245,29 @@ class VoiceCore:
         target = self._reply_detail if detail else self._reply_target
         fitted = budget(reply, target, absolute_for(target, None if detail else self._reply_absolute))
         if fitted.cut:
-            self._rest[identity] = (fitted.rest, time.monotonic() + REST_TTL_S, detail, caps, stays_home)
+            self._rest[identity] = (fitted.rest, time.monotonic() + REST_TTL_S, detail, caps, alone, stays_home)
+            self._rest_audience[identity] = audience
             log.info("reply cut to its word limit (target %d)", target)
         return fitted.say
 
     async def _speak_rest(self, transport: Transport, who: Speaker, rest: str, detail: bool, caps: Cap = Cap.NONE, *,
-                          stays_home: bool) -> str:
+                          stays_home: bool, alone: bool = True) -> str:
         """"Go on": speak the next chunk of the held reply without asking the model again."""
-        chunk = self._fit(who.identity, rest, detail=detail, verbatim=False, caps=caps, stays_home=stays_home)
+        before = self._rest_audience.get(who.identity, () if alone else None)
+        chunk = self._fit(who.identity, rest, detail=detail, verbatim=False, caps=caps, alone=alone, audience=before,
+                          stays_home=stays_home)
+
+        async def joined() -> bool:
+            return _somebody_joined(before, await self._audience(transport, who.identity))
+
+        talk = _Talk()
         async with self._floor:
             permit = VoicePermit(stays_home=stays_home)
             permit.claim_notice()  # said with the start of the reply
-            heard = await self._speak(transport, chunk, stays_home=lambda: _kept(permit))
+            heard = await self._speak(transport, chunk, stays_home=lambda: _kept(permit), talk=talk, joined=joined)
+        if talk.held:
+            heard = False
+            self._hold(who.identity, rest, caps, stays_home=stays_home)
         self._spoken_question = last_question(plain_speech(chunk)) if heard and who.identity not in self._rest else None
         self._gate.touch(who.identity)
         if heard:
@@ -2215,6 +2301,22 @@ class VoiceCore:
         if transport is None:
             return
         self._keep(self._announce(transport, account, kind, text))
+
+    async def _audience(self, transport: Transport, account: str) -> Audience:
+        """Who besides ``account`` is in the call now, with a microphone or without. Only a transport that says it knows
+        (``knows_listeners``) is asked: in a room at home everybody present is trusted. Who sits beside a caller, and who
+        joins while a part of a reply is being played, is not known here."""
+        if not transport.capabilities().knows_listeners:
+            return ()
+        try:
+            # Somebody nothing explains yet may take seconds to look up, and is not ``account``: no need to wait for it.
+            roster = await asyncio.wait_for(transport.roster(), ROSTER_S)
+        except Exception as e:  # noqa: BLE001 - a call that cannot say who is there is taken for one with others in it
+            log.warning("who is in the call is not known: %s", type(e).__name__)
+            return None
+        if roster is None:
+            return None
+        return tuple(sorted("?" if s is None else s.identity.lower() for s in roster if s is None or s.identity.lower() != account.lower()))
 
     async def _announcement_text(self, transport: Transport, account: str, kind: str, text: str,
                                  *, household: bool = False) -> str:
@@ -2316,10 +2418,12 @@ class VoiceCore:
     async def _speak(self, transport: Transport, reply: str, *, stays_home: Callable[[], VoicePermit | None],
                      first_audio: Callable[[], None] | None = None,
                      first_queued: Callable[[], None] | None = None, pieces: AsyncIterator[str] | None = None,
-                     talk: _Talk | None = None) -> bool:
+                     talk: _Talk | None = None, joined: Callable[[], Awaitable[bool]] | None = None, ungated: int = 0) -> bool:
         """True if the whole reply was heard; False if a barge-in cut it. ``pieces`` (instead of ``reply``) is a reply
         that is still arriving: each piece is synthesized as it comes, into the same playback. ``stays_home`` is asked before
-        each piece: the reply's permit when it has to be said at home, else None. A ``KeptHomeLine`` always has to."""
+        each piece: the reply's permit when it has to be said at home, else None. A ``KeptHomeLine`` always has to.
+        ``joined`` is asked before the first sound of each piece but the first ``ungated``: if it says so, ``WAITING_TEXT``
+        is said instead of that piece and all after it, and ``talk.held`` is set (the True returned is then about that line)."""
         if self._replies_held and not (talk is not None and talk.announcement):
             return False
 
@@ -2328,12 +2432,22 @@ class VoiceCore:
         async def whole() -> AsyncIterator[str]:
             yield reply
 
+        async def waits(ask: Callable[[], Awaitable[bool]] | None) -> bool:
+            """Whether somebody joined, so that the answer waits and ``WAITING_TEXT`` is said in place of it."""
+            if ask is None or not await ask():
+                return False
+            spoken.talk.held = True
+            spoken.words += echo_words(WAITING_TEXT)
+            spoken.asked = False
+            return True
+
         async def say() -> None:
             try:
                 audio_bytes = 0
-                audio_log = self._audio_log if not self._recording_stopped else None
+                audio_log = self._audio_log if not (self._recording_stopped or self._device_off_record) else None
                 if audio_log is not None:
                     audio_log.event("reply_start", offset_bytes=audio_log.reply.bytes_written)
+                ask, free = joined, ungated
                 async for part in source:
                     if pieces is not None:
                         part = plain_speech(part)
@@ -2352,8 +2466,21 @@ class VoiceCore:
                             part = NOT_KEPT_HOME + part
                     # spoken_times writes English words, so it is only for a core that answers in English.
                     said = spoken_times(part) if getattr(self._brain, "english_replies", True) else part
-                    async with closing_stream(voice(said)) as chunks:  # closed at once when cut
-                        async for chunk in chunks:
+                    gated, free = ask is not None and free <= 0, free - 1
+                    held = checked = False
+
+                    if held := gated and await waits(ask):  # before synthesis, and again before the first sound: synthesis takes a while
+                        said, ask = WAITING_TEXT, None
+                    sound = voice(said)
+                    try:
+                        while (chunk := await anext(sound, None)) is not None:
+                            if chunk and not checked:
+                                checked = True
+                                if not held and (held := gated and await waits(ask)):
+                                    if isinstance(sound, AsyncGenerator):
+                                        await sound.aclose()
+                                    ask, sound = None, voice(WAITING_TEXT)
+                                    continue
                             if chunk and self._play_start is None:
                                 self._play_start, self._play_gen = asyncio.get_running_loop().time(), self._play_gen + 1
                             if not audio_bytes and chunk and first_audio is not None:
@@ -2365,6 +2492,11 @@ class VoiceCore:
                                 first_queued()
                             if audio_log is not None and not self._recording_stopped:
                                 audio_log.reply.write(chunk)
+                    finally:  # closed at once when cut: a hosted voice must not keep its connection open
+                        if (aclose := getattr(sound, "aclose", None)) is not None:
+                            await aclose()
+                    if held:
+                        break
                 log.info("reply synthesis queued bytes=%d", audio_bytes)
                 if audio_log is not None and not self._recording_stopped:
                     audio_log.event("reply_queued", offset_bytes=audio_log.reply.bytes_written)

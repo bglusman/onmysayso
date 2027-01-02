@@ -818,7 +818,7 @@ def test_policy_sees_place_fact_and_can_restrict_away_place(tmp_path: Path) -> N
     )
     base_facts = dict(
         ceiling="adult", device_user="Person One", is_gateway=False, mode="normal", guest_hint=False,
-        limit=None, speaker_state="none", speaker_person=None, speaker_ceiling="unknown", speaker_caps=0,
+        limit=None, speaker_state="none", speaker_person=None, speaker_ceiling="unknown", speaker_caps=0, others_listening=False,
         playing=False, turn_source=None, voice_recognized=False,
     )
     home_out = disp.decide("turn_access", TurnAccessFacts(**base_facts, place="home")).value
