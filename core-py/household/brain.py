@@ -2300,7 +2300,7 @@ class HouseholdBrain:
                 for route in load_builtin_routes(active_routes, target_picker=dec.target_picker, skill_settings=cfg.skills):
                     if self.announce_ha_only and route.name == ANNOUNCE_SKILL.name:
                         continue
-                    if route.form is not None and route.name not in merged:
+                    if route.form is not None and not route.form.picked_only and route.name not in merged:
                         merged.register(route)
                 self._skills = merged
             validate_skills(self._skills)
