@@ -122,6 +122,9 @@ client                                   server
 - `input: "game_timeout"`: gateway-only silence report after the voice client has waited for speech. It carries
   an attested `speaker`, no `text` and no audio. The server scores hesitation only when an active game has a human
   due to speak; otherwise the reply completes without text. A non-gateway device gets `error{bad_message}`.
+- `privacy_hint` set to `private` or `off_the_record` is a setting, not something said: besides setting the mode, it keeps the
+  words from the core's extra online models (the second chat model, the online decision model). The same words spoken aloud do
+  not. The main chat model gets them either way.
 - `privacy_hint`: optional `normal | private | off_the_record | guest | teen | restricted`. `teen` and `restricted`
   are a gateway's own ceiling for the speaker: they lower what the server grants and never raise it (on a non-gateway
   device they make a guest turn). A server that does not know a value rejects the message. See "Privacy" below. A new
