@@ -21,10 +21,16 @@ from onmysayso_voice.transport import VoiceCore
 from onmysayso_voice.transport.fake import FakeTransport, StubSynthesizer, StubTranscriber
 from onmysayso_voice.transport.types import KeptHomeLine, VoicePermit
 sys.path.append(str(Path(__file__).resolve().parent))
-from test_stream_first_sentence import ADULT, LONG, run, say, sentence
+from test_stream_first_sentence import ADULT, LONG, drive, say, sentence
 
 KEY = "fake-key-for-tests"
 HOSTED = 1234  # the level of the fake service's audio
+
+
+def run(core, t, script) -> None:
+    """On the real clock, not the made-up one: the hosted voice fetches on a thread of its own, and a made-up clock jumps
+    past its time limit whenever that thread has not answered yet."""
+    asyncio.run(asyncio.wait_for(drive(core, t, script), 20))
 
 
 class Answer:
