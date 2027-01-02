@@ -178,6 +178,13 @@ PARITY: dict[str, dict[str, str]] = {
         "matrix_chat": "yes",
         "web": "hold-to-talk: button already means addressed",
     },
+    "talk_button": {  # start listening with no wake word; press again or silence ends it
+        "esphome": "yes",
+        "local": "yes",
+        "matrix_call": "gap: a call has no button or talk key",
+        "matrix_chat": "typed: there is no voice",
+        "web": "hold-to-talk: the button is the only way to speak",
+    },
     "wake_phrase_joined_words": {
         "esphome": "yes",
         "local": "yes",
@@ -1039,6 +1046,49 @@ def _prove_followup_voice(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, sat: 
     assert brain.calls[1]["kw"].get("turn_source") == "followup"
 
 
+def _prove_talk_button(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, sat: str) -> None:
+    """The button (or talk key) of the real session, on that app's own fake hardware: heard and answered with no wake word."""
+    app = "esphome-satellite" if sat == "esphome" else "local-satellite"
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1] / "apps" / app / "tests"))
+    brain = RecordingBrain("ok")
+    phrase = "what time is it"
+
+    async def esphome() -> None:
+        from espfakes import FakeDevice, Stt, Tts, config, noise, until
+
+        dev = FakeDevice()
+        session = EspSession(config(), environ={}, stt=Stt(phrase), tts=Tts(), brain=brain, vad_factory=_DummyVad,
+                             make_client=dev.client, retry_s=0.02)
+        task = asyncio.create_task(session.run())
+        try:
+            await until(lambda: session.transport.problem != "connecting")
+            await dev.wake(None)  # the button: no wake word
+            await dev.say(noise(0.7))
+            await until(lambda: bool(brain.calls))
+        finally:
+            session.quit()
+            await asyncio.wait_for(task, 10)
+
+    async def local() -> None:
+        from satfakes import FakeRoom, Stt, Tts, config, noise, parts, until
+
+        room = FakeRoom()
+        session = LocalSession(config(), room, stt=Stt(phrase), tts=Tts(), brain=brain, **parts())
+        task = asyncio.create_task(session.run())
+        try:
+            await until(lambda: session.transport.audio.up)
+            await session.press()
+            room.speak(np.concatenate([noise(0.6, 0.2), np.zeros(16000, "<i2")]))
+            await until(lambda: bool(brain.calls))
+        finally:
+            session.quit()
+            await asyncio.wait_for(task, 5)
+
+    asyncio.run(esphome() if sat == "esphome" else local())
+    assert brain.calls[0]["text"] == phrase
+    assert "turn_source" not in brain.calls[0]["kw"]  # a press: the core is not asked whether it was meant for it
+
+
 def _prove_wake_joined_voice(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, sat: str) -> None:
     core = _wire_for_satellite(monkeypatch, tmp_path, sat, RecordingBrain(), wake_word="required", wake_phrases=["say so"])
     assert core._gate.admit("u1", "SaySo, turn on the light", b"").text == "turn on the light"
@@ -1615,6 +1665,8 @@ for _sat in ("esphome", "local", "matrix_call"):
     PROOFS[("announcements_receive", _sat)] = lambda mp, tp, s=_sat: _prove_announcements_receive_voice(mp, tp, s)
     PROOFS[("barge_in", _sat)] = lambda mp, tp, s=_sat: _prove_barge_in_voice(mp, tp, s)
     PROOFS[("followup_listening", _sat)] = lambda mp, tp, s=_sat: _prove_followup_voice(mp, tp, s)
+    if _sat != "matrix_call":
+        PROOFS[("talk_button", _sat)] = lambda mp, tp, s=_sat: _prove_talk_button(mp, tp, s)
     PROOFS[("wake_phrase_joined_words", _sat)] = lambda mp, tp, s=_sat: _prove_wake_joined_voice(mp, tp, s)
     PROOFS[("wake_word_stripped_in_always", _sat)] = lambda mp, tp, s=_sat: _prove_wake_stripped_always(mp, tp, s)
     PROOFS[("debug_recording", _sat)] = lambda mp, tp, s=_sat: _prove_debug_recording(mp, tp, s)
