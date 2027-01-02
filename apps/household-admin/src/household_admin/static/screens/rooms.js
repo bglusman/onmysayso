@@ -143,9 +143,10 @@ function steps(data, go, again) {
     clearInterval(watch);
     const there = (await read("satellites.list")).satellites.some((s) => s.name === draft.name);
     const name = draft.name;
-    draft = fresh();
     toast(there ? `${name} is in. Restart the assistant when it suits you.` : "The code was not used in time.", { bad: !there });
-    return go(there ? "/rooms" : "/rooms/new");
+    if (!there) { draft.code = null; return again(); } // what was typed stays: a new code is one press away
+    draft = fresh();
+    return go("/rooms");
   }, 2000);
   return [...head, h("div.code", {}, qrPicture(c.picture), h("div", {}, h("p", {}, "On the new device, open"), h("p", {}, h("code", {}, c.address.split("#")[0])), h("p", {}, "and type"), h("p.the-code.big", {}, c.code), h("p.small", {}, `Or scan the picture. It works until ${new Date(c.expires_at * 1000).toLocaleTimeString(undefined, { hour: "2-digit", minute: "2-digit" })}, once.`))),
     !c.reachable && h("p.note.boxed", {}, chip("some", "Only on this computer"), " This page listens on this computer alone, so another device cannot open the address. Start the program with --allow-origin or --host for that, or open the address here and carry the file over."),

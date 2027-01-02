@@ -187,6 +187,8 @@ if [ "$part" = "site" ]; then
   # except where ADMIN_BROWSERS asks for one, as CI does.
   step "contrast of the website" uv run --locked --package household-admin --group browser pytest -q \
     apps/household-admin/tests/browser/test_contrast.py::test_every_page_of_the_website
+  step "the website with keys and a screen reader" uv run --locked --package household-admin --group browser pytest -q \
+    apps/household-admin/tests/browser/test_site_for_everybody.py
 fi
 if [ -z "$part" ] || [ "$part" = "core" ]; then
   step "Python core tests" uv run python -m checks.pytest_parts run-suite --jobs "$pytest_jobs" ${durations_args[@]+"${durations_args[@]}"} -- -q core-py/tests
