@@ -609,16 +609,16 @@ class PersistentTimerScheduler:
         if self._on_ringing is not None:
             self._on_ringing(device_id)
 
-    def tell_unsaid(self, owner: str) -> list[tuple[str, str, float, str]]:
-        """Reminders that came without their words because others were there: ``(label, wall time, due, tz)``. Told once."""
+    def tell_unsaid(self, owner: str) -> list[tuple[str, str, float, str, str]]:
+        """Reminders that came without their words because others were there: ``(label, wall time, due, tz, who set it)``. Told once."""
         with self._db_lock:
             if self._closed or _is_nobody(owner):
                 return []
             with self._db:
-                rows = self._db.execute(f"SELECT id, label, wall_time, due_epoch, tz FROM {_TABLE} WHERE unsaid != 0 AND label != '' AND (target_owner = ? OR (owner = ? AND target_owner = '')) "
+                rows = self._db.execute(f"SELECT id, label, wall_time, due_epoch, tz, owner FROM {_TABLE} WHERE unsaid != 0 AND label != '' AND (target_owner = ? OR (owner = ? AND target_owner = '')) "
                                         "ORDER BY due_epoch ASC", (owner, owner)).fetchall()
                 self._db.executemany(f"UPDATE {_TABLE} SET unsaid = 0 WHERE id = ?", [(r[0],) for r in rows])
-        return [(str(r[1]), str(r[2]), float(r[3]), str(r[4])) for r in rows]
+        return [(str(r[1]), str(r[2]), float(r[3]), str(r[4]), str(r[5])) for r in rows]
 
     def set_waiting_on_tool(self, device_id: str, conn: NotifyTarget, *, waiting: bool) -> None:
         """A turn on ``conn`` started (or finished) running a tool. While it waits, a due timer is delivered to it as if it
@@ -1273,6 +1273,7 @@ class DeviceTimers:
         cancel: CancelHandle | None = None,
         known_people: Mapping[str, str] | None = None,
         remind_others_fn: Callable[[], bool] | None = None,
+        said_back: threading.Event | None = None,
         room: str | None = None,
         ids: Mapping[str, str] | None = None,
         stop_rule: Callable[[bool, bool, int], str] | None = None,
@@ -1292,6 +1293,7 @@ class DeviceTimers:
         self._cancel = cancel
         self._known_people: dict[str, str] = dict(known_people or {})
         self._remind_others_fn = remind_others_fn
+        self._said_back = said_back or threading.Event()  # set: words somebody else gave were read out
         self._lock = threading.Lock()
         self._made: list[int] = []
         self._pending: list[tuple[int, str]] = []
@@ -1355,6 +1357,8 @@ class DeviceTimers:
                 if to_change:
                     continue
                 r["label"] = ""
+            if r["label"] and r["owner"] != self._entries_owner:
+                self._said_back.set()
             if r["target_owner"] and r["target_owner"] != self._entries_owner:
                 r["target_name"] = self._scheduler.name_of(str(r["target_owner"]))
             out.append(r)
@@ -1417,7 +1421,10 @@ class DeviceTimers:
         """ "It was: check the oven, at 5:00 PM.": only to the person themselves, when their voice is known."""
         if self._quiet or self._visitor:
             return ""
-        told = [f"{label}, at {format_clock(*hm)}" if (hm := hour_minute(wt)) else label for label, wt, _due, _tz in self._scheduler.tell_unsaid(self._entries_owner)]
+        unsaid = self._scheduler.tell_unsaid(self._entries_owner)
+        if any(setter != self._entries_owner for *_, setter in unsaid):
+            self._said_back.set()
+        told = [f"{label}, at {format_clock(*hm)}" if (hm := hour_minute(wt)) else label for label, wt, _due, _tz, _setter in unsaid]
         return f"Your last reminder{'s were' if len(told) > 1 else ' was'}: {'; '.join(told)}." if told else ""
 
     def set(self, seconds: int, label: str = "") -> int:

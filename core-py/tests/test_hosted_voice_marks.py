@@ -8,6 +8,7 @@ from __future__ import annotations
 import asyncio
 import dataclasses
 import sys
+import threading
 import time
 from pathlib import Path
 from typing import Any
@@ -21,8 +22,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from household.brain import HouseholdBrain, _BrainAnnounceHost
 from household.config import parse_config
 from household.decisions import HostedVoiceFacts, decide, unwrap_decision
-from household.timers import PersistentTimerScheduler
-from test_context_private import ALICE, SECRET, TINA, House, ScriptedModel, join, say
+from household.timers import DeviceTimers, PersistentTimerScheduler
+from test_context_private import ALICE, BOB, SECRET, TINA, House, ScriptedModel, join, say
 from test_everyday_skills_together import KAEL, _Conn
 from test_gateway_ws import _WSSession
 from web_client.server import HostedVoiceText
@@ -257,6 +258,70 @@ def test_a_game_line_that_says_back_what_was_half_heard_is_not_marked(tmp_path: 
             assert "my diagnosis" in said[0][0] and not said[0][1], said
 
     house.run(case)
+
+
+class _Repeats(ScriptedModel):
+    """Says again what its prompt holds of the question."""
+
+    def chat(self, messages: list[dict[str, Any]], tools: list[dict[str, Any]], *, cancel: Any = None, **_kw: Any) -> Any:
+        if messages[-1]["content"] != "what did you just say":
+            return super().chat(messages, tools, cancel=cancel)
+        return iter([("text", "You heard: " + (QUESTION if QUESTION in str(messages) else "nothing"))])
+
+
+def test_a_later_reply_that_can_repeat_a_quoted_question_is_not_marked(tmp_path: Path) -> None:
+    house = House(tmp_path)
+    house.local = house.brain._local_llm = _Repeats("local")
+
+    async def case() -> None:
+        async with _WSSession(house.app) as a, _WSSession(house.app) as t:
+            await join(a, ALICE)
+            await join(t, TINA)
+            await say(a, "Start the game of questions now", account=ALICE)
+            await say(a, "Two on separate devices", account=ALICE)
+            await say(t, "I am ready", account=TINA)
+            await say(a, "Why do you ask?", account=ALICE)
+            await say(t, QUESTION, account=TINA)
+            await say(a, "pause the game", account=ALICE)
+            await say(a, "continue the game", account=ALICE)
+            await say(a, "stop the game", account=ALICE)
+            said = await lines(a, "what did you just say", account=ALICE)
+            assert said == [("You heard: " + QUESTION, False)], "the house hears it as before, in its own voice"
+        kept = [text for text, _, _ in house.rows()]
+        assert "(I repeated something said here.)" in kept, kept
+        assert not any(text.startswith("Back to the game") and QUESTION in text for text in kept), "memory outlives the connection"
+
+    house.run(case)
+
+
+# ------------------------------------------------------------------ what somebody else gave to remember
+
+def test_a_reminder_somebody_else_set_is_listed_in_the_house_voice(tmp_path: Path) -> None:
+    house = House(tmp_path)
+
+    async def case() -> None:
+        async with _WSSession(house.app) as a, _WSSession(house.app) as b:
+            await join(a, ALICE)
+            await join(b, BOB)
+            await say(a, "remind Bob to water the ferns at 11 pm", account=ALICE)
+            own = await lines(a, "what reminders do I have", account=ALICE)
+            assert all(marked for _, marked in own) and "ferns" in own[0][0], own
+            theirs = await lines(b, "what reminders do I have", account=BOB)
+            assert "ferns" in theirs[0][0] and not any(marked for _, marked in theirs), theirs
+
+    house.run(case)
+
+
+@pytest.mark.parametrize("setter,others", [("bob", True), ("alice", False)])
+def test_telling_the_words_of_a_reminder_somebody_else_set_is_noted(tmp_path: Path, setter: str, others: bool) -> None:
+    sched = PersistentTimerScheduler(tmp_path / "t.sqlite", may_say_hosted=lambda: True)
+    eid = sched.set_entry("d1", kind="reminder", due_epoch=time.time() + 60, label="water the ferns", owner=setter,
+                          target_owner="alice" if others else "")
+    with sched._db:
+        sched._db.execute("UPDATE timers SET unsaid = 1 WHERE id = ?", (eid,))
+    heard = threading.Event()
+    assert "ferns" in DeviceTimers(sched, "d1", "alice", said_back=heard).tell_unsaid()
+    assert heard.is_set() is others
 
 
 # ------------------------------------------------------------------ programs

@@ -3387,7 +3387,7 @@ class HouseholdBrain:
         if not state.smoke and attested_acct and isinstance(conn_room, str) and conn_room:
             state.game_accounts.add(attested_acct)
         grown_ups_only = decision.child and not self._cfg.questions_allow_children  # not offered, described or started
-        said_back = threading.Event()  # set: a line of this turn repeats what somebody said
+        said_back = threading.Event()  # set: a line of this turn repeats what somebody else said
         room_questions = (
             RoomQuestions(self.questions, device.device_id, conn_room, attested_acct,
                           review_allowed=decision.profile == ProfileName.ADULT and decision.allows(Cap.HOSTED_MODELS),
@@ -3467,7 +3467,7 @@ class HouseholdBrain:
 
         device_timers = DeviceTimers(
             self._sched, device.device_id, timer_owner, quiet=timer_quiet, cancel=cancel,
-            known_people=self._known_people, remind_others_fn=_may_remind_others, room=mic_room, ids=self._people_ids,
+            known_people=self._known_people, remind_others_fn=_may_remind_others, said_back=said_back, room=mic_room, ids=self._people_ids,
             stop_rule=_stop_rule, tz_name=place.timezone,
         )
         gw_slot = state.gateway.view_for(acct) if state.gateway is not None else None
@@ -3539,7 +3539,7 @@ class HouseholdBrain:
             words go to a hosted model. Asked for each piece: a private record read later marks what follows."""
             if (decision.private_turn or decision.holds_private or decision.keeps_to_self or no_store
                     or turn_log.private_context or turn_log.core_private_reply or assistant.core_private_reply
-                    or assistant.own_voice_only or said_back.is_set()):
+                    or assistant.own_voice_only or said_back.is_set() or history.repeats_said_back()):
                 return False
             return self._hosted_voice(caps=decision.access.caps.value, guest=guest, notice=False)
 
@@ -3974,7 +3974,7 @@ class HouseholdBrain:
                         user_text=text, reply_text=kept(said, note), said_by=agent_user,
                         visibility=turn_visibility(), no_store=no_store, guest=guest, devices=turn_log.devices,
                         storable=mem_keep.may_log, refused=decide_keep(zone_can_store=zone_can_store).zone_refuses,
-                        private_turn=decision.private_turn, core_private_reply=turn_log.core_private_reply))
+                        private_turn=decision.private_turn, core_private_reply=turn_log.core_private_reply, said_back=said_back.is_set()))
             elif (outcome == "cancelled" and still_valid() and not chunks and not acting and turn_source != "followup"
                   and rec is not None and rec.gateway and (listening_mode is not None or reply_max_words is not None)  # a voice call
                   and forgetting.asked is None and not forgetting.gone):
@@ -3983,7 +3983,7 @@ class HouseholdBrain:
                 history.add(HistoryTurn(
                     user_text=text, reply_text=kept("", WENT_ON), said_by=agent_user, visibility=turn_visibility(), no_store=no_store,
                     guest=guest, storable=mem_keep.may_log, refused=decide_keep(zone_can_store=zone_can_store).zone_refuses,
-                    private_turn=decision.private_turn, core_private_reply=turn_log.core_private_reply))
+                    private_turn=decision.private_turn, core_private_reply=turn_log.core_private_reply, said_back=said_back.is_set()))
             if not finished and worker.is_alive() and not loop.is_closed():
                 await asyncio.to_thread(worker.join, 0.15)
 
@@ -4078,6 +4078,7 @@ class HouseholdBrain:
             at=time.monotonic(),
             private_since=(turn_log.private_since or time.monotonic()) if turn_log.private_context else None,
             mark_tainted=turn_log.mark_tainted or turn_log.core_private_reply,
+            said_back=said_back.is_set(),
         )
         if not (turn_log.mark_turn and turn_log.mark_skip_memory):
             history.add(completed)
@@ -4108,7 +4109,8 @@ class HouseholdBrain:
                 session_id=state.session_id,
                 said_by=said_by,
                 kind="assistant",
-                text=kept(reply_text),
+                # Memory outlives the connection that knows to keep it in the house: the words are not written there.
+                text="(I repeated something said here.)" if said_back.is_set() else kept(reply_text),
                 turn_id=turn_id,
                 visibility=vis,
                 meta=dict(near),
