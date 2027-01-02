@@ -9,7 +9,7 @@ from collections.abc import AsyncIterator, Callable
 
 import numpy as np
 
-from onmysayso_client.hearing import Ear, MicLevelLog, Recorder
+from onmysayso_client.hearing import Ear, MicLevelLog, Recorder, TurnSource
 from onmysayso_voice.transport import (
     PlaybackPolicy, SAMPLE_RATE, Speaker, SpeakerStream, StreamSinkAdapter, Transport, TransportCapabilities,
 )
@@ -64,6 +64,7 @@ class LocalTransport(Transport):
         self._frames: dict[str, asyncio.Queue[bytes | None]] = {s.identity: asyncio.Queue(maxsize=QUEUE_FRAMES) for s in speakers}
         self._over = asyncio.Event()
         self.resetting: set[str] = set()
+        self.pressed = False  # this listening was asked for by the talk key, until something comes of it
 
     def capabilities(self) -> TransportCapabilities:
         return TransportCapabilities(stream=StreamSinkAdapter(_LocalStreamSink(self)))
@@ -114,6 +115,17 @@ class LocalTransport(Transport):
     def reset_ear(self) -> None:
         """Return microphone routing to the default (unknown) speaker."""
         self._routing.reset()
+
+    @property
+    def turn_source(self) -> TurnSource | None:
+        """``BUTTON`` after the talk key, which the voice loop leaves out, so the core never asks whether it was meant for it (as
+        for a button on a room speaker). None: the voice loop decides between "wake" and "followup" itself."""
+        return TurnSource.BUTTON if self.pressed else None
+
+    def drop_heard(self) -> None:
+        """What was being said is called off: close the gate and make the core forget a half-heard utterance."""
+        self._offer(_RESET)  # to the stream that has it, so before the ear moves
+        self.gate.interrupt()
 
     async def roster(self) -> list[Speaker | None] | None:
         return None  # a microphone cannot tell who else is in the room
