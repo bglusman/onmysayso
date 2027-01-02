@@ -391,3 +391,58 @@ def test_an_answer_naming_another_timer_is_not_taken() -> None:
     store = FormStore()
     assert isinstance(_run(SET_TIMER_ROUTE, "set a pasta timer", _Model(), store=store), Ask)
     assert _run(SET_TIMER_ROUTE, "ten minutes for the egg", None, store=store, open_only=True) is None
+
+
+@pytest.mark.parametrize("said", [
+    "one sec",
+    "just a second",
+    "just a minute",
+    "ok one minute",
+    "hang on a moment",
+    "give me a minute please",
+])
+def test_asking_to_wait_is_not_a_length_and_keeps_the_question(said: str) -> None:
+    store = _asked()
+    before = store.peek(FormKey("dev", "person_a"))
+    full = SET_TIMER_ROUTE.form.is_full_request  # type: ignore[union-attr,misc]
+    assert full is not None and not full(said)
+    out = _run(SET_TIMER_ROUTE, said, None, store=store, open_only=True)
+    assert isinstance(out, Ask) and out.question == "Okay."
+    assert store.peek(FormKey("dev", "person_a")) is not before
+    assert _run(SET_TIMER_ROUTE, "ten minutes", None, store=store, open_only=True) == Ready({"seconds": 600})
+
+
+@pytest.mark.parametrize("said", ["one minute", "a minute", "for one minute"])
+def test_a_bare_minute_is_still_an_answer(said: str) -> None:
+    assert _run(SET_TIMER_ROUTE, said, None, store=_asked(), open_only=True) == Ready({"seconds": 60})
+
+
+@pytest.mark.parametrize("text", ["five minute timer going off", "ten minute timer up", "timer going off"])
+def test_a_ringing_timer_does_not_set_another(text: str) -> None:
+    store = FormStore()
+    model = _Model()
+    assert isinstance(_run(SET_TIMER_ROUTE, text, model, store=store), HandOn)
+    assert model.calls == [] and store.peek(FormKey("dev", "person_a")) is None
+
+
+@pytest.mark.parametrize("text", [
+    "what's the weather like there",
+    "what's the weather there tomorrow",
+    "is it going to be cold there",
+    "will we need a coat there",
+])
+def test_there_is_never_answered_for_home(text: str) -> None:
+    model = _Model()
+    assert isinstance(_run(WEATHER_SKILL, text, model), HandOn)
+    assert model.calls == []
+
+
+@pytest.mark.parametrize("text", ["tomorrow is there going to be any snow", "tomorrow are there going to be any snow", "is it true there's going to be any snow tomorrow"])
+def test_there_in_is_there_is_not_a_place(text: str) -> None:
+    want = None if "true" in text else Ready({"day": "tomorrow", "question": "snow"})
+    out = _run(WEATHER_SKILL, text, _Model())
+    assert out == want if want else isinstance(out, HandOn)
+
+
+def test_there_is_not_a_place() -> None:
+    assert _run(WEATHER_SKILL, "is it looking like there's any snow tomorrow", _Model()) == Ready({"day": "tomorrow", "question": "snow"})

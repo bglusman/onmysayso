@@ -547,6 +547,15 @@ _CANCEL_FORM = Form(
 )
 
 
+# "just a minute" asks us to wait. A bare "one minute" is an answer; a second or a moment never is.
+_WAIT_ANSWER = re.compile(
+    r"^(?:(?:(?:um+|uh+|er|hmm|ok|okay|yeah|just|wait|hang\s+on|hold\s+on|give\s+(?:me|us))\b[\s,]*)+(?:a|one)\s+(?:minute|min)"
+    r"|(?:(?:um+|uh+|er|hmm|ok|okay|yeah|just|wait|hang\s+on|hold\s+on|give\s+(?:me|us))\b[\s,]*)*(?:a|one)\s+(?:sec|second|moment))"
+    r"(?:[\s,]+please)?[\s.!?]*$",
+    re.I,
+)
+# A timer that is going off or is up is news about one, not a request for one.
+_RINGING = re.compile(r"\bgoing\s+off\b|\b(?:timer|countdown)\s+(?:off\b|up\b(?!\s+for\b))", re.I)
 _ANSWER_LEAD = re.compile(r"^(?:(?:for|make\s+it|um+|uh+|er|hmm|ok|okay|just)\b[\s,]*)+", re.I)
 _ANSWER_TAIL = re.compile(r"(?:[\s,]+(?:please|thanks|thank\s+you|for\s+me))*[\s.!?]*$", re.I)
 _ANSWER_NAME = re.compile(r"^(?P<length>.+?)[\s,]+for\s+(?:(?:the|my|our|a|an)\s+)?(?P<name>[A-Za-z][A-Za-z' -]*)$", re.I)
@@ -554,7 +563,9 @@ _UNIT_ONLY = re.compile(r"^(?:seconds?|secs?|minutes?|mins?|hours?|hrs?)$", re.I
 
 
 def _answer(text: str) -> dict[str, int | str] | None:
-    """The answer to "how long?": ``seconds`` (and perhaps ``label``), a ``number`` with no unit, or a ``unit`` alone."""
+    """The answer to "how long?": ``seconds`` (and perhaps ``label``), a ``number`` with no unit, a ``unit`` alone, or ``wait``."""
+    if _WAIT_ANSWER.match(_one_spaced(text)):
+        return {"wait": 1}
     bare = _ANSWER_TAIL.sub("", _ANSWER_LEAD.sub("", _one_spaced(text)))
     if _UNIT_ONLY.match(bare):
         return {"unit": bare.lower()}
@@ -573,6 +584,8 @@ def _answered(call: FormTurnCall) -> FormTurnOutcome | None:
     answer = _answer(call.text)
     if open_form is None or open_form.form_name != _SET_FORM.name or answer is None:
         return None
+    if "wait" in answer:  # the question stays open, and its time starts again
+        return Ask(question="Okay.", form=call.store.put(call.ctx.key, open_form.with_changes({})))
     values = dict(open_form.values)
     number = values.pop("number", None)
     if "number" in answer:  # "five": five of what is not said, so it is asked and never assumed
@@ -611,6 +624,7 @@ def _set_turn(call: FormTurnCall) -> FormTurnOutcome | None:
         not _SET_CUE.search(text)
         or not _is_request(text, said)
         or _HOLD_ON.search(text)
+        or _RINGING.search(text)
         or len(durations) > 1
         # Every other word must be a name or known: checked before the model is asked anything.
         or unaccounted(plain, said, _SET_WORDS)

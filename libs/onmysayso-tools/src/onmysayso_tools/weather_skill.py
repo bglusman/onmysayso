@@ -384,7 +384,7 @@ def parse_weather_args(text: str) -> dict[str, str] | None:
 # and the decision model picks. It acts only when every other word is one of these, so nothing said is dropped.
 _FORM_WORDS = frozenset(
     "please hey hi ok okay just thanks what what's how how's is it it's the a an any of about tell me us show give check get "
-    "let know i we you do does will would should could can be going gonna to look looks looking like there there's supposed "
+    "let know i we you do does will would should could can be going gonna to look looks looking like supposed "
     "likely are see seeing getting expect expected expecting chance chances possibility weather wise forecast report outlook "
     "temperature temp temps conditions update need bring take wear grab pack carry put use on some with my our for in at near around".split()
 )
@@ -463,6 +463,8 @@ def _weather_turn(call: FormTurnCall) -> FormTurnOutcome | None:
     for pattern in _HOME_PATTERNS:
         rest, found = pattern.subn(" ", rest)
         home = home or bool(found)
+    # Any other "there" is a place said before, which this cannot know: left in, it stops the answer for home.
+    rest = re.sub(r"\bthere's\b", "is", re.sub(r"\b(is|are)\s+there\b", r"\1", rest, flags=re.I), flags=re.I)
     places, topics = _place_candidates(rest), _topic_candidates(rest)
     general = [m.group(0) for m in _HOW_GENERAL.finditer(rest)]
     if (
