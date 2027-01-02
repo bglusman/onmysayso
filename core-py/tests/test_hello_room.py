@@ -22,10 +22,9 @@ from web_client.server import Config, create_app
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent))
 
-from household.brain import _HistoryKey, build_household_config  # noqa: E402
+from household.brain import build_household_config  # noqa: E402
 from household.config import parse_config  # noqa: E402
 from household.gateway import account_tag  # noqa: E402
-from household.memory_view import ConnectionHistory  # noqa: E402
 
 
 def _sha(secret: str) -> str:
@@ -446,7 +445,7 @@ def test_the_line_after_a_silence_in_a_game_is_marked_when_it_is_to_stay_home(tm
                 cfg.brain.questions.control(("matrix-gw", room), account, "start", solo=True, direct=True)
                 if had_kept:  # a conversation of theirs that has held something kept
                     state = next(iter(cfg.brain._sessions.values()))
-                    state.histories.setdefault(_HistoryKey(slot=account, zone=None), ConnectionHistory()).keep_voice_home()
+                    state.voice_kept.add(account)
                 await session.send({"type": "turn.start", "turn_id": "silence", "input": "game_timeout",
                                     "speaker": {"account": account}})
                 said = [f for f in await session.until("reply.done") if isinstance(f, dict) and f.get("type") == "reply.text"]

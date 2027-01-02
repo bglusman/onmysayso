@@ -61,17 +61,24 @@ class VoicePermit:
     """Where one reply may be spoken. Anywhere, until a piece comes marked by the household core as staying home; then
     at home for the rest of the reply."""
 
-    def __init__(self, *, stays_home: bool = False) -> None:
+    def __init__(self, *, stays_home: bool = False, told: set[str] | None = None, who: str = "") -> None:
+        """``told``: who has heard in their conversation that it could not be kept at home; ``who``: whose reply this is."""
         self.stays_home = stays_home
         self._told = False
+        self._told_before, self._who = told, who
 
     def note(self, stays_home: bool) -> None:
         self.stays_home = self.stays_home or stays_home
 
     def claim_notice(self) -> bool:
-        """True once per reply: for saying that it could not be kept at home."""
+        """True once per reply, and once in a conversation where ``told`` is kept: for saying that it could not be kept
+        at home."""
         told, self._told = self._told, True
-        return not told
+        if told or (self._told_before is not None and self._who in self._told_before):
+            return False
+        if self._told_before is not None:
+            self._told_before.add(self._who)
+        return True
 
 
 @dataclass(frozen=True)

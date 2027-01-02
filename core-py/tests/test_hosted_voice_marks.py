@@ -28,7 +28,7 @@ from household.decisions import HostedVoiceFacts, decide, unwrap_decision
 from household.programs import STARTED
 from household.skill_spec import Skill, SkillRegistry, SkillResult, SkillStatus
 from household.timers import UNHEARD_S, DeviceTimers, PersistentTimerScheduler
-from test_context_private import SECRET, House, ScriptedModel, say
+from test_context_private import ALICE, SECRET, House, ScriptedModel, say
 from test_everyday_skills_together import KAEL, _Conn
 from test_gateway_ws import _WSSession as _GatewaySession
 from test_privacy_split import Decider
@@ -598,5 +598,70 @@ def test_what_is_set_later_in_such_a_conversation_rings_at_home(tmp_path: Path, 
             db.execute("DELETE FROM timers")
             note = await _rung(again, "start another")
             assert (note.get("stays_home") is True) is kept, note
+
+    house.run(case)
+
+
+@pytest.mark.parametrize("recalled", [False, True])
+def test_what_is_set_in_a_turn_whose_prompt_holds_a_private_record_rings_at_home(tmp_path: Path, recalled: bool) -> None:
+    house = House(tmp_path)
+    said = f"start the countdown, {SECRET}" if recalled else "start the countdown"
+    house.local.script[said] = ("set_timer", {"seconds": 600, "label": "pasta"})
+
+    async def case() -> None:
+        async with _WSSession(house.app) as s:
+            await s.hello("hh-alice", "tok")
+            await say(s, SECRET, "private")
+        async with _WSSession(house.app) as s:  # no conversation: the record can only come back from memory
+            await s.hello("hh-alice", "tok")
+            await say(s, said)
+        assert (SECRET in house.local.turns[-1][0].split(said)[0]) is recalled, "positive control: what the prompt holds"
+        assert [r[0] for r in house.brain.timers._db.execute("SELECT stays_home FROM timers")] == [int(recalled)]
+
+    house.run(case)
+
+
+@pytest.mark.parametrize("kept", [False, True])
+def test_the_mark_holds_for_the_same_talker_at_another_access_level(tmp_path: Path, kept: bool) -> None:
+    house = House(tmp_path)
+    house.local.script["start the countdown"] = ("set_timer", {"seconds": 600, "label": "zqlabel"})
+    house.local.script["what is running"] = ("list_timers", {})
+
+    async def case() -> None:
+        async with _WSSession(house.app) as s:
+            await s.hello("gw", "tok", room="!r:example.org")
+            await s.send({"type": "speaker.identify", "account": ALICE, "method": "voice", "score": 0.9})
+            await s.recv()
+            await say(s, "start the countdown", account=ALICE)
+            db = house.brain.timers._db
+            db.execute("UPDATE timers SET stays_home = ?", (int(kept),))
+            await say(s, "what is running", account=ALICE)
+            db.execute("DELETE FROM timers")
+            assert await marks(s, "say that again", "restricted", account=ALICE) == [kept]
+            assert len(next(iter(house.brain._sessions.values())).histories) == 2, "positive control: another history"
+
+    house.run(case)
+
+
+@pytest.mark.parametrize("recalled", [False, True])
+def test_what_a_program_sets_after_such_a_turn_rings_at_home_too(tmp_path: Path, recalled: bool) -> None:
+    house = House(tmp_path, turn_deadline_s=1.6)
+    said = f"start the countdown, {SECRET}" if recalled else "start the countdown"
+    house.local.script[said] = ("run_program", {"code": 'sleep(1)\ncall("set_timer", {seconds = 600, label = "pasta"})'})
+
+    async def case() -> None:
+        async with _WSSession(house.app) as s:
+            await s.hello("hh-alice", "tok")
+            await say(s, SECRET, "private")
+        async with _WSSession(house.app) as s:
+            await s.hello("hh-alice", "tok")
+            assert STARTED in await say(s, said), "positive control: it goes on after its turn"
+            db = house.brain.timers._db
+            assert not db.execute("SELECT 1 FROM timers").fetchall()
+            for _ in range(300):
+                if rows := db.execute("SELECT stays_home FROM timers").fetchall():
+                    break
+                await asyncio.sleep(0.01)
+            assert [r[0] for r in rows] == [int(recalled)]
 
     house.run(case)

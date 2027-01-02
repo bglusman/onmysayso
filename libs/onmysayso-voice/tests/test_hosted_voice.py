@@ -356,3 +356,9 @@ def test_until_the_core_says_it_marks_the_voice_at_home_says_everything(at_home:
     used, unused = (local.said, service.asked) if at_home else (service.asked, local.said)
     hear(t, core, lambda _n: used)
     assert used == ["All is well."] and unused == []  # hosted alone speaks everything, with nothing said about it
+
+
+def test_with_no_local_voice_a_conversation_is_told_once_that_it_cannot_be_kept_at_home() -> None:
+    t, core, _local, service = call(Marked([("The result came back.", True)]), ("tell me", "and again"), at_home=False)
+    hear(t, core, lambda n: " ".join(service.asked).count("result") >= n, times=2)
+    assert " ".join(service.asked).count("couldn't keep this reply at home") == 1

@@ -658,6 +658,7 @@ class VoiceCore:
         self._floor = asyncio.Lock()  # one reply voice
         self._playing = False
         self._guard_s, self._muted_until, self._drain_timeout_s = guard_s, 0.0, drain_timeout_s
+        self._told_not_kept: set[str] = set()  # who has heard that a reply could not be kept at home
         self._history: dict[str, list[_Turn]] = {}  # by authenticated account, so a republished microphone keeps its context
         self._playback: asyncio.Task[None] | None = None
         self._replies_held = False
@@ -1263,6 +1264,7 @@ class VoiceCore:
             self._rest.pop(who.identity, None)
             self._untold.pop(who.identity, None)
             self._ack_owed.pop(who.identity, None)
+            self._told_not_kept.discard(who.identity)
             log.info("speaker %s left", who.identity)
 
     def _played_ms(self, now: float) -> int | None:
@@ -2060,7 +2062,7 @@ class VoiceCore:
                     kwargs["spoken_question"] = spoken_q
         told: str | None = None
         notice_text = ""
-        permit = VoicePermit()
+        permit = VoicePermit(told=self._told_not_kept, who=who.identity)
         if getattr(self._brain, "accepts_voice_permit", False):
             kwargs["voice_permit"] = permit
 

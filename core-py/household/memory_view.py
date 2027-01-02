@@ -68,7 +68,7 @@ class ConnectionHistory:
 
     def __init__(self, max_turns: int = MAX_HISTORY_TURNS) -> None:
         self._turns: deque[HistoryTurn] = deque(maxlen=max_turns)
-        self._kept_home = self._voice_kept_home = False
+        self._kept_home = False
         self._said: set[str] = set()
 
     def __len__(self) -> int:
@@ -102,14 +102,6 @@ class ConnectionHistory:
 
     def has_kept_home(self) -> bool:
         return self._kept_home
-
-    def voice_stays_home(self) -> bool:
-        return self._voice_kept_home
-
-    def keep_voice_home(self) -> None:
-        """Something that stays home has been in this conversation, so a hosted voice says no later reply of it. This is
-        about the voice alone: which models may answer is ``keep_at_home``'s."""
-        self._voice_kept_home = True
 
     def first_time(self, what: str) -> bool:
         """True once in a conversation for each ``what``: for a notice that is said only once."""
