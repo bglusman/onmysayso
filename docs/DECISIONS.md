@@ -43,7 +43,8 @@ One question is answered for every turn, in one place, before anything else happ
 
 Privacy modes are separate from tiers: `normal`, `private` ("just for me": kept for that person, no web) and
 `off_the_record` (nothing is stored). Neither keeps the words from a hosted model that the settings allow; private records
-already saved are never sent to one, also when the mode comes from a device's setting. "Keep this at home"
+already saved are never sent to one, and a request about something saved that way is answered at home. A mode set on a device or client, rather than
+said, keeps the words at home as before. "Keep this at home"
 blocks every outside service, for the rest of the conversation too. The strictest of the device's default, the person's
 default and what was said wins.
 

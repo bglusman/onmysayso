@@ -175,7 +175,7 @@ def test_hosted_and_local_models_get_the_same_room_line_and_a_non_gateway_gets_n
                         "speaker": {"account": "@alice:example.org"},
                     })
                     await s.until("reply.done")
-                    # "Just for me" -> may use the hosted model.
+                    # Private turn -> stays local.
                     await s.send({
                         "type": "turn.start",
                         "turn_id": "p1",
@@ -185,7 +185,7 @@ def test_hosted_and_local_models_get_the_same_room_line_and_a_non_gateway_gets_n
                         "speaker": {"account": "@alice:example.org"},
                     })
                     await s.until("reply.done")
-                    # Off the record -> about saving, so hosted too.
+                    # Off-the-record turn -> stays local.
                     await s.send({
                         "type": "turn.start",
                         "turn_id": "o1",
@@ -225,13 +225,14 @@ def test_hosted_and_local_models_get_the_same_room_line_and_a_non_gateway_gets_n
         hosted.stop()
         ha.stop()
 
-    # Hosted calls: h1, p1 (private) and o1 (off_the_record).
-    assert len(hosted.requests) == 3
-    for call in hosted.requests:
-        assert "This turn is from the living room." in next(m["content"] for m in call["messages"] if m["role"] == "system")
+    assert len(hosted.requests) == 1
+    hosted_prompt = next(m["content"] for m in hosted.requests[0]["messages"] if m["role"] == "system")
+    assert "This turn is from the living room." in hosted_prompt
 
-    # Local calls: g1 (guest) from the living room; ng1 (non-gateway) omits the room.
-    assert len(local.requests) == 2
-    assert "This turn is from the living room." in next(m["content"] for m in local.requests[0]["messages"] if m["role"] == "system")
-    ng_prompt = next(m["content"] for m in local.requests[1]["messages"] if m["role"] == "system")
+    # Local calls: p1 (private), o1 (off_the_record), g1 (guest) all from living room; ng1 (non-gateway) omits room.
+    assert len(local.requests) == 4
+    for call in local.requests[:3]:
+        sys_p = next(m["content"] for m in call["messages"] if m["role"] == "system")
+        assert "This turn is from the living room." in sys_p
+    ng_prompt = next(m["content"] for m in local.requests[3]["messages"] if m["role"] == "system")
     assert "This turn is from the" not in ng_prompt

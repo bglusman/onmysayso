@@ -19,7 +19,7 @@ from onmysayso_memory.memory import Privacy, keeps_at_home
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from household.brain import CANNOT_KEEP_HOME, UNSURE_WAKE_QUESTION
+from household.brain import NO_MODEL_FOR_PRIVATE, CANNOT_KEEP_HOME, UNSURE_WAKE_QUESTION
 from household.config import LLMEndpoint, endpoint_is_private_capable
 from household.memory_view import MAX_HISTORY_TURNS
 from household.policy import decide_turn
@@ -328,3 +328,59 @@ def test_a_company_model_marked_private_capable_cannot_keep_anything_at_home(tmp
     assert house.say(f"keep this at home: {SECRET}") == [CANNOT_KEEP_HOME]
     assert house.local.requests == [] and house.local_decider.states == [] and house.local_decider.calls == []
 
+
+
+# ------------------------------------------------------------------------------------------- a setting is a promise
+
+
+@pytest.mark.parametrize("room", [True, False])  # a gateway hands the hint to the brain; a client of one person's does not
+@pytest.mark.parametrize("hint", ["private", "off_the_record"])
+def test_a_client_set_to_a_privacy_mode_keeps_its_words_from_companies(tmp_path: Path, hint: str, room: bool) -> None:
+    house = House(tmp_path, hosted_chat=True, room=room)
+    house.say(f"{SECRET}", hint=hint)
+    assert "biopsy" not in house.hosted_saw() and "biopsy" in json.dumps(house.local.requests)
+
+
+@pytest.mark.parametrize("mode", ["private", "off_the_record"])
+def test_a_device_set_to_a_privacy_mode_keeps_its_words_from_companies(tmp_path: Path, mode: str) -> None:
+    house = House(tmp_path, hosted_chat=True)
+    records = house.brain._records
+    records["hh-alice"] = replace(records["hh-alice"], default_mode=mode)
+    house.say(f"{SECRET}")
+    assert "biopsy" not in house.hosted_saw() and "biopsy" in json.dumps(house.local.requests)
+
+
+# ----------------------------------------------------------------------- "just for me" about something saved that way
+
+
+def _asked_after_saving(house: House, question: str) -> str:
+    """One run of the house: something is saved as private, then ``question`` is asked in a new conversation."""
+    return house.say(f"keep this private: {SECRET}", NEW, question)[-1]
+
+
+def _asking(llm: FakeLLM, question: str) -> str:
+    return json.dumps([r for r in llm.requests if question in json.dumps(r)])
+
+
+ABOUT_IT = "just for me, what was the biopsy?"
+
+
+def test_just_for_me_about_something_saved_as_private_is_answered_at_home_with_it(tmp_path: Path) -> None:
+    house = House(tmp_path, hosted_chat=True)
+    house.local.tool_call = ("memory_search", {"query": "biopsy"})  # what a model does to answer it
+    _asked_after_saving(house, ABOUT_IT)
+    assert _asking(house.hosted_llm, "what was the biopsy") == "[]"
+    assert "Thursday" in _asking(house.local, "what was the biopsy")
+
+
+def test_just_for_me_about_something_else_may_still_use_the_hosted_model(tmp_path: Path) -> None:
+    house = House(tmp_path, hosted_chat=True)
+    _asked_after_saving(house, "just for me, what is a good soup?")
+    asked = _asking(house.hosted_llm, "a good soup")
+    assert asked != "[]" and "Thursday" not in asked
+
+
+def test_without_a_model_at_home_it_says_it_cannot_read_what_was_saved(tmp_path: Path) -> None:
+    house = House(tmp_path, hosted_chat=True, private_llm=False)
+    reply = _asked_after_saving(house, ABOUT_IT)
+    assert reply.startswith(NO_MODEL_FOR_PRIVATE) and "Thursday" not in _asking(house.hosted_llm, "what was the biopsy")

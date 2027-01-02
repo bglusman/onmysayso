@@ -397,13 +397,13 @@ def test_file_loaded_test_engine_runs_through_config_and_brain(tmp_path: Path) -
         await cfg.brain.startup()  # type: ignore[union-attr]
         try:
             assert "reply from hosted" in await _say("guest-dev", "guest-tok", "normal")
-            assert "reply from hosted" in await _say("adult-dev", "adult-tok", "private")
+            assert "reply from local" in await _say("adult-dev", "adult-tok", "private")
         finally:
             await cfg.brain.shutdown()  # type: ignore[union-attr]
 
     asyncio.run(_run())
-    assert hosted_stub.calls == ["Hi.", "Hi."]  # the guest by the household's rule; "just for me" is no reason to stay home
-    assert local_stub.calls == []
+    assert hosted_stub.calls == ["Hi."]
+    assert local_stub.calls == ["Hi."]
 
 
 def test_a_key_written_twice_elsewhere_is_tolerated_but_two_policy_sections_are_not() -> None:
