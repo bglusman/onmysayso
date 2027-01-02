@@ -410,7 +410,7 @@ def offered_tools(
         out = [t for t in out if not _closed_by_data(t.name, mcp)]
         out += [o for o in mcp.offers() if mcp_refusal(o.server, o.tool, decision=decision, place=mcp.place) is None]
     if skills is not None:
-        out += [_SkillOffer(s) for s in permitted_skills(skills, decision=decision, mcp=mcp, has_home=has_home, has_open_forecast=has_open_forecast) if s.tool is None]
+        out += [_SkillOffer(s) for s in permitted_skills(skills, decision=decision, mcp=mcp, has_home=has_home, has_open_forecast=has_open_forecast) if s.tool is None and not s.router_only]
     if outside is not None:  # checked again at the call, whoever makes it
         out = [t for t in out if _closed_by_outside(t.name, outside, skills.get(t.name) if skills is not None else None) is None]
     return out
@@ -528,14 +528,16 @@ def dispatch_skill(
     if skill.tool is not None:
         if skill.tool not in TOOL_CAP:
             return SkillResult(SkillStatus.FAILED, reason=f"failed: unknown target tool {skill.tool!r}")
-        out = plain(dispatch_tool(  # said as it is, and not read by the model
-            skill.tool,
-            dict(args),
-            ctx,
-            decision=decision,
-            still_valid=still_valid,
-            retry_on_miss=skill.retry_on_miss,
-        ))
+        def call(call_args: dict[str, Any]) -> str:  # said as it is, and not read by the model
+            return plain(dispatch_tool(skill.tool or "", call_args, ctx, decision=decision, still_valid=still_valid,
+                                       retry_on_miss=skill.retry_on_miss))
+
+        if skill.through is not None:
+            result = skill.through(args, ctx, call)
+            if result.status is SkillStatus.OK:
+                _note_source(skill, ctx.outside)
+            return result
+        out = call(dict(args))
         if went_wrong(out):
             status = SkillStatus.REFUSED if str(out).startswith("refused") else SkillStatus.FAILED
             return SkillResult(status, value=out, reason=str(out))
@@ -738,7 +740,7 @@ def _checked_dispatch(
         return mark_printed(out) if own.sources else out
     if name not in BY_NAME:
         skills: SkillRegistry | None = getattr(ctx.assistant, "skills", None)
-        if skills is not None and name not in TOOL_CAP and (skill := skills.get(name)) is not None and skill.tool is None:
+        if skills is not None and name not in TOOL_CAP and (skill := skills.get(name)) is not None and skill.tool is None and not skill.router_only:
             result = dispatch_skill(skill, args, ctx, decision=decision, still_valid=still_valid)
             if result.private and result.status is not SkillStatus.REFUSED:  # a refusal holds nothing of the list
                 ctx.assistant.core_private_reply = True

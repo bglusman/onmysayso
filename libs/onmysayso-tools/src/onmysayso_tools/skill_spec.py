@@ -360,6 +360,13 @@ class Skill:
     hands_back: Callable[[SkillResult, Mapping[str, Any]], bool] | None = field(default=None, kw_only=True)
     # Its target tool answers and asks in plain text: such a result changed nothing and is kept as it is.
     plain_result_looks: bool = field(default=False, kw_only=True)
+    # Never offered to a chat model as a tool of its own: only the decision router runs it.
+    router_only: bool = field(default=False, kw_only=True)
+    # How a skill with a ``tool`` runs it when one plain call is not enough: ``(args, ctx, call)``, where ``call`` is the
+    # tool behind the same checks as a chat model's call.
+    through: Callable[[Mapping[str, Any], ToolContext, Callable[[dict[str, Any]], str]], SkillResult] | None = field(
+        default=None, kw_only=True
+    )
     # Its answer is what a person who is to think first was going to work out: not run on a turn that asks them to.
     gives_away: bool = field(default=False, kw_only=True)
 
@@ -375,7 +382,7 @@ class Skill:
             raise ValueError(f"skill {self.name!r}: cap must be a Cap")
         if not isinstance(self.parameters, Mapping) or self.parameters.get("type") != "object":
             raise ValueError(f"skill {self.name!r}: parameters must be a JSON Schema object")
-        for flag_name in ("changes", "egress", "allow_private", "allow_guest", "allow_child", "retry_on_miss", "may_be_private", "direct_reply", "plain_result_looks"):
+        for flag_name in ("changes", "egress", "allow_private", "allow_guest", "allow_child", "retry_on_miss", "may_be_private", "direct_reply", "plain_result_looks", "router_only"):
             if not isinstance(getattr(self, flag_name), bool):
                 raise ValueError(f"skill {self.name!r}: {flag_name} must be boolean")
         if self.tool is not None:
@@ -385,6 +392,8 @@ class Skill:
                 raise ValueError(f"skill {self.name!r}: cannot set both run and tool")
         elif self.run is None:
             raise ValueError(f"skill {self.name!r}: must set either run or tool")
+        if self.through is not None and not callable(self.through):
+            raise ValueError(f"skill {self.name!r}: through must be callable")
         if self.read_offered is not None and not callable(self.read_offered):
             raise ValueError(f"skill {self.name!r}: read_offered must be callable")
         if self.choice is not None and not isinstance(self.choice, SkillChoice):
