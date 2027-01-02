@@ -2317,7 +2317,9 @@ class VoiceCore:
                         spoken.asked = spoken.asked or "?" in part.removesuffix(OFFER)
                     if pieces is not None and not part.strip():
                         continue
-                    async for chunk in self._tts.synthesize_pcm(spoken_times(part)):
+                    # spoken_times writes English words, so it is only for a core that answers in English.
+                    said = spoken_times(part) if getattr(self._brain, "english_replies", True) else part
+                    async for chunk in self._tts.synthesize_pcm(said):
                         if chunk and self._play_start is None:
                             self._play_start, self._play_gen = asyncio.get_running_loop().time(), self._play_gen + 1
                         if not audio_bytes and chunk and first_audio is not None:

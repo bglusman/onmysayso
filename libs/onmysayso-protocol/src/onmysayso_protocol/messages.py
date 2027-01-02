@@ -502,6 +502,7 @@ class HelloOk:
     version: BuildVersion | None = None  # optional running commit (short sha) and ISO date
     stt_names: list[str] | None = None  # optional recognition bias names (policy-gated by stt_hints)
     stt_terms: list[str] | None = None  # optional recognition bias terms (policy-gated by stt_hints)
+    english_replies: bool | None = None  # false: the core's answer language is not English; omitted: English
     type: str = "hello.ok"
 
 
@@ -719,7 +720,8 @@ _SERVER: dict[str, tuple[type, dict[str, Check]]] = {
                            "user": _opt(_text("user", 64)), "mode": _enum("mode", MODES),
                            "guest": _bool("guest"), "child": _bool("child"), "limits": _limits,
                            "features": _opt(_features), "version": _opt(_build_version),
-                           "stt_names": _opt(_hints_list("stt_names")), "stt_terms": _opt(_hints_list("stt_terms"))}),
+                           "stt_names": _opt(_hints_list("stt_names")), "stt_terms": _opt(_hints_list("stt_terms")),
+                           "english_replies": _opt(_bool("english_replies"))}),
     "mode": (Mode, {"turn_id": _opt(_ident_check("turn_id")), "mode": _enum("mode", MODES),
                     "guest": _bool("guest"), "child": _bool("child")}),
     "transcript.partial": (TranscriptPartial, {"turn_id": _ident_check("turn_id"), "text": _text("text", 8000)}),
