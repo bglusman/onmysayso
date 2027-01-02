@@ -20,7 +20,7 @@ BASE = "https://onmysayso.org/"  # where the site lives; canonical and Open Grap
 REPO = "https://github.com/bglusman/onmysayso"
 NO_ADDRESS = "404.html"  # shown at any address, so it has none of its own, and its links start at a <base>
 # Other sites that a page may link to. Adding one is a decision for the maintainer.
-OUTSIDE = ("https://www.home-assistant.io/", "https://futureproofhomes.net/")
+OUTSIDE = ("https://www.home-assistant.io/", "https://futureproofhomes.net/", "https://opencode.ai/")
 _ISSUE = re.compile(r"/issues(?:/(?:\d+|new))?")
 _PLACEHOLDER = re.compile(r"\{\{[^}]*\}\}")
 
