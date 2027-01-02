@@ -291,7 +291,7 @@ connection both are false.
 ```
 
 ```json s2c
-{"type":"hello.ok","protocol":1,"session":"s-gw01","mode":"normal","guest":true,"child":false,"limits":{"max_text_chars":2000,"max_audio_frame_bytes":65536,"max_turn_audio_s":60},"features":["speaker_attestation","voice_session","smoke_check"],"version":{"commit":"8822c90e01","date":"2026-12-31"}}
+{"type":"hello.ok","protocol":1,"session":"s-gw01","mode":"normal","guest":true,"child":false,"limits":{"max_text_chars":2000,"max_audio_frame_bytes":65536,"max_turn_audio_s":60},"features":["speaker_attestation","voice_session","smoke_check","voice_newcomers_adult"],"version":{"commit":"8822c90e01","date":"2026-12-31"}}
 ```
 
 - `user`: display name, absent for a guest. `mode`, `guest`, `child`: the device's baseline state, so the UI has a

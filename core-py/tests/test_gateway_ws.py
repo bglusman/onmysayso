@@ -1087,12 +1087,13 @@ def test_11_hello_ok_features_only_for_gateway_and_spec_examples_parse(tmp_path:
             async with _WSSession(app) as s_gw:
                 ok_gw = await s_gw.hello("matrix-gw", "gw-secret-token")
                 assert isinstance(ok_gw, dict) and ok_gw["type"] == "hello.ok"
-                assert ok_gw.get("features") == ["speaker_attestation", "voice_session", "smoke_check"]
+                assert ok_gw.get("features") == ["speaker_attestation", "voice_session", "smoke_check", "voice_newcomers_adult"]
                 parsed_gw = m.parse_server(json.dumps(ok_gw))
                 assert isinstance(parsed_gw, m.HelloOk) and parsed_gw.features == [
                     "speaker_attestation",
                     "voice_session",
                     "smoke_check",
+                    "voice_newcomers_adult",
                 ]
 
             async with _WSSession(app) as s_plain:
@@ -1118,7 +1119,7 @@ def test_11_hello_ok_features_only_for_gateway_and_spec_examples_parse(tmp_path:
     assert {"speaker.identify", "speaker.check", "speaker.state"} <= seen_types
     assert any(isinstance(msg, m.TurnStart) and msg.speaker is not None for _, msg in parsed)
     assert any(
-        isinstance(msg, m.HelloOk) and msg.features == ["speaker_attestation", "voice_session", "smoke_check"]
+        isinstance(msg, m.HelloOk) and msg.features == ["speaker_attestation", "voice_session", "smoke_check", "voice_newcomers_adult"]
         for _, msg in parsed
     )
 
