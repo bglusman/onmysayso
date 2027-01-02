@@ -20,7 +20,7 @@ import pytest
 from onmysayso_voice.speakerid.policy import Tier
 from onmysayso_voice.transport import BargeIn, Speaker, VoiceCore
 from onmysayso_voice.transport.core import QUEUE_WARN_S, STALE_TURN_S, WAIT_SIGN_TEXT
-from onmysayso_voice.transport.fake import FakeTransport, StubBrain, StubSynthesizer, StubTranscriber
+from onmysayso_voice.transport.fake import FakeTransport, StubBrain, StubSynthesizer, StubTranscriber, run_simulated
 from onmysayso_voice.transport.types import SpeakerStream, Transport
 
 SEED = 20261230
@@ -46,7 +46,7 @@ def quiet(ms: int) -> bytes:
 
 
 def run(coro):
-    return asyncio.run(asyncio.wait_for(coro, 15))
+    return run_simulated(asyncio.wait_for(coro, 15))  # the pauses below are made-up time: all work is done first
 
 
 async def drive(core: VoiceCore, t: FakeTransport, script) -> None:

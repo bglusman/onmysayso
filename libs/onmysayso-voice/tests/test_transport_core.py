@@ -19,7 +19,7 @@ from onmysayso_voice.transport import (
     BargeIn, EnergyVad, MuteWhilePlaying, Segmenter, Speaker, TranscriptWakeDetector, VoiceCore, WakeGate, access_for,
     ceiling_for, count_real_words,
 )
-from onmysayso_voice.transport.fake import FakeTransport, StubBrain, StubSynthesizer, StubTranscriber
+from onmysayso_voice.transport.fake import FakeTransport, StubBrain, StubSynthesizer, StubTranscriber, run_simulated
 from onmysayso_voice.transport import core as transport_core
 from onmysayso_voice.transport.child_training import ChildTraining
 from onmysayso_voice.transport.core import UNTOLD_FAILED, UNTOLD_RESULT, WAITING_TEXT, _company, _SpeakerState, spoken_times
@@ -64,7 +64,7 @@ LOUD, QUIET = lambda ms: pcm(ms, 8000), lambda ms: pcm(ms, 20)
 
 
 def run(coro):
-    return asyncio.run(asyncio.wait_for(coro, 10))
+    return run_simulated(asyncio.wait_for(coro, 10))
 
 
 # ---------------------------------------------------------------------------------------------- Speaker

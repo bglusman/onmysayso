@@ -613,7 +613,7 @@ class VoiceCore:
                  barge_pause: bool = True, open_room: bool = False,
                  on_event: Callable[[str, str], None] | None = None,
                  stale_turn_s: float = STALE_TURN_S, wait_sign_s: float = WAIT_SIGN_S,
-                 clock: Callable[[], float] = time.perf_counter,
+                 clock: Callable[[], float] = lambda: time.perf_counter(),  # looked up at each use: tests make up time
                  sleep: Callable[[float], Awaitable[None]] = asyncio.sleep) -> None:
         # Told what the loop is doing, for a state display or a microphone gate: ("turn", "start" | the outcome),
         # ("speech", "start" | "end") around each playback, ("cut", "") when a speaker interrupts,
