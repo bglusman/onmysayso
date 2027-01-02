@@ -2180,6 +2180,7 @@ class VoiceCore:
         chunk = self._fit(who.identity, rest, detail=detail, verbatim=False, caps=caps, stays_home=stays_home)
         async with self._floor:
             permit = VoicePermit(stays_home=stays_home)
+            permit.claim_notice()  # said with the start of the reply
             heard = await self._speak(transport, chunk, stays_home=lambda: _kept(permit))
         self._spoken_question = last_question(plain_speech(chunk)) if heard and who.identity not in self._rest else None
         self._gate.touch(who.identity)
@@ -2341,7 +2342,7 @@ class VoiceCore:
                     if pieces is not None and not part.strip():
                         continue
                     voice = self._tts.synthesize_pcm
-                    keep = whole_kept or stays_home()
+                    keep = stays_home() or whole_kept
                     if keep is not None and hasattr(self._tts, "synthesize_at_home"):  # a hosted voice is set up
                         at_home = getattr(self._tts, "synthesize_at_home")  # noqa: B009 - a plain synthesizer has none
                         if at_home is not None:

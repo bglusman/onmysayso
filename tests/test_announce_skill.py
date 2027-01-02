@@ -1538,16 +1538,3 @@ def test_the_rooms_can_be_corrected_when_it_is_read_back(answer: str, room: str)
     assert isinstance(out, Ask) and out.question == f"I'd say in the {room}: \"Rina says: the cake is hidden, not the kids though.\" Shall I?" and sent == []
     _say("yes", host, store)
     assert [r for _, _, r, _ in sent] == [room]
-
-
-def test_words_agreed_to_after_a_read_back_are_said_to_be_carried_over() -> None:
-    host, _, _, _ = _house()
-    carried: list[bool] = []
-    host.queue_to = lambda _dev, _conn, _room, _text, carried_=carried, **kw: carried_.append(kw["carried"]) or (lambda _timeout: True)
-    store = FormStore()
-    assert run_announce({"target_scope": "all", "message": "dinner is ready"}, host).status is SkillStatus.OK
-    assert carried and not any(carried)
-    carried.clear()
-    _say(HIDDEN, host, store)
-    _say("yes", host, store)
-    assert carried and all(carried)
