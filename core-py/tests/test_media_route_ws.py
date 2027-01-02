@@ -51,7 +51,7 @@ UNDERSTOOD: tuple[tuple[str, dict[str, Any]], ...] = (
     ("play jazz on the porch speaker", _play("jazz", room="porch")),
     ("play jazz on the TV", _play("jazz", room="tv")),
     ("play jazz on this device", _play("jazz", room="here")),
-    ("play Simon and Garfunkel", _play("Simon and Garfunkel")),
+    ("play Hall and Oates", _play("Hall and Oates")),
     ("play the song Blue Horizon", _play("Blue Horizon", media_type="track")),
     ("play the album Kind of Blue", _play("Kind of Blue", media_type="album")),
     ("play the playlist called Dinner Party", _play("Dinner Party", media_type="playlist")),
