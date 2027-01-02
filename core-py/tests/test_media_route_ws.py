@@ -273,15 +273,16 @@ def test_a_voice_without_web_rights_gets_no_music_search_but_may_pause(tmp_path:
 
 
 def test_a_private_turn_is_never_offered_the_media_skill(tmp_path: Path) -> None:
-    local = _Picker()
+    picker, local = _Picker(), _Picker()
 
     async def case(rig: _GatewayRig) -> None:
         await rig.identify(room="living room")
         await rig.say("play Blue Horizon by Drift", room="living room", mode="private")
         assert rig.ha.posts == [] and rig.ha.search_count() == 0
 
-    _rig_case(tmp_path, case, picker=_Picker(), local=local)
-    assert local.offered and all("music" not in options for _, options in local.offered)
+    _rig_case(tmp_path, case, picker=picker, local=local)
+    offered = picker.offered + local.offered  # "just for me" may ask the hosted one
+    assert offered and all("music" not in options for _, options in offered)
 
 
 def test_when_the_decision_model_says_none_the_chat_model_has_the_turn(tmp_path: Path) -> None:
