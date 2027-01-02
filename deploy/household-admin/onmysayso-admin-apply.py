@@ -89,7 +89,7 @@ KNOWN_KEYS: dict[str, frozenset[str]] = {
     "media.audiobookshelf": frozenset({"enabled", "url", "token_env", "library_id"}),
     "media.ebooks": frozenset({"folder", "tts", "voice", "sample_rate"}),
     "media.tv.*": frozenset({"player", "input_sensor"}),
-    "books": frozenset({"url", "user", "password_env"}),
+    "books": frozenset({"url", "user", "password_env", "owner", "other_adults"}),
     "recipes": frozenset({"enabled", "backend", "api_key", "file"}),
     "weather": frozenset({"source", "place", "units"}),
     "weather.place": frozenset({"name", "latitude", "longitude"}),

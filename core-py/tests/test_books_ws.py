@@ -76,7 +76,8 @@ class _Calls(FakeLLM):
 def _turns(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, shelf: FakeBooklore, turns: list[tuple[str, str]],
     *, tool_call: tuple[str, dict[str, Any]] | None = None, tool_calls: list[tuple[str, dict[str, Any]]] | None = None,
-    voice: dict[str, str] = MATCHED, audiobooks: bool = False, playing: bool = False,
+    voice: dict[str, str] = MATCHED, audiobooks: bool = False, playing: bool = False, paused: bool = False,
+    books: dict[str, Any] = {"owner": "Alice"},
 ) -> tuple[list[str], list[FakeLLM]]:
     """``turns``: (who speaks, what is said). Returns the replies and the chat models, which only a handed-on turn reaches."""
     monkeypatch.setenv("BOOKS_TEST_PW", "stub-books-value")
@@ -90,12 +91,13 @@ def _turns(
                 "@teo:example.org": {"person": "Teo", "ceiling": "teen"},
                 "@sam:example.org": {"person": "Sam", "ceiling": "child"},
                 "@gus:example.org": {"person": "Gus", "ceiling": "guest"},
+                "@bea:example.org": {"person": "Bea", "ceiling": "adult"},
             },
         }],
         "llm": {"url": "http://127.0.0.1:9", "model": "stub-local", "private_capable": True},
         "hosted": {"url": "http://127.0.0.1:9", "model": "stub-hosted", "prefer": True},
         "ha": {"url": "http://127.0.0.1:9", "token": "ha-tok", "dry_run": True},
-        "books": {"url": "http://127.0.0.1:9", "user": "reader", "password_env": "BOOKS_TEST_PW"},
+        "books": {"url": "http://127.0.0.1:9", "user": "reader", "password_env": "BOOKS_TEST_PW", **books},
         "decisions": {"router": "gemini-decision-2", "routes": ["books"]},
     }
     if audiobooks:
@@ -111,6 +113,8 @@ def _turns(
     brain._book_shelf._transport = shelf
     if playing:
         monkeypatch.setattr(brain._places["home"].quieter, "asked_here", lambda _room, said, **_k: {"action": "stop"} if said == "stop" else None)
+    if paused:  # an audiobook of ours that is on the room's speaker and not playing
+        brain._places["home"].quieter._books["media_player.kitchen"] = object()  # type: ignore[index]
     local, hosted = (_Calls(tool_calls), _Calls(tool_calls)) if tool_calls else (FakeLLM(tool_call), FakeLLM(tool_call))
     brain._local_llm, brain._hosted_llm = local, hosted  # type: ignore[assignment]
     app = create_app(cfg)
@@ -255,3 +259,59 @@ def test_a_shelf_that_is_down_says_so(tmp_path: Path, monkeypatch: pytest.Monkey
     replies, llms = _turns(tmp_path, monkeypatch, FakeBooklore(down=True), [("alice", "read me my book")])
     assert replies == ["I couldn't reach your book shelf right now."]
     assert all(not llm.requests for llm in llms)
+
+
+@pytest.mark.parametrize(("books", "who", "told"), [
+    ({"owner": "Alice"}, "bea", "another person's books"),
+    ({"owner": "Alice", "other_adults": True}, "bea", TITLE),
+    ({}, "alice", "don't know whose books"),
+    ({"other_adults": True}, "bea", TITLE),
+])
+def test_only_the_owner_hears_the_books_unless_other_grown_ups_are_allowed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, books: dict[str, Any], who: str, told: str,
+) -> None:
+    shelf = FakeBooklore()
+    replies, _llms = _turns(tmp_path, monkeypatch, shelf, [(who, "where am I in my book")], books=books)
+    assert told in replies[0]
+    assert bool(shelf.paths) is (told == TITLE)
+
+
+def test_an_owner_who_is_nobody_here_is_a_config_error(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    with pytest.raises(ValueError, match="books.owner"):
+        _turns(tmp_path, monkeypatch, FakeBooklore(), [], books={"owner": "Nobody Here"})
+
+
+@pytest.mark.parametrize("who", ["teo", "bea"])
+def test_with_audiobooks_whoever_may_not_open_the_shelf_is_handed_on(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, who: str) -> None:
+    shelf = FakeBooklore()
+    said = [(who, "where am I in my book"), (who, "how much is left in the book")]
+    replies, llms = _turns(tmp_path, monkeypatch, shelf, said, audiobooks=True)
+    assert shelf.paths == [] and sum(len(llm.requests) for llm in llms) >= len(said), replies
+
+
+@pytest.mark.parametrize("action", ["where", "left_chapter", "left_book"])
+def test_a_model_asking_for_a_place_while_something_else_plays_is_sent_to_media(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, action: str,
+) -> None:
+    shelf = FakeBooklore()
+    replies, _llms = _turns(tmp_path, monkeypatch, shelf, [("alice", "which part is the narrator at")],
+                            tool_call=("books", {"action": action}), audiobooks=True, playing=True)
+    assert shelf.paths == [] and "Use the media tool" in replies[0], replies
+
+
+def test_a_paused_audiobook_counts_as_something_else_to_mean(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    shelf = FakeBooklore()
+    replies, llms = _turns(tmp_path, monkeypatch, shelf, [("alice", "where am I in my book")], audiobooks=True, paused=True)
+    assert shelf.paths == [] and any(llm.requests for llm in llms), replies
+
+
+@pytest.mark.parametrize(("other", "rest"), [("get_time", "Anything else?"), ("no_such_tool", "Sorry, that didn't work. Anything else?")])
+def test_what_else_was_asked_with_the_books_is_still_answered(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, other: str, rest: str,
+) -> None:
+    replies, (local, hosted) = _turns(tmp_path, monkeypatch, FakeBooklore(), [("alice", "what was that novel and the other thing")],
+                                      tool_calls=[("books", {"action": "where"}), (other, {})])
+    assert replies == [f"You're at 27 percent of {TITLE} by C. Compass. {rest}"]
+    assert len(hosted.requests) == 2 and not local.requests
+    assert TITLE not in json.dumps(hosted.requests, default=str)
+    assert [m["name"] for m in hosted.requests[1]["messages"] if m.get("role") == "tool"] == ["books", other]

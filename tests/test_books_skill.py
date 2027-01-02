@@ -98,7 +98,11 @@ class FakeBooksHost:
         voice_known: bool = True,
         perhaps_tv: bool = False,
         private_turn: bool = False,
+        owner: bool = True,
+        owner_set: bool = True,
+        other_adults: bool = False,
     ) -> None:
+        self.speaker_is_owner, self.owner_set, self.other_adults = owner, owner_set, other_adults
         self._books = list(books)
         self.speaker_profile = profile
         self.speaker_guest = guest
@@ -700,9 +704,10 @@ def test_still_taken_sentences_hand_on_when_no_match_or_not_playing() -> None:
 
 def test_books_skill_description_and_docs_note_missing_player() -> None:
     desc = BOOKS_SKILL.description.lower()
-    assert "not connected yet" in desc
+    planned = "planned, not working yet: reading it aloud, going back in it and saying how much is left"
+    assert planned in desc
     docs_md = (ROOT / "docs" / "skills.md").read_text(encoding="utf-8").lower()
-    assert "reading aloud on a device is not connected yet" in docs_md
+    assert planned in docs_md
 
 
 def test_parse_books_command_accepts_put_my_book_back_on() -> None:

@@ -28,7 +28,7 @@ In "Who may by default", "household" means an unidentified shared-room turn befo
 | How I Listen | "switch to push to talk"; "listen continuously" | no | sometimes | grown-up | No extra data sent by this ability. | tests only |
 | Conversions and Sums | "how many tablespoons in a cup"; "what is 18 percent of 64"; "350 fahrenheit in celsius" | yes | never | grown-up, teen, household, guest, child, unknown voice | No extra data sent by this ability. | tests only |
 | Announce | "tell everybody dinner is ready"; "announce that we leave in ten minutes"; "tell the kitchen the parcel is here" | yes | sometimes | grown-up, teen, household, guest, child (not on private turns); household, guest: only to the room they are in | No extra data sent by this ability. | tests only |
-| Books | "read me my book"; "how much is left in this chapter"; "go back a bit" | yes | sometimes | grown-up (not on private turns) | No extra data sent by this ability. | tests only |
+| Books | "where am I in my book"; "where did I leave off in my book" | yes | sometimes | grown-up (not on private turns) | No extra data sent by this ability. | tests only |
 | Lists | "add {item} to the shopping list"; "what is on the shopping list"; "is {item} on the shopping list" | yes | sometimes | grown-up, teen, child; child: only to read, add, and undo | No extra data sent by this ability. | tests only |
 | Alarms | "wake me at 6:30"; "set an alarm for seven tomorrow"; "every weekday at 7" | yes | sometimes | grown-up, teen, household, guest, child, unknown voice (not on private turns); guest, unknown voice: once, within 24 hours | No extra data sent by this ability. | tests only |
 | Reminders | "remind me to call the clinic on Friday at 9"; "remind me tomorrow to call the dentist"; "remind me in twenty minutes to check the oven" | yes | sometimes | grown-up, teen, household, guest, child, unknown voice (not on private turns); teen, household, guest, child, unknown voice: only for themselves; guest, unknown voice: once, within 24 hours | No extra data sent by this ability. | tests only |
@@ -221,9 +221,9 @@ Announce a short spoken message to everybody in the house, a specific room, or a
 
 ### Books
 
-Read an ebook aloud from the place the person has reached, go back in it, or say how much of the book is left. Reading aloud on a device is not connected yet.
+Say which ebook you are reading and how far you are in it, as a percentage. Only the owner of the book account is answered unless the household allows other grown-ups. Planned, not working yet: reading it aloud, going back in it and saying how much is left.
 
-- **Try saying:** "read me my book"; "how much is left in this chapter"; "go back a bit"
+- **Try saying:** "where am I in my book"; "where did I leave off in my book"
 - **Decision model:** yes
 - **Chat LLM:** sometimes
 - **Who may by default:** grown-up (not on private turns)

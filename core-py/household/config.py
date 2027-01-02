@@ -77,7 +77,7 @@ _PROGRAMS_KEYS = frozenset({
     "background_s",
     "background_per_person",
 })
-_BOOKS_KEYS = frozenset({"url", "user", "password_env"})
+_BOOKS_KEYS = frozenset({"url", "user", "password_env", "owner", "other_adults"})
 _WEATHER_KEYS = frozenset({"source", "place", "units"})
 
 
@@ -1004,6 +1004,8 @@ class BooksConfig:
     url: str
     user: str
     password: str = field(repr=False)
+    owner: str = ""  # whose account it is: the person of a device or attested account. Only they are answered from it
+    other_adults: bool = False  # true: every identified grown-up is answered from it
 
 
 @dataclass(frozen=True)
@@ -1426,7 +1428,7 @@ def _parse_people(raw: Any, *, known: set[str]) -> dict[str, PersonStyle]:
     return out
 
 
-def _parse_books(raw: Any, *, environ: Mapping[str, str]) -> BooksConfig | None:
+def _parse_books(raw: Any, *, environ: Mapping[str, str], known: set[str]) -> BooksConfig | None:
     if raw is None:
         return None
     if not isinstance(raw, dict):
@@ -1449,7 +1451,11 @@ def _parse_books(raw: Any, *, environ: Mapping[str, str]) -> BooksConfig | None:
     password = _secret({"password_env": password_env}, "password", "password_env", name="books", environ=environ)
     if not password:
         raise ValueError("books.password_env must refer to a non-empty environment variable")
-    return BooksConfig(url=url, user=user, password=password)
+    owner = raw.get("owner", "")
+    if not isinstance(owner, str) or ("owner" in raw and owner not in known):
+        raise ValueError("books.owner must be the person of a device or attested account")
+    return BooksConfig(url=url, user=user, password=password, owner=owner,
+                       other_adults=_bool(raw, "other_adults", False, name="books"))
 
 
 def _parse_skills(raw: Any) -> dict[str, Any]:
@@ -1487,7 +1493,6 @@ def parse_config(
     gateway = _parse_gateway(raw.get("gateway"))
     memory = _parse_memory(raw.get("memory"))
     programs = _parse_programs(raw.get("programs"), turn_deadline_s=turn_deadline_s)
-    books = _parse_books(raw.get("books"), environ=env)
     recipes = _parse_recipes(raw.get("recipes"))
     has_places = "places" in raw and raw["places"] is not None
     if has_places:
@@ -1580,6 +1585,7 @@ def parse_config(
 
     everybody = {d.user for d in devices if d.user} | {a.person for d in devices for a in d.attested_accounts.values()}
     people = _parse_people(raw.get("people"), known=everybody)
+    books = _parse_books(raw.get("books"), environ=env, known=everybody)
     words = _parse_words(raw.get("words"), name="words")
     stt_hints = _parse_stt_hints(raw.get("stt_hints"))
     mcp = _parse_mcp(raw.get("mcp"), known=everybody, environ=env, places=places)

@@ -2813,6 +2813,12 @@ class MediaTool:
         with self._lock:
             return {"action": "stop", "room": resolved[0]} if resolved is not None and resolved[1] in self._plays else None
 
+    def holds_book_here(self, room: str | None) -> bool:
+        """An audiobook or ebook we started is on this room's speaker, also when it is paused."""
+        resolved = self._quiet_entity(room)
+        with self._lock:
+            return resolved is not None and (resolved[1] in self._books or resolved[1] in self._sat_ebooks)
+
     def asked_here(self, room: str | None, said: str, *, device_id: str | None = None) -> dict[str, Any] | None:
         """The call for a plain local media control ("stop", "pause", and on a satellite also "louder"/"quieter"/"carry on")."""
         if self._active_satellite(room, device_id=device_id, include_paused=True) is not None:

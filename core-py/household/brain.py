@@ -305,6 +305,9 @@ class _BrainBooksHost:
     speaker_voice_known: bool
     perhaps_the_tv: bool
     private_turn: bool
+    speaker_is_owner: bool
+    owner_set: bool
+    other_adults: bool
     _on_read: Callable[[], None]  # what comes off the shelf is the owner's: the reply is kept private
     other_playback: bool  # audiobooks or ebooks can be played by other means
     _playing_here: Callable[[], bool]
@@ -1914,6 +1917,8 @@ class HouseholdAgent(Agent):
             }
             messages.append(tool_call_message)
             direct_outs: list[tuple[str, str]] = []
+            told: list[dict[str, Any]] = []  # the tool messages of ``direct_outs``
+            private_other = False  # a call whose answer the model is to retell read something private
             for c in calls:
                 if cancel.is_set():
                     raise TurnCancelled("turn cancelled")
@@ -1929,6 +1934,7 @@ class HouseholdAgent(Agent):
                 books_host = getattr(self.assistant, "books_host", None) if c["name"] == "books" else None
                 elsewhere = books_host is not None and left_to_other_playback(str(c["args"].get("action") or ""), books_host)
                 try:
+                    was_private, spoken_as_is = bool(getattr(self.assistant, "core_private_reply", False)), len(direct_outs)
                     out = (Looked("The books skill cannot do that here. Use the media tool for whatever plays.") if elsewhere
                            else dispatch_tool(c["name"], c["args"], ctx, decision=decision, still_valid=still_valid))
                 finally:
@@ -1963,8 +1969,14 @@ class HouseholdAgent(Agent):
                 note_devices(c["name"], c["args"], out)
                 turn_log.running = None
                 messages.append({"role": "tool", "tool_call_id": c["id"], "name": c["name"], "content": out})
+                if len(direct_outs) > spoken_as_is:
+                    told.append(messages[-1])
+                else:
+                    private_other |= not was_private and bool(getattr(self.assistant, "core_private_reply", False))
             # What is private is never retold to a hosted model, also when a call of the same answer was refused as a duplicate.
             private_hosted = turn_log.core_private_reply and not viewer.local
+            # Beside a private answer, what else was asked is still answered: the model is not shown the private part.
+            rest = private_hosted and not private_other and not dup_direct and len(direct_outs) < len(calls)
             if direct_outs and (private_hosted or (len(direct_outs) == len(calls) and not dup_direct)):
                 spoken_parts: list[str] = []
                 for _dn, dout in direct_outs:
@@ -1981,7 +1993,12 @@ class HouseholdAgent(Agent):
                     spoken_parts.append("I wasn't sure what you meant by the rest, so I left it.")
                 if spoken_parts:
                     yield from out_loud(" ".join(spoken_parts), first=True)
-                break
+                if not rest:
+                    break
+                facts.changed = [c for c in facts.changed if not any(c is dout for _, dout in direct_outs)]  # heard
+                for message in told:
+                    message["content"] = "Already said to the person. Do not mention it; answer only the rest."
+                continue
             heard = [out for _, _, out in turn_log.tool_results if isinstance(out, Heard)]
             if (getattr(self.assistant, "reply_max_words", None) is not None and len(heard) == len(turn_log.tool_results)
                     and all_answered(command, heard)):
@@ -2186,6 +2203,10 @@ class HouseholdBrain:
         self._request_log = RequestLog(request_dir, keep_days=cfg.debug.keep_days) if cfg.debug.save_requests else None
         self._marked_moments = MarkedMoments(cfg.state_dir)
         self._book_shelf = BookloreClient(cfg.books.url, cfg.books.user, cfg.books.password) if cfg.books is not None else None
+        # The names of the book account's owner on a turn; a roster adds its own name for an account (``_init_zones``).
+        self._book_owners = {cfg.books.owner} if cfg.books is not None and cfg.books.owner else set()
+        if cfg.books is not None and not cfg.books.owner and not cfg.books.other_adults:
+            log.warning("books: neither books.owner nor books.other_adults is set, so the books are opened for nobody")
         self.saves_requests = self._request_log is not None  # told to voice devices, which then say when they do not save the sound
         self.announce_ha_only = ann_mode == AnnounceMode.HA_ONLY
         self._announce_limiter = AnnounceRateLimiter()
@@ -2520,6 +2541,8 @@ class HouseholdBrain:
                 for acct, spec in rec.attested_accounts.items():  # a turn knows them by the roster's name from here on
                     if spec.person in self._cfg.people:
                         self._people[resolved_accts[acct].person] = self._cfg.people[spec.person]
+                    if spec.person in self._book_owners:
+                        self._book_owners.add(resolved_accts[acct].person)
             else:
                 resolved_records[dev_id] = rec
         self._records = resolved_records
@@ -3680,9 +3703,12 @@ class HouseholdBrain:
                 _shelf=self._book_shelf, _policy=self._policy,
                 speaker_profile=_policy_profile(decision), speaker_guest=decision.guest, speaker_child=decision.child,
                 speaker_voice_known=named, perhaps_the_tv=decision.perhaps_the_tv, private_turn=decision.private_turn or no_store,
+                speaker_is_owner=decision.person in self._book_owners,
+                owner_set=bool(self._book_owners), other_adults=self._cfg.books is not None and self._cfg.books.other_adults,
                 _on_read=lambda: setattr(assistant, "core_private_reply", True),
                 other_playback=media is not None and ((media.config.audiobooks and media.abs is not None) or media.ebooks is not None),
-                _playing_here=lambda: here is not None and here.asked_here(asking_room, "stop", device_id=device.device_id) is not None,
+                _playing_here=lambda: here is not None and (here.holds_book_here(asking_room)
+                                                            or here.asked_here(asking_room, "stop", device_id=device.device_id) is not None),
             )
             assistant.skill_extra = {**assistant.skill_extra, "books": {"books_host": assistant.books_host}}
         if turn_programs is not None and self._background is not None:

@@ -5,7 +5,8 @@ so the turn hands on rather than acting on a partial match. Reading aloud needs 
 ``BookPlayer`` implementation, which is not connected yet. Access to the
 owner's Booklore account is governed by the ``books`` policy decision (default:
 identified grown-ups only; children, guests, unknown voices, TV-doubtful turns, and
-private turns are refused).
+private turns are refused). Of the grown-ups, only the account's owner
+(``books.owner``) is answered unless ``books.other_adults`` is set.
 """
 
 from __future__ import annotations
@@ -149,6 +150,8 @@ _REFUSALS = {
     "guest": "Guests don't have access to the owner's books.",
     "child": "Children don't have access to the owner's books.",
     "adult_only": "Only an identified grown-up can open the owner's books.",
+    "not_owner": "These are another person's books, so I can't open them for you.",
+    "no_owner": "I don't know whose books these are, so I haven't opened them. The books owner setting says whose.",
     "policy_error": "I couldn't check book access policy, so nothing was opened.",
 }
 
@@ -163,6 +166,9 @@ class BooksFacts:
     speaker_voice_known: bool
     perhaps_the_tv: bool
     private_turn: bool
+    speaker_is_owner: bool  # of the book account
+    owner_set: bool
+    other_adults: bool  # the household lets other grown-ups open them too
 
 
 @dataclass(frozen=True)
@@ -177,7 +183,7 @@ BOOKS_FALLBACK = BooksOutcome(False, "policy_error")
 
 
 def decide_books(facts: BooksFacts) -> BooksOutcome:
-    """Default policy: only an identified grown-up may access the owner's books; private/TV/child/guest denied."""
+    """Default policy: only the account's owner, identified and grown up, or another grown-up where the household allows it."""
     checks = (
         (facts.private_turn, "private_turn"),
         (facts.perhaps_the_tv, "perhaps_the_tv"),
@@ -185,6 +191,7 @@ def decide_books(facts: BooksFacts) -> BooksOutcome:
         (facts.speaker_guest or facts.speaker_profile == "guest", "guest"),
         (facts.speaker_child or facts.speaker_profile == "child", "child"),
         (facts.speaker_profile != "adult", "adult_only"),
+        (not (facts.other_adults or facts.speaker_is_owner), "not_owner" if facts.owner_set else "no_owner"),
     )
     for hit, reason in checks:
         if hit:
@@ -243,6 +250,9 @@ class BooksHost(Protocol):
     speaker_voice_known: bool
     perhaps_the_tv: bool
     private_turn: bool
+    speaker_is_owner: bool
+    owner_set: bool
+    other_adults: bool
     player: BookPlayer | None  # None: nothing here reads aloud
 
     other_playback: bool  # audiobooks or ebooks can be played by other means
@@ -331,7 +341,12 @@ def left_to_other_playback(action: str, host: BooksHost) -> bool:
     """With nothing here to read aloud, whether ``action`` is for whatever else plays: media, or ebooks on a device."""
     if _get_player(host) is not None:
         return False
-    return action in ("read_title", "resume", "stop", "rewind") or (action == "read_current" and host.other_playback)
+    if action in ("read_title", "resume", "stop", "rewind"):
+        return True
+    if not host.other_playback or action not in ("read_current", "where", "left_chapter", "left_book"):
+        return False
+    # A question of place or time is about what plays or is paused here, and for whoever may not open the shelf about theirs.
+    return action == "read_current" or host.playing_here() or not _check_policy(host).allow
 
 
 def _for_something_else(intent: BooksIntent, text: str, host: BooksHost) -> bool:
@@ -340,8 +355,8 @@ def _for_something_else(intent: BooksIntent, text: str, host: BooksHost) -> bool
         return False
     if left_to_other_playback(intent.action, host) or (intent.action == "where" and not intent.explicit):
         return True
-    # Beside audiobooks, "what chapter am I on" may be about one of those: only "... book" with nothing playing is the shelf's.
-    return host.other_playback and (re.search(r"\bbook\b", text, re.I) is None or host.playing_here())
+    # Beside audiobooks, "what chapter am I on" may be about one of those: only "... book" is the shelf's.
+    return host.other_playback and re.search(r"\bbook\b", text, re.I) is None
 
 
 def _format_minutes(minutes: float | None) -> str:
@@ -388,6 +403,9 @@ def _check_policy(host: BooksHost) -> BooksOutcome:
             speaker_voice_known=host.speaker_voice_known,
             perhaps_the_tv=host.perhaps_the_tv,
             private_turn=host.private_turn,
+            speaker_is_owner=host.speaker_is_owner,
+            owner_set=host.owner_set,
+            other_adults=host.other_adults,
         )
     )
 
@@ -700,6 +718,9 @@ def _may_read_books(who: Asker) -> bool:
             speaker_voice_known=who.profile != "unknown",
             perhaps_the_tv=False,
             private_turn=who.private_turn,
+            speaker_is_owner=True,  # whose the account is, is asked on the turn; this is about the role alone
+            owner_set=True,
+            other_adults=False,
         )
     ).allow
 
@@ -707,8 +728,8 @@ def _may_read_books(who: Asker) -> bool:
 BOOKS_SKILL = Skill(
     name="books",
     title="Books",
-    description="Read an ebook aloud from the place the person has reached, go back in it, or say how much of the book is left. Reading aloud on a device is not connected yet.",
-    examples=("read me my book", "how much is left in this chapter", "go back a bit"),
+    description="Say which ebook you are reading and how far you are in it, as a percentage. Only the owner of the book account is answered unless the household allows other grown-ups. Planned, not working yet: reading it aloud, going back in it and saying how much is left.",
+    examples=("where am I in my book", "where did I leave off in my book"),
     read_args=lambda _t: None,
     run=_skill_run,
     speak=lambda r: r.value if isinstance(r.value, str) and r.value.strip() else "Done.",
