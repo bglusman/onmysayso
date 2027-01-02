@@ -36,3 +36,13 @@ echo "== vectors match the model"
 spec/dafny/generate.sh --check
 echo "== the compiled rules match the model"
 libs/onmysayso-policy/generate.sh --check
+echo "== the sketch of the destination mark verifies, and refuses each way to drop it (docs/proposals/destination-mark.md)"
+sketch=docs/proposals/destination-mark
+dafny verify --cores 4 --verification-time-limit 120 --verify-included-files "$sketch/Paths.dfy"
+for bad in "$sketch"/Dropped*.dfy; do
+  said="$(dafny verify "$bad" 2>&1)" && { echo "spec/check: $bad was accepted, and must not be" >&2; exit 1; }
+  while IFS=: read -r line _; do
+    grep -qF "$(basename "$bad")($line," <<<"$said" || { echo "spec/check: $bad:$line was accepted, and must be refused" >&2; echo "$said" >&2; exit 1; }
+  done < <(grep -n '// refused$' "$bad")
+done
+echo "the sketch verifies; $(cat "$sketch"/Dropped*.dfy | grep -c '// refused$') ways to drop a mark are refused"
