@@ -51,7 +51,9 @@ from onmysayso_tools.announce_skill import (
 from onmysayso_tools.skill_spec import UNKNOWN_LISTENER, Asker, Listener
 from onmysayso_tools.ha import OFFICE_LIGHT, OFFICE_LIGHTS, WEATHER_ENTITY, HaClient, HaError
 from onmysayso_tools.ha import Device as HomeDevice
+from onmysayso_books.wiring import open_shelves
 from onmysayso_tools.audiobookshelf import AbsClient
+from onmysayso_tools.books_skill import BOOKS_DECISION, LEFT_ELSEWHERE, ShelfHost, left_to_other_playback
 from onmysayso_tools.builtin_routes import equipped_routes, left_out_routes, load_builtin_routes, place_skill_extra, unconfigured_routes
 from onmysayso_tools.form import OPEN_FORM_TTL_S, FormKey, FormStore, HandOnCounter
 from onmysayso_tools.home import HOME_TOOL, NO_HOME_PROMPT, NO_HOME_REPLY, HomeTool, asks_home_control
@@ -352,6 +354,8 @@ class _AssistantAdapter:
         self.mark_satellite = mark_satellite
         self.mark_may_leave_house = mark_may_leave_house
         self.announce_host = announce_host
+        self.books_host: ShelfHost | None = None  # set by the brain when books are configured
+        self.may_hear_owner = False  # the books decision for this turn
         self.seconds_left: Callable[[], float] | None = None  # of the turn
         self.skill_extra = skill_extra or {}
         self.mcp, self.skills, self.skill_router = mcp, skills, skill_router
@@ -637,6 +641,35 @@ def _said_of_step(assistant: Any, turn_log: _TurnLog, facts: TurnFacts, direct_o
         parts += _meant_to_be_heard(assistant, turn_log, facts, went_on=prog is not None and bool(prog.started), said_already=bool(direct_outs))
         parts = list(dict.fromkeys(parts))  # a skill's words are both its result and what it says
     return " ".join(filter(None, parts))
+
+
+def _end_of_step(assistant: Any, turn_log: _TurnLog, facts: TurnFacts, direct_outs: Sequence[tuple[str, str]],
+                 told: Sequence[dict[str, Any]], *, calls: int, local: bool, private_other: bool, dup_direct: bool,
+                 prog: TurnPrograms | None) -> tuple[str, str]:
+    """What is said now of a step's tool calls, and whether the turn ends ("break"), asks the model about the rest
+    ("continue") or goes on as ever (""). ``told``: the tool messages of ``direct_outs``. ``private_other``: a call whose
+    answer the model is to retell read something private."""
+    # What was read from a private list is said as it is: it never goes back to a company's model, however it was called for.
+    private_here = getattr(assistant, "core_private_reply", False) and not local
+    # What is private is never retold to a hosted model, also when a call of the same answer was refused as a duplicate.
+    private_hosted = turn_log.core_private_reply and not local
+    if not (private_here or (direct_outs and (private_hosted or (len(direct_outs) == calls and not dup_direct)))):
+        return "", ""
+    # Beside a private answer, what else was asked is still answered: the model is not shown the private part.
+    rest = bool(direct_outs) and private_hosted and not private_other and not dup_direct and len(direct_outs) < calls
+    said = _said_of_step(assistant, turn_log, facts, direct_outs, private_here=private_here and not rest, prog=prog)
+    if direct_outs and dup_direct:
+        turn_log.must_hear = True
+        said = " ".join(filter(None, [said, "I wasn't sure what you meant by the rest, so I left it."]))
+    if not rest:
+        return said, "break"
+    facts.changed = [c for c in facts.changed if not any(c is dout for _, dout in direct_outs)]  # heard
+    for message in told:
+        message["content"] = "Already said to the person. Do not mention it; answer only the rest."
+    # Said, and cut from what the model is given: nothing private is left for a later step to keep back.
+    assistant.core_private_reply = False
+    getattr(assistant, "private_said", []).clear()
+    return said, "continue"
 
 
 def all_answered(command: str, results: Sequence[Heard]) -> bool:
@@ -1993,6 +2026,8 @@ class HouseholdAgent(Agent):
             }
             messages.append(tool_call_message)
             direct_outs: list[tuple[str, str]] = []
+            told: list[dict[str, Any]] = []  # the tool messages of ``direct_outs``
+            private_other = False  # a call whose answer the model is to retell read something private
             for c in calls:
                 if cancel.is_set():
                     raise TurnCancelled("turn cancelled")
@@ -2004,17 +2039,25 @@ class HouseholdAgent(Agent):
                     yield from out_loud(". " if tail.isalnum() else " ", first=False)
                 turn_log.running = (c["name"], c["args"])  # before it is said to run: how long to wait depends on it
                 on_tool(True)
+                # A model's "stop" or "go on" sent to the books skill, which nothing here can do: it is told, and nobody else.
+                books_host = getattr(self.assistant, "books_host", None) if c["name"] == "books" else None
+                elsewhere = books_host is not None and left_to_other_playback(str(c["args"].get("action") or ""), books_host)
+                was_private, spoken_as_is = bool(getattr(self.assistant, "core_private_reply", False)), len(direct_outs)
                 try:
-                    out = dispatch_tool(c["name"], c["args"], ctx, decision=decision, still_valid=still_valid)
+                    self.assistant.core_private_reply = False  # so that this call says whether it read something private
+                    out = (Looked(LEFT_ELSEWHERE) if elsewhere
+                           else dispatch_tool(c["name"], c["args"], ctx, decision=decision, still_valid=still_valid))
                 finally:
                     on_tool(False)
+                    read_private = bool(getattr(self.assistant, "core_private_reply", False))
+                    self.assistant.core_private_reply = was_private or read_private
                 if getattr(self.assistant, "core_private_reply", False):
                     turn_log.private_context = True
                     turn_log.core_private_reply = True
                     if (mp := getattr(self.memory, "mark_private", None)) is not None:
                         mp()
                 # A call to a skill that was not offered is a refusal the model is told; an offered one's own refusal is said as it is.
-                if _direct_skill(c["name"]) is not None and (not out.startswith("refused") or any(
+                if not elsewhere and _direct_skill(c["name"]) is not None and (not out.startswith("refused") or any(
                         (t.get("function") or t).get("name") == c["name"] for t in tools)):
                     called_direct.add(c["name"])
                     direct_outs.append((c["name"], out))
@@ -2038,13 +2081,18 @@ class HouseholdAgent(Agent):
                 note_devices(c["name"], c["args"], out)
                 turn_log.running = None
                 messages.append({"role": "tool", "tool_call_id": c["id"], "name": c["name"], "content": out})
-            # What was read from a private list is said as it is: it never goes back to a company's model, however it was called for.
-            private_here = getattr(self.assistant, "core_private_reply", False) and not viewer.local
-            if private_here or (direct_outs and (len(direct_outs) == len(calls) or (turn_log.core_private_reply and not viewer.local))
-                                and not dup_direct):
-                if said := _said_of_step(self.assistant, turn_log, facts, direct_outs, private_here=private_here, prog=prog):
-                    yield from out_loud(said, first=True)
+                if len(direct_outs) > spoken_as_is:
+                    told.append(messages[-1])
+                else:
+                    private_other |= read_private
+            said, then = _end_of_step(self.assistant, turn_log, facts, direct_outs, told, calls=len(calls), local=viewer.local,
+                                      private_other=private_other, dup_direct=bool(dup_direct), prog=prog)
+            if said:
+                yield from out_loud(said, first=True)
+            if then == "break":
                 break
+            if then == "continue":
+                continue
             heard = [out for _, _, out in turn_log.tool_results if isinstance(out, Heard)]
             if (getattr(self.assistant, "reply_max_words", None) is not None and len(heard) == len(turn_log.tool_results)
                     and all_answered(command, heard)):
@@ -2145,6 +2193,10 @@ class HouseholdBrain:
         self._seed_report: SeedReport | None = None
         self._log_memory: LogMemory | None = None
         self._memory_policy: MemoryPolicy | None = None
+        # The names of the book account's owner on a turn; a roster adds its own name for an account (``_init_zones``).
+        self._book_owners = {cfg.books.owner} if cfg.books is not None and cfg.books.owner else set()
+        if cfg.books is not None and not cfg.books.owner and not cfg.books.other_adults:
+            log.warning("books: neither books.owner nor books.other_adults is set, so the books are opened for nobody")
         if cfg.memory is not None:
             self._roster, self._zone_registry, self._zone_policies, self._seed_report = self._init_zones(cfg.memory)
         else:
@@ -2255,6 +2307,7 @@ class HouseholdBrain:
         self._request_log = RequestLog(request_dir, keep_days=cfg.debug.keep_days) if cfg.debug.save_requests else None
         self._tool_shadow = ToolShadow(cfg.tool_shadow) if cfg.tool_shadow is not None else None
         self._marked_moments = MarkedMoments(cfg.state_dir)
+        self._book_shelf = open_shelves(cfg.books, cfg.state_dir, cfg.places, self._places)  # a library for each place
         self.saves_requests = self._request_log is not None  # told to voice devices, which then say when they do not save the sound
         self.announce_ha_only = ann_mode == AnnounceMode.HA_ONLY
         self._announce_limiter = AnnounceRateLimiter()
@@ -2614,6 +2667,8 @@ class HouseholdBrain:
                 for acct, spec in rec.attested_accounts.items():  # a turn knows them by the roster's name from here on
                     if spec.person in self._cfg.people:
                         self._people[resolved_accts[acct].person] = self._cfg.people[spec.person]
+                    if spec.person in self._book_owners:
+                        self._book_owners.add(resolved_accts[acct].person)
             else:
                 resolved_records[dev_id] = rec
         self._records = resolved_records
@@ -3814,6 +3869,18 @@ class HouseholdBrain:
             mark_may_leave_house=turn_may_leave_house,
         )
         assistant.seconds_left = lambda: turn_ends - time.monotonic()
+        if (shelf := self._book_shelf.get(place.name)) is not None and not state.smoke:
+            assistant.books_host = host = ShelfHost(
+                _shelf=shelf, _decide=lambda facts: unwrap_decision(self._policy.decide(BOOKS_DECISION, facts)),
+                _place=place, _room=asking_room, _device_id=device.device_id,
+                speaker_profile=_policy_profile(decision), speaker_guest=decision.guest, speaker_child=decision.child,
+                speaker_voice_known=named, perhaps_the_tv=decision.perhaps_the_tv, private_turn=decision.private_turn or no_store,
+                speaker_is_owner=decision.person in self._book_owners,
+                owner_set=bool(self._book_owners), other_adults=self._cfg.books is not None and self._cfg.books.other_adults,
+                _caller=assistant.caller, _on_read=lambda: setattr(assistant, "core_private_reply", True),
+            )
+            assistant.may_hear_owner = host.allowed()
+            assistant.skill_extra = {**assistant.skill_extra, "books": {"books_host": assistant.books_host}}
         if turn_programs is not None and self._background is not None:
             turn_programs.may_stop = functools.partial(self._background.of, timer_owner, state.session_id)
         if turn_programs is not None and self._background is not None and not guest and not decision.private_turn:

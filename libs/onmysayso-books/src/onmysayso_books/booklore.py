@@ -14,6 +14,7 @@ import os
 import re
 import threading
 import time
+import unicodedata
 import urllib.parse
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
@@ -166,7 +167,10 @@ class Shelf(Protocol):
 
 
 def _norm_text(text: str) -> str:
-    return _NON_ALNUM_RE.sub(" ", text.lower()).strip()
+    """As a title is said: "&" is "and", apostrophes and accents are not heard, other marks only part words."""
+    said = unicodedata.normalize("NFKD", text.lower().replace("&", " and "))
+    said = "".join(c for c in said if not unicodedata.combining(c) and c not in "'\u2019")
+    return _NON_ALNUM_RE.sub(" ", said).strip()
 
 
 def _strip_article(norm: str) -> str:

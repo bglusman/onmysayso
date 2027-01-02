@@ -22,6 +22,7 @@ from typing import Any, TypeVar
 from urllib.parse import urlsplit
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
+from onmysayso_books.settings import BooksConfig, parse_books
 from onmysayso_books.shelf import ShelfConfig, parse_shelf
 from onmysayso_client.settings import (
     STT_KEYS, TTS_KEYS, SttSettings, TtsSettings, on_house_network, stt_settings, tts_settings,
@@ -81,7 +82,6 @@ _PROGRAMS_KEYS = frozenset({
     "background_s",
     "background_per_person",
 })
-_BOOKS_KEYS = frozenset({"url", "user", "password_env"})
 _WEATHER_KEYS = frozenset({"source", "place", "units"})
 
 
@@ -1056,15 +1056,6 @@ def _parse_weather(raw: Any, *, section: str = "weather") -> WeatherConfig:
 
 
 @dataclass(frozen=True)
-class BooksConfig:
-    """Validated core ``books`` section for Booklore access (off when omitted)."""
-
-    url: str
-    user: str
-    password: str = field(repr=False)
-
-
-@dataclass(frozen=True)
 class HouseholdConfig:
     """Validated top-level household configuration."""
 
@@ -1487,32 +1478,6 @@ def _parse_people(raw: Any, *, known: set[str]) -> dict[str, PersonStyle]:
     return out
 
 
-def _parse_books(raw: Any, *, environ: Mapping[str, str]) -> BooksConfig | None:
-    if raw is None:
-        return None
-    if not isinstance(raw, dict):
-        raise ValueError("books must be an object with url, user, and password_env")
-    if extra := set(raw) - _BOOKS_KEYS:
-        raise ValueError(f"unknown books config key(s): {sorted(extra)}")
-    from onmysayso_books.place import PlaceConfigError, validate_server_url
-
-    raw_url = str(raw.get("url") or "").strip()
-    try:
-        url = validate_server_url(raw_url)
-    except PlaceConfigError as exc:
-        raise ValueError(f"books.url invalid: {exc}") from exc
-    user = str(raw.get("user") or "").strip()
-    if not user:
-        raise ValueError("books.user must be a non-empty string")
-    password_env = raw.get("password_env")
-    if not isinstance(password_env, str) or not password_env.strip():
-        raise ValueError("books.password_env must be an environment variable name")
-    password = _secret({"password_env": password_env}, "password", "password_env", name="books", environ=environ)
-    if not password:
-        raise ValueError("books.password_env must refer to a non-empty environment variable")
-    return BooksConfig(url=url, user=user, password=password)
-
-
 def _parse_skills(raw: Any) -> dict[str, Any]:
     if raw is None:
         return {}
@@ -1548,7 +1513,6 @@ def parse_config(
     gateway = _parse_gateway(raw.get("gateway"))
     memory = _parse_memory(raw.get("memory"))
     programs = _parse_programs(raw.get("programs"), turn_deadline_s=turn_deadline_s)
-    books = _parse_books(raw.get("books"), environ=env)
     recipes = _parse_recipes(raw.get("recipes"))
     has_places = "places" in raw and raw["places"] is not None
     if has_places:
@@ -1642,6 +1606,7 @@ def parse_config(
 
     everybody = {d.user for d in devices if d.user} | {a.person for d in devices for a in d.attested_accounts.values()}
     people = _parse_people(raw.get("people"), known=everybody)
+    books = parse_books(raw.get("books"), environ=env, known=everybody, here=speakers, places=places)
     words = _parse_words(raw.get("words"), name="words")
     stt_hints = _parse_stt_hints(raw.get("stt_hints"))
     stt = _parse_speech(raw.get("stt"), "stt", STT_KEYS, stt_settings)

@@ -705,7 +705,9 @@ def _checked_dispatch(
                         last_room=getattr(ctx.assistant, "last_speaker_room", None),
                         on_room=lambda r: setattr(ctx.assistant, "speaker_room", r),
                         room_blocked=getattr(ctx.assistant, "room_blocked", None),
-                        caller=getattr(ctx.assistant, "caller", None))
+                        caller=getattr(ctx.assistant, "caller", None),
+                        may_hear_owner=bool(getattr(ctx.assistant, "may_hear_owner", False)),
+                        on_owner=lambda: setattr(ctx.assistant, "core_private_reply", True))
         if isinstance(out, BookOffer):
             ctx.assistant.offered_books = True
         return out
