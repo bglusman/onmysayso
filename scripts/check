@@ -5,7 +5,7 @@
 #   ./scripts/check --range A..B    # also check commit messages over A..B
 #   ./scripts/check --fast          # drop slow optional parts (gitleaks git-history scan); nothing mandatory
 #   ./scripts/check --lib NAME      # only libs/NAME tests, in a sparse clone of committed HEAD (NAME + its deps)
-#   ./scripts/check --part PART     # one part: checks, pytest:K/N, pytest-count, core, rest (CI runs these side by side)
+#   ./scripts/check --part PART     # one part: checks, pytest:K/N, pytest-count, core, rest (CI runs these side by side), or site (what a website-only pull request adds to checks)
 #   ./scripts/check --impacted [BASE]  # before a push: the cheap checks and the tests the change touches, up to --budget seconds (180); not the gate
 #   ./scripts/check --flaky [FILES]    # repeat changed (or given) tests across every kind until all required rounds pass
 #   ./scripts/check --flaky-new        # before a pull request: prove every new or changed test (vs origin/main) is steady
@@ -30,7 +30,7 @@ while [ $# -gt 0 ]; do
     --range) range="${2:?--range needs BASE..HEAD}"; shift ;;
     --range=*) range="${1#--range=}" ;;
     --lib) lib="${2:?--lib needs a lib dir name, e.g. onmysayso-bench}"; shift ;;
-    --part) part="${2:?--part needs a part name (checks, pytest:K/N, pytest-count, core, rest)}"; shift ;;
+    --part) part="${2:?--part needs a part name (checks, pytest:K/N, pytest-count, core, rest, site)}"; shift ;;
     --part=*) part="${1#--part=}" ;;
     --counts-out) counts_out="${2:?--counts-out needs a file path}"; shift ;;
     --counts-out=*) counts_out="${1#--counts-out=}" ;;
@@ -80,7 +80,7 @@ if [ "$pytest_jobs" != "1" ]; then
 fi
 pytest_spec=""
 case "$part" in
-  ""|checks|core|rest) ;;
+  ""|checks|core|rest|site) ;;
   pytest-count)
     [ -n "$counts_out" ] || { echo "--part pytest-count requires --counts-out PATH" >&2; exit 2; }
     ;;
@@ -89,7 +89,7 @@ case "$part" in
     python3 -c 'import sys; from checks.pytest_parts import parse_part; parse_part(sys.argv[1])' "$pytest_spec" || exit 2
     ;;
   *)
-    echo "unknown --part: $part (expected checks, pytest:K/N, pytest-count, core, rest)" >&2
+    echo "unknown --part: $part (expected checks, pytest:K/N, pytest-count, core, rest, site)" >&2
     exit 2
     ;;
 esac
@@ -155,6 +155,16 @@ elif [ -n "$pytest_spec" ]; then
   fi
 elif [ "$part" = "pytest-count" ]; then
   step "pytest-count" uv run python -m checks.pytest_parts collect --out "$counts_out"
+fi
+# Everything that reads site/, besides the cheap checks: CI runs only those and this for a website-only pull request.
+# tests/checks/test_site_scope.py fails when a test names site/ and is not listed here. A full run has these in its suites already.
+if [ "$part" = "site" ]; then
+  step "site links" python3 -m checks.site_links
+  step "tests that read the website" uv run pytest -q \
+    tests/checks/test_site_links.py \
+    tests/test_privacy_scan.py::test_tracked_tree_is_clean_apart_from_names \
+    tests/test_architecture.py::test_git_patch_commands_disable_external_diff \
+    core-py/tests/test_policy_lua.py::test_the_rule_on_the_website_is_the_example_and_runs
 fi
 if [ -z "$part" ] || [ "$part" = "core" ]; then
   step "Python core tests" uv run python -m checks.pytest_parts run-suite --jobs "$pytest_jobs" -- -q core-py/tests
