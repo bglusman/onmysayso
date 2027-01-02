@@ -89,6 +89,11 @@ class Transport(ABC):
         """Erase from this device's own recording the request ``heard`` and what was played since ``reply_mark``."""
         return None
 
+    def awaiting_command(self) -> bool:
+        """The device was told to listen (its button, its wake word) and what is to be said has not been heard to its end. An
+        announcement waits for that (``VoiceCore(announce_wait_s=...)``). A call has no such thing of its own."""
+        return False
+
     @abstractmethod
     async def join(self) -> None:
         """Enter the call. Raises if it cannot (the core does not retry)."""

@@ -217,7 +217,7 @@ SATELLITE: dict[str, Kind] = {
     "listening.wake": open_(always, "", default="acoustic", told=True), "listening.trust_wake_model": open_(on, "{where} answers although it is not sure that it heard its name.", default=False),
     "listening.allow_pre_wake_transcription": open_(on, "Everything said at {where} may be written down to look for its name.", default=False), "listening.phrases": N,
     "listening.idle_s": open_(up, "{where} goes on listening for longer after an answer.", default=20), "listening.listen_s": open_(up, "{where} listens for longer.", default=7),
-    "listening.conversation_max_s": open_(up, "{where} listens for longer without its name.", default=300), "listening.unfinished_wait_s": N,
+    "listening.conversation_max_s": open_(up, "{where} listens for longer without its name.", default=300), "listening.unfinished_wait_s": N, "listening.announce_wait_s": N,
     "listening.tone": open_(off, "No tone tells any more that {where} listens.", default=True), "listening.score": N, "listening.threshold": open_(down, "{where} wakes more easily, also by mistake.", default=0.15),
     "listening.models_dir": N, "listening.vad_gain_db": N, "listening.turn_silence_s": N, "listening.turn_detector": N, "listening.voxturn_model_dir": N, "listening.turn_detector_eot_threshold": N, "listening.turn_detector_min_silence_ms": N,
     "listening.yield_to_calls": open_(off, "{where} goes on listening during a call.", default=True), "listening.ignore_apps": open_(set_to_something, "{where} goes on listening while {after} uses the microphone."),

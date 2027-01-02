@@ -249,6 +249,19 @@ client                                   server
 - When no turn, speech or speaking is in progress on this device and nothing is heard from the client for 20 seconds, or it
   disconnects, the server puts the speaker back without a `listen.end`.
 
+### When a `notify` is heard
+
+A client that makes sound for a `notify` of kind `announcement` or `reminder` waits while the person is saying something to the
+assistant: after its wake word or button, or as the answer to its question, until that speech ends. It does not wait for a quiet
+room. The wait is bounded, and what waited is then said; a `notify` with `expires_in_s` is begun before that runs out.
+
+- The voice satellites and call adapters built on the shared voice loop (ESPHome devices, the computer satellite, LiveKit and
+  Matrix calls) do this: at most `announce_wait_s` seconds (default 30; 0 turns it off; `[listening]` on a satellite, `[agent]`
+  for calls).
+- The web page holds back its beep while the talk button is held. It has no setting for this.
+- `timer` and `alarm` do not wait. How those ring while somebody speaks is not settled (issue #186).
+- What the core sends to a Home Assistant speaker instead (`announce.mode`) does not wait: nothing there says who is speaking.
+
 ### `notify.state` (gateway devices only)
 
 ```json c2s

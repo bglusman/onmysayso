@@ -495,8 +495,11 @@ def test_the_echo_guard_is_configurable_and_reaches_the_core(raw, cfg):
     c = parse_config(raw, ENV)
     assert c.echo_guard_s == 0.75 and build_core(c, ENV)._guard_s == 0.75
     assert cfg.playout_timeout_s == 30.0 and build_core(cfg, ENV)._drain_timeout_s == 30.0
+    assert build_core(cfg, ENV)._announce_wait_s == 30.0
     raw["agent"] = {"brain": "shim", "playout_timeout_s": 12}
     assert build_core(parse_config(raw, ENV), ENV)._drain_timeout_s == 12.0
+    raw["agent"] = {"brain": "shim", "announce_wait_s": 0}
+    assert build_core(parse_config(raw, ENV), ENV)._announce_wait_s == 0
     raw["agent"] = {"playout_timeout_s": 0}
     with pytest.raises(ConfigError, match="playout_timeout_s"):
         parse_config(raw, ENV)

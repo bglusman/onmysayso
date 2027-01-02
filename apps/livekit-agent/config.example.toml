@@ -36,6 +36,8 @@ api_key_env = ""                    # leave empty when the endpoint needs no key
 
 [agent]
 name = "onmysayso-agent"
+# announce_wait_s = 30              # engine core: an announcement or reminder waits while something is being said to the assistant,
+                                    # this many seconds at the latest (0: said at once). Timers and alarms do not wait
 min_interruption_duration = 0.5     # seconds of speech before the agent is interrupted (barge-in)
 # playout_timeout_s = 30            # engine core: a reply still playing after this long is cut (frees the one reply voice)
 # echo_guard_ms = 300               # engine core: keep the mic muted this long after a reply was heard (room echo)

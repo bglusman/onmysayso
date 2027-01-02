@@ -43,7 +43,7 @@ _KEYS = {
     "core": None,  # checked by ``core_section``
     "stt": set(STT_KEYS),
     "tts": set(TTS_KEYS),
-    "listening": {"wake", "trust_wake_model", "allow_pre_wake_transcription", "phrases", "idle_s", "conversation_max_s", "unfinished_wait_s", "tone", "score", "threshold", "models_dir",
+    "listening": {"wake", "trust_wake_model", "allow_pre_wake_transcription", "phrases", "idle_s", "conversation_max_s", "unfinished_wait_s", "announce_wait_s", "tone", "score", "threshold", "models_dir",
                   "turn_silence_s", "turn_detector", "voxturn_model_dir", "turn_detector_eot_threshold", "turn_detector_min_silence_ms", "yield_to_calls", "ignore_apps"},
     "echo": {"mode", "barge_in_ms", "barge_in_min_words", "barge_in_verify_ms", "barge_in_voice_ms", "barge_in_pause", "guard_ms"},
     "reply": {"target_max_words", "detail_max_words", "stream_first_sentence"},
@@ -100,6 +100,7 @@ class Config:
     people: People | None = None
     unknown_ceiling: Tier = Tier.RESTRICTED  # with [people]: what an unclear or unknown voice may do
     talk_key: str = " "  # the key that does what a room speaker's button does
+    announce_wait_s: float = 30.0  # an announcement waits this long at most while something is said to the assistant (0: not at all)
 
     def speaker(self) -> Speaker:
         """Who this microphone stands for. The core's own device entry is the other half of the limit; this side only lowers."""
@@ -188,6 +189,7 @@ def parse_config(raw: dict[str, Any]) -> Config:
     idle = number(listening, "idle_s", "[listening] idle_s", 20.0, float, errors, positive=True)
     longest = number(listening, "conversation_max_s", "[listening] conversation_max_s", 300.0, float, errors, positive=True)
     unfinished = number(listening, "unfinished_wait_s", "[listening] unfinished_wait_s", 0.8, float, errors, minimum=0)
+    announce_wait = number(listening, "announce_wait_s", "[listening] announce_wait_s", 30.0, float, errors, minimum=0)
     score = number(listening, "score", "[listening] score", 2.0, float, errors, positive=True)
     threshold = number(listening, "threshold", "[listening] threshold", 0.15, float, errors, positive=True)
     tone = flag(listening, "tone", "[listening] tone", True, errors)
@@ -225,7 +227,7 @@ def parse_config(raw: dict[str, Any]) -> Config:
     return Config(
         input=names["input"], output=names["output"], room=name, kind=kind, account=account, core=core, stt=hearing.endpoint,
         stt_language=hearing.language, tts=speaking.endpoint, tts_voice=speaking.voice,
-        tts_sample_rate=speaking.sample_rate, wake=wake, phrases=phrases, idle_s=idle, conversation_max_s=longest, unfinished_wait_s=unfinished, tone=tone, wake_score=score, wake_threshold=threshold,
+        tts_sample_rate=speaking.sample_rate, wake=wake, phrases=phrases, idle_s=idle, conversation_max_s=longest, unfinished_wait_s=unfinished, announce_wait_s=announce_wait, tone=tone, wake_score=score, wake_threshold=threshold,
         models_dir=Path(str(listening.get("models_dir") or DEFAULT_MODELS)).expanduser(), echo=echo_mode, barge_in_ms=barge,
         barge_in_min_words=barge_words, barge_in_verify_ms=barge_verify, barge_in_voice_ms=barge_voice, barge_in_pause=barge_pause,
         guard_s=guard / 1000, target_words=target, detail_words=detail, stream_first_sentence=stream, yield_to_calls=calls,
