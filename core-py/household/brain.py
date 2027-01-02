@@ -720,8 +720,8 @@ class HouseholdAgent(Agent):
         cursors: RecipeCursors | None = getattr(self.assistant, "recipe_cursors", None)
         recipe_key: RecipeKey = getattr(self.assistant, "recipe_key", RecipeKey("", "", ""))
         recipe_ask = recipe_directive(command) if cursors is not None else None
-        if cursors is not None and recipe_ask is None:
-            cursors.stale(recipe_key)  # whatever answers this turn: a bare "next" after it is not the recipe's
+        if cursors is not None:  # whatever else answers this turn: a bare "next" after it does not mean this
+            cursors.new_turn(recipe_key, keep=recipe_ask is not None)
         _offer_store: OfferStore | None = getattr(self.assistant, "offer_store", None)
         _offer_key: OfferKey | None = getattr(self.assistant, "offer_key", None)
         _form_store: FormStore | None = getattr(self.assistant, "form_store", None)

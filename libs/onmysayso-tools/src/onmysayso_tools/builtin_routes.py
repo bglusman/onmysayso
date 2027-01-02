@@ -54,8 +54,10 @@ _SETTINGS_PARSERS: dict[str, Any] = {
 
 def equipped_routes(names: Sequence[str], places: Iterable[Any]) -> tuple[str, ...]:
     """``names`` without the groups that no place of the household has the equipment for."""
+    places = tuple(places)
     speakers = any(place.media is not None for place in places)
-    return tuple(name for name in names if name != "media" or speakers)
+    recipes = any(getattr(place, "recipes", None) is not None for place in places)  # set on the household itself
+    return tuple(name for name in names if (name != "media" or speakers) and (name != "recipes" or recipes))
 
 
 def place_skill_extra(place: Any) -> dict[str, Any]:

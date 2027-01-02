@@ -112,6 +112,7 @@ class _Place:
     n: int
     expires: float
     fresh: bool = True  # the last turn for this key was a recipe turn
+    followed: bool = False  # it still was when the turn now running began
 
 
 class RecipeCursors:
@@ -135,6 +136,16 @@ class RecipeCursors:
             self._places.move_to_end(key)
             while len(self._places) > CURSOR_MAX:
                 self._places.popitem(last=False)
+
+    def new_turn(self, key: RecipeKey, *, keep: bool) -> None:
+        """A turn begins: remember whether it follows a recipe turn; without ``keep`` the place also turns stale."""
+        with self._lock:
+            if (place := self._places.get(key)) is not None:
+                self._places[key] = replace(place, followed=place.fresh, fresh=place.fresh and keep)
+
+    def followed(self, key: RecipeKey) -> bool:
+        place = self.get(key)
+        return place is not None and place.followed
 
     def stale(self, key: RecipeKey) -> None:
         """Another turn (the model's, media control) came between: bare "next" no longer means the recipe."""

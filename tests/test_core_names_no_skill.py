@@ -31,7 +31,7 @@ CEILING: dict[str, int] = {
     "__init__.py": 14,
     "action_facts.py": 9,
     "authority.py": 117,
-    "brain.py": 494,
+    "brain.py": 493,
     "config.py": 94,
     "confirm.py": 4,
     "forget.py": 23,

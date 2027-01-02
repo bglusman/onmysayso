@@ -218,8 +218,7 @@ PHRASE_TABLE += (
     _say("socratic", "socratic", "no more lesson for now", "is off", "stop"),
     # how I listen
     _say("listening_mode", "listening_choice", "disable the wake word", "always", listening="wake_word"),
-    _say("listening_mode", "listening_choice", "you can stop waiting for the wake word", "always", "always",
-         listening="wake_word"),
+    _say("listening_mode", "listening_choice", "answer everything I say", "always", "always", listening="wake_word"),
     _say("listening_mode", "listening_choice", "only answer when I say your name", "wake word", "wake_word",
          listening="always"),
     _say("listening_mode", "listening_choice", "please respond to everything you hear from now on", "always", "always",

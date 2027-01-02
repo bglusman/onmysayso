@@ -31,6 +31,21 @@ def command_body(text: str) -> str:
     return _TAIL.sub("", body).strip()
 
 
+# Words about something, not a request to do it now: a question about what was done, a memory, a refusal.
+_ASKED_ABOUT = re.compile(r"^(?:why|how come|did|didn't|have you|has|were you|was|when did|who|(?:you |do you )?remember when)\b", re.I)
+_REFUSING = re.compile(
+    r"\b(?:don't|do not|doesn't|does not|didn't|did not|shouldn't|should not|can't|cannot|couldn't|won't|wouldn't|never|"
+    r"no need|stop (?!learning mode\b)\w+ing)\b", re.I)
+_DO_REMEMBER = re.compile(r"\b(?:don't|do not|never) forget\b", re.I)  # "don't forget" asks for something
+
+
+def must_not_act(text: str) -> bool:
+    """Whether a routed action must leave ``text`` to the chat model. Shared by every route that changes something; it
+    errs towards the chat model, which can read what was meant."""
+    body = command_body(text)
+    return bool(_ASKED_ABOUT.search(body) or _REFUSING.search(_DO_REMEMBER.sub("", body)))
+
+
 def candidates(text: str, before: re.Pattern[str] | None = None, after: re.Pattern[str] | None = None) -> tuple[str, ...]:
     """The free text left once the command words are cut off, longest first; none when no command words were found.
 

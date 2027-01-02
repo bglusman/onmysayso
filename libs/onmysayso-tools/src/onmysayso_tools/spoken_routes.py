@@ -23,7 +23,7 @@ from onmysayso_tools.recipe_steps import RecipeAsk, clean_query, run_recipe_ask
 from onmysayso_tools.skill_spec import (
     ChoiceRequest, Skill, SkillChoice, SkillLlm, SkillResult, SkillStatus, speak_tool_result,
 )
-from onmysayso_tools.trims import candidates, command_body, plain_apostrophes
+from onmysayso_tools.trims import candidates, command_body, plain_apostrophes, must_not_act
 
 if TYPE_CHECKING:
     from onmysayso_tools.tools import ToolContext
@@ -37,6 +37,13 @@ _MOST_SPOKEN = 300
 
 def _words(text: str) -> list[str]:
     return re.findall(r"[a-z0-9]+(?:'[a-z]+)?", plain_apostrophes(text).lower())
+
+
+_HAND_BACK = "left_to_the_chat_model"
+
+
+def _handed_back(result: SkillResult, _settings: Mapping[str, Any]) -> bool:
+    return result.reason == _HAND_BACK
 
 
 def _no_args(_text: str) -> None:
@@ -104,8 +111,27 @@ _KEPT = re.compile(r"[ ,]+(?:remember (?:that|this)|(?:make )?(?:a )?note (?:of 
 _ASKING = re.compile(r"^(?:do|did|can|what|where|when|who|why|how)\b.*\bremember\b", re.I)
 
 
+# A note is read long after the talk it came from. Code saves the words only when they stand on their own: nothing that
+# points at something ("it", "there"), at the speaker ("my", "we") or at the day it was said. Otherwise the chat model
+# words the note, as before.
+_POINTING = frozenset(
+    "it its this that these those they them their there here he him his she her hers one ones same i i'm i've i'll me my "
+    "mine we us our ours you your yours today tonight tomorrow yesterday now later next last soon again".split())
+_STATES = re.compile(
+    r"\b(?:is|are|was|were|has|have|needs?|go|goes|comes?|lives?|opens?|closes?|starts?|ends?|belongs?|moved|changed)\b", re.I)
+
+
+def _stands_alone(fact: str) -> bool:
+    words = _words(fact)
+    pointing = {w.removesuffix("'s") if w in ("it's", "that's", "there's", "here's", "he's", "she's") else w for w in words}
+    return len(words) >= 3 and words[0] != "to" and not pointing & _POINTING and _STATES.search(fact) is not None
+
+
 def _facts(text: str) -> tuple[str, ...]:
-    return () if _ASKING.match(command_body(text)) else candidates(text, _KEEP, _KEPT)
+    if must_not_act(text) or _ASKING.match(command_body(text)):
+        return ()
+    # The whole of what followed the command, or nothing: a trimmed version would change what is remembered.
+    return tuple(c for c in candidates(text, _KEEP, _KEPT)[:1] if _stands_alone(c))
 
 
 REMEMBER_SKILL = Skill(
@@ -290,6 +316,8 @@ def _stems(words: list[str]) -> set[str]:
 
 
 def _device_options(text: str, offered: Offered, send_targets: bool) -> dict[str, tuple[str, dict[str, Any]]]:
+    if must_not_act(text):
+        return {}
     said = _words(command_body(text))
     heard = _stems(said)
     may_switch = not (set(said) & (_NOT_NOW_SWITCH | LOCK_WORDS | PEOPLE_WORDS))
@@ -406,8 +434,13 @@ def _resolve_recipe(text: str, _offered: Offered, picked: str) -> Mapping[str, A
 def _follow_recipe(args: Mapping[str, Any], ctx: ToolContext, call: Call) -> SkillResult:
     ask = RecipeAsk(str(args["kind"]), str(args.get("query") or ""), str(args.get("by") or "name"))
     cursors = getattr(ctx.assistant, "recipe_cursors", None)
-    reply = None if cursors is None else run_recipe_ask(ask, call, cursors, ctx.assistant.recipe_key)
-    return SkillResult(SkillStatus.OK, value=reply or "I don't have a recipe going. Which dish would you like?")
+    # Moving through a recipe only when the turn before this one was the recipe's; else the chat model has the talk.
+    if cursors is None or (ask.kind != "search" and not cursors.followed(ctx.assistant.recipe_key)):
+        return SkillResult(SkillStatus.REFUSED, reason=_HAND_BACK)
+    reply = run_recipe_ask(ask, call, cursors, ctx.assistant.recipe_key)
+    if reply is None:
+        return SkillResult(SkillStatus.REFUSED, reason=_HAND_BACK)
+    return SkillResult(SkillStatus.OK, value=reply)
 
 
 RECIPE_SKILL = Skill(
@@ -419,6 +452,7 @@ RECIPE_SKILL = Skill(
     run=None,
     tool="recipe",
     through=_follow_recipe,
+    hands_back=_handed_back,
     speak=speak_tool_result,
     cap=Cap.WEB_EGRESS,
     choice=SkillChoice(_prepare_recipe, _resolve_recipe),
@@ -436,7 +470,7 @@ _MODES: Mapping[str, str] = {
 
 
 def _prepare_listening(text: str, _offered: Offered) -> ChoiceRequest | None:
-    if not _LISTEN_CUE.search(text):
+    if must_not_act(text) or not _LISTEN_CUE.search(text):
         return None
     return ChoiceRequest(_MODES, f"How does the speaker want this call to listen from now on? Choose 'none' if they "
                          f"ask a question or mean something else. {_DATA}")
@@ -444,7 +478,7 @@ def _prepare_listening(text: str, _offered: Offered) -> ChoiceRequest | None:
 
 def _listen(args: Mapping[str, Any], ctx: ToolContext, call: Call) -> SkillResult:
     if getattr(ctx.assistant, "listening", None) is None and getattr(ctx.assistant, "fixed_listening", False):
-        return SkillResult(SkillStatus.OK, value="I can't change that by voice here. How this device listens is set on the device itself.")
+        return SkillResult(SkillStatus.REFUSED, reason=_HAND_BACK)  # a room speaker: the chat model answers, as before
     out = call({"mode": args["mode"]})
     if went_wrong(out):
         status = SkillStatus.REFUSED if str(out).startswith("refused") else SkillStatus.FAILED
@@ -459,11 +493,12 @@ LISTENING_SKILL = Skill(
     name="listening_choice",
     title="How I Listen",
     description="Change whether this voice call answers everything or only speech that starts with the wake word.",
-    examples=("only answer when I say your name", "stop needing the wake word"),
+    examples=("only answer when I say your name", "listen continuously"),
     read_args=_no_args,
     run=None,
     tool="set_listening_mode",
     through=_listen,
+    hands_back=_handed_back,
     changes=True,
     speak=speak_tool_result,
     cap=Cap.DEVICE_CONTROL,
@@ -474,7 +509,7 @@ LISTENING_SKILL = Skill(
 
 # ------------------------------------------------------------------------------------------- learning mode
 
-_LEARN_CUE = re.compile(r"\b(?:learn\w*|socratic\w*|lesson|teach\w*|quiz\w*|think|hints?)\b", re.I)
+_LEARN_CUE = re.compile(r"\b(?:learn\w*|socratic\w*|lesson|teach\w*|quiz\w*|hints?|think (?:first|for myself))\b", re.I)
 _LEARN: Mapping[str, str] = {
     "start": "Start learning mode now, with no particular topic named",
     "stop": "Leave learning mode and answer normally",
@@ -482,7 +517,7 @@ _LEARN: Mapping[str, str] = {
 
 
 def _prepare_learning(text: str, _offered: Offered) -> ChoiceRequest | None:
-    if not _LEARN_CUE.search(text):
+    if must_not_act(text) or not _LEARN_CUE.search(text):
         return None
     return ChoiceRequest(_LEARN, f"Does the speaker want learning mode started or stopped? Choose 'none' if they name "
                          f"a topic, ask a question, or mean something else. {_DATA}")
@@ -496,9 +531,6 @@ def _learn(args: Mapping[str, Any], ctx: ToolContext) -> SkillResult:
         return SkillResult(SkillStatus.OK, value="Socratic dialogue is off.")
     if session is None:
         return SkillResult(SkillStatus.OK, value="A recognized account is needed to keep learning mode on across turns.")
-    game = getattr(ctx.assistant, "questions", None)
-    if game is not None:
-        game.leave_paused()
     session.turn(on=True)
     return SkillResult(SkillStatus.OK, value="Socratic dialogue is on. What would you like to explore?")
 
@@ -532,7 +564,7 @@ _BEGIN: Mapping[str, tuple[str, str]] = {
 
 
 def _prepare_game(text: str, _offered: Offered) -> ChoiceRequest | None:
-    if not _PLAY_CUE.search(text):
+    if must_not_act(text) or not _PLAY_CUE.search(text):
         return None
     return ChoiceRequest({k: v[1] for k, v in _BEGIN.items()},
                          f"Is the speaker asking to start the game now, and how? Choose 'none' for a question about it "
