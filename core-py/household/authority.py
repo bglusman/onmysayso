@@ -87,6 +87,7 @@ def access_for_turn(*, ceiling: str, user: str | None, guest_hint: bool) -> Turn
             turn_source=None,
             voice_recognized=False,
             place="home",
+            others_listening=False,
         ),
     )
     return to_turn_access(unwrap_decision(result))

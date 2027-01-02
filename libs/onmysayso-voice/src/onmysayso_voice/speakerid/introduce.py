@@ -1035,6 +1035,12 @@ class Introductions:
                     if _WHO_AM_I.fullmatch(p_text):
                         scope = "both" if len(pair) == 2 else "all"
                         return f"Got it, {word.title()}. Since your voices sound alike, I'm only using what you {scope} may do."
+                    # Who hears the answer is a matter of now, not of when it was asked.
+                    p_kw = {k: v for k, v in p_kw.items() if k not in ("others_listening", "company")}
+                    if kwargs.get("others_listening"):
+                        p_kw["others_listening"] = True
+                    if kwargs.get("company"):
+                        p_kw["company"] = kwargs["company"]
                     inner = (await self._brain.reply(p_text, p_hist, p_access, **p_kw)).strip()
                     if not inner:
                         return f"Got it, {word.title()}. I couldn't do that with the rights you share."
