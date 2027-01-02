@@ -3,7 +3,8 @@
 A skill may declare a ``Form`` describing its fields, limits, defaults, and follow-up questions.
 ``fill_form`` advances through the fixed order:
 1. code (deterministic parsing + validation against declared types, limits, and live lists)
-2. decision model (all open choice fields packed as separate questions in one request)
+2. decision model (all open choice fields, and all fields whose candidate values code read out of the sentence,
+   packed as separate questions in one request; it picks among offered ids and can never supply a value)
 3. small model (protocol interface only; not wired by default)
 4. ask the person (stores an open form for 60s per device and person, accepting changes)
 5. chat model (only when the form explicitly declares ``allow_chat_model=True``)
@@ -20,7 +21,7 @@ import re
 import threading
 import time
 from collections import OrderedDict
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any, Protocol
 
@@ -103,6 +104,7 @@ class FieldType(enum.Enum):
     COLOUR = "colour"
     BOOL = "bool"
     NAME = "name"
+    TIME = "time"  # a clock time in the person's own words: AM or PM is never assumed
 
 
 @dataclass(frozen=True)
@@ -142,6 +144,18 @@ class FormContext:
 
 
 @dataclass(frozen=True)
+class Candidate:
+    """A value code read out of the sentence. ``said``: the words it was read from; ``label``: shown to the decision model."""
+
+    value: Any
+    said: str
+    label: str = ""
+
+
+CandidateFn = Callable[[str, FormContext], Sequence[Candidate]]
+
+
+@dataclass(frozen=True)
 class Field:
     """One declared field of a ``Form``."""
 
@@ -154,6 +168,7 @@ class Field:
     description: str = ""
     multiple: bool = False
     options: Callable[[FormContext], Mapping[str, str]] | None = None
+    candidates: CandidateFn | None = None  # the decision model picks one of these, or none
 
     def __post_init__(self) -> None:
         if not isinstance(self.name, str) or not _FIELD_NAME_RE.fullmatch(self.name):
@@ -168,6 +183,8 @@ class Field:
             raise ValueError(f"field {self.name!r}: multiple is only valid for FieldType.CHOICE")
         if self.options is not None and not callable(self.options):
             raise ValueError(f"field {self.name!r}: options must be callable")
+        if self.candidates is not None and (not callable(self.candidates) or self.type is FieldType.CHOICE):
+            raise ValueError(f"field {self.name!r}: candidates must be callable, and not for a choice")
         if self.limits is not None and not isinstance(self.limits, FieldLimits):
             raise ValueError(f"field {self.name!r}: limits must be a FieldLimits")
         if self.default is not None and not validate_field_value(self, self.default):
@@ -438,6 +455,7 @@ class Form:
     claims_compound: Callable[[str], bool] | None = None
     stop_closes: bool = False  # a bare "stop" is about this form's question as well: nothing said later is an answer to it
     clear_on_other_turn: bool = False  # expire at the start of any turn that is not its answer, including early returns
+    picked_only: bool = False  # runs only once the decision model picked the skill (or for its open question), never unasked
 
     def __post_init__(self) -> None:
         if not isinstance(self.name, str) or not _FIELD_NAME_RE.fullmatch(self.name):
@@ -561,6 +579,63 @@ def parse_name_text(text: str, limits: FieldLimits | None = None) -> str | None:
     return cleaned
 
 
+_DURATION_NUM = (
+    r"(?:(?:twenty|thirty|forty|fifty|sixty|seventy|eighty|ninety)[\s-]+(?:one|two|three|four|five|six|seven|eight|nine)"
+    r"|\d+(?:\.\d+)?|(?:a\s+)?couple(?:\s+of)?|" + "|".join(sorted((w for w in _WORD_NUMS if w != "couple"), key=len, reverse=True)) + r")"
+)
+_DURATION_ONE = (
+    r"(?:(?:an|a|one)\s+hour\s+and\s+a\s+half|(?:half\s+an|a\s+half|half\s+a|half)\s+hour|(?:half\s+a|a\s+half)\s+minute"
+    rf"|{_DURATION_NUM}[\s-]+(?:seconds?|secs?|minutes?|mins?|hours?|hrs?))(?![a-z])"
+)
+_DURATION_SPAN_RE = re.compile(rf"(?<![\w.]){_DURATION_ONE}(?:(?:\s*,\s*and\s+|\s*,\s*|\s+and\s+|\s+){_DURATION_ONE})*", re.IGNORECASE)
+_HOUR_WORD = r"(?:1[0-2]|0?[1-9]|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve)"
+_DAY_HALF = r"(?:a\.?m\.?|p\.?m\.?|o'?clock)"
+_TIME_SPAN_RE = re.compile(
+    rf"(?<![\w:.])(?:(?:[01]?\d|2[0-3]):[0-5]\d(?:\s*{_DAY_HALF})?|{_HOUR_WORD}\s*{_DAY_HALF}|noon|midday|midnight)(?![a-z0-9:])",
+    re.IGNORECASE,
+)
+_NUMBER_SPAN_RE = re.compile(
+    r"(?<![\w.:-])(?:(?:twenty|thirty|forty|fifty|sixty|seventy|eighty|ninety)[\s-]+(?:one|two|three|four|five|six|seven|eight|nine)"
+    r"|-?\d+(?:\.\d+)?|" + "|".join(sorted((w for w in _WORD_NUMS if w not in ("a", "an", "couple")), key=len, reverse=True))
+    + r")(?![\w:]|\.\d)",
+    re.IGNORECASE,
+)
+
+
+def number_candidates(text: str, _ctx: FormContext | None = None) -> list[Candidate]:
+    """Every number said, as digits or as a word."""
+    found = [(m.group(0), parse_number_text(m.group(0))) for m in _NUMBER_SPAN_RE.finditer(text)]
+    return [Candidate(value, said, said) for said, value in found if value is not None]
+
+
+def duration_candidates(text: str, _ctx: FormContext | None = None) -> list[Candidate]:
+    """Every length of time said, in seconds. Parts said together ("an hour and 5 minutes") are one."""
+    found = [(m.group(0), parse_duration_text(m.group(0))) for m in _DURATION_SPAN_RE.finditer(text)]
+    return [Candidate(seconds, said, said) for said, seconds in found if seconds is not None]
+
+
+def time_candidates(text: str, _ctx: FormContext | None = None) -> list[Candidate]:
+    """Every clock time said, kept in the words said."""
+    return [Candidate(m.group(0), m.group(0), m.group(0)) for m in _TIME_SPAN_RE.finditer(text)]
+
+
+def name_candidates(text: str, known: Sequence[str]) -> list[Candidate]:
+    """The ``known`` names said as whole words. Near matches are not names."""
+    return [Candidate(name, name, name) for name in known if name.strip() and _says(text, name)]
+
+
+def _says(text: str, words: str) -> bool:
+    return re.search(rf"(?<!\w){re.escape(words)}(?!\w)", text, re.IGNORECASE) is not None
+
+
+def unaccounted(text: str, used: Sequence[str], vocabulary: frozenset[str]) -> list[str]:
+    """The words of ``text`` that are neither in a ``used`` span nor in ``vocabulary``. A skill acts only when none are left."""
+    rest = text.replace("\u2019", "'")
+    for said in sorted(used, key=len, reverse=True):
+        rest = re.sub(rf"(?<!\w){re.escape(said)}(?!\w)", " ", rest, count=1, flags=re.IGNORECASE)
+    return [w for w in re.findall(r"[^\W_]+(?:'[^\W_]+)*", rest.lower()) if w not in vocabulary]
+
+
 def validate_field_value(spec: Field, value: Any, *, live_options: Mapping[str, str] | None = None) -> bool:
     """Return True if ``value`` satisfies ``spec``'s type, limits, and live options (when provided)."""
     limits = spec.limits
@@ -587,6 +662,8 @@ def validate_field_value(spec: Field, value: Any, *, live_options: Mapping[str, 
             return True
         case FieldType.COLOUR:
             return isinstance(value, str) and value in NAMED_COLOURS.values()
+        case FieldType.TIME:
+            return isinstance(value, str) and bool(value.strip())
         case FieldType.NAME:
             if not isinstance(value, str) or not value.strip():
                 return False
@@ -701,7 +778,15 @@ def fill_form(
         if isinstance(parsed, Mapping):
             _merge(parsed)
 
-    if not _missing_required():
+    offered: dict[str, dict[str, Candidate]] = {}
+    for spec in form.fields:
+        if decision_client is not None and spec.candidates is not None and not _is_filled(spec, values):
+            # Only what the sentence says, whatever the extractor returned.
+            real = [c for c in spec.candidates(text, ctx) if c.said and _says(text, c.said) and validate_field_value(spec, c.value)]
+            if real:
+                offered[spec.name] = {f"c{i}": c for i, c in enumerate(real)}
+
+    if not _missing_required() and not offered:
         if store is not None:
             store.clear(ctx.key)
         return Ready(args=_finalize_args(form, values))
@@ -724,7 +809,7 @@ def fill_form(
             ):
                 open_choice_fields.append(spec)
                 seen_names.add(spec.name)
-    if decision_client is not None and open_choice_fields:
+    if decision_client is not None and (open_choice_fields or offered):
         questions: dict[str, ChoiceQuestion] = {}
         for spec in open_choice_fields:
             opts = live_options[spec.name]
@@ -734,6 +819,11 @@ def fill_form(
                 else (spec.description or spec.question)
             )
             questions[spec.name] = ChoiceQuestion(instructions=instructions, options=opts)
+        for name, by_id in offered.items():
+            spec = next(s for s in form.fields if s.name == name)
+            questions[name] = ChoiceQuestion(
+                instructions=spec.description or spec.question, options={i: c.label or c.said for i, c in by_id.items()},
+            )
         answers = decision_client.choose_many(
             questions,
             {"utterance": text[:500], "form": form.name, "filled": dict(values)},
@@ -744,6 +834,10 @@ def fill_form(
                 picked = answers.get(spec.name)
                 if isinstance(picked, str) and picked in live_options[spec.name]:
                     updates[spec.name] = [picked] if spec.multiple else picked
+            for name, by_id in offered.items():
+                picked = answers.get(name)
+                if isinstance(picked, str) and picked in by_id:
+                    updates[name] = by_id[picked].value
             _merge(updates)
 
     if not _missing_required():
