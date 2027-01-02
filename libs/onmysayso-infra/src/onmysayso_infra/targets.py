@@ -194,9 +194,10 @@ _SH_CHMOD = '[ -L "$1" ] && exit 3; [ -e "$1" ] || exit 4; chmod -- "$2" "$1"'
 _SH_SHA = '[ -L "$1" ] && exit 3; [ -e "$1" ] || exit 4; [ -f "$1" ] || exit 3; sha256sum -- "$1" | cut -d" " -f1'
 _SH_COPY = '[ -L "$1" ] && exit 3; [ -L "$2" ] && exit 3; [ -f "$1" ] || exit 4; umask 077; t=$(mktemp "$2.tmp.XXXXXX") || exit 1; cp -- "$1" "$t" && chmod "$3" "$t" && mv -f -- "$t" "$2" || { rm -f -- "$t"; exit 1; }'
 _SH_RM = '[ -d "$1" ] && [ ! -L "$1" ] && exit 3; rm -f -- "$1"'
-_SH_PRUNE = ('[ -L "$1" ] && exit 3; [ -d "$1" ] || exit 0; '
-             'find "$1" \\( -path "*/target/*" -o -path "*/__pycache__/*" -o -name "*.so" -o -name "*.pyc" \\) '
-             '\\( -type f -o -type l \\) -delete && find "$1" -depth -type d -empty -delete')
+_SH_PRUNE = ('[ -L "$1" ] && exit 3; [ -d "$1" ] || exit 0; '   # paths from the pruned directory: what is above it does not count
+             'cd -- "$(dirname -- "$1")" && d="./$(basename -- "$1")" && '
+             'find "$d" \\( -path "*/target/*" -o -path "*/__pycache__/*" -o -name "*.so" -o -name "*.pyc" \\) '
+             '\\( -type f -o -type l \\) -delete && find "$d" -depth -type d -empty -delete')
 _SH_NAMES = 'sed -n "s/^\\([A-Z_][A-Z0-9_]*\\)=.*/\\1/p" "$1"'
 _SH_SECRET = ('umask 077; f="$1"; m="$2"; shift 2; touch "$f" && chmod "$m" "$f" || exit 1; '
               'if [ -s "$f" ] && [ -n "$(tail -c1 "$f")" ]; then echo >> "$f"; fi; '

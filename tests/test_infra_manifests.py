@@ -517,6 +517,20 @@ def test_a_host_without_rust_is_not_given_a_compiler_nobody_pinned():
     assert settings["onmysayso-policy"] == {"MATURIN_NO_INSTALL_RUST": "1"}
 
 
+@pytest.mark.parametrize("component", ["core", "household-admin", "nightly-replay"])
+def test_an_environment_with_an_interpreter_from_elsewhere_is_made_anew(tmp_path, component):
+    import subprocess
+    import sys
+
+    steps, _, venv = _venv_host(tmp_path, component, "exit 0")
+    (venv / "bin" / "python").unlink()
+    (venv / "bin" / "python").symlink_to(sys.executable)
+    argvs = steps["venv"].params["argv"]
+    for argv in argvs[:next(n for n, argv in enumerate(argvs) if "sync" in argv) + 1]:
+        assert subprocess.run(argv, capture_output=True).returncode == 0
+    assert not (venv / "old-environment").exists()
+
+
 def test_the_readme_prepares_a_fresh_debian_for_compiling_the_rules():
     readme = (ROOT / "README.md").read_text()
     commands = readme.split("## Before anything else")[1].split("```")[1]

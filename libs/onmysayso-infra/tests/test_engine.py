@@ -1009,8 +1009,9 @@ def _tar(*names: str) -> bytes:
     return out.getvalue()
 
 
+@pytest.mark.parametrize("dest", ["/opt/app", "/opt/target/__pycache__/app"])
 @pytest.mark.parametrize("target", ["local", "ssh"])
-def test_a_tree_step_takes_out_what_the_new_commit_dropped_and_nothing_else(tmp_path, target):
+def test_a_tree_step_takes_out_what_the_new_commit_dropped_and_nothing_else(tmp_path, target, dest):
     """Going back to a commit without a library must not leave its directory behind, build outputs included; a file the
     installer did not put there stays."""
     import subprocess
@@ -1021,13 +1022,13 @@ def test_a_tree_step_takes_out_what_the_new_commit_dropped_and_nothing_else(tmp_
                          "libs/other/notes.py"),
                new: _tar("keep.py")}
     local = targets.LocalTarget(tmp_path)
-    app = tmp_path / "opt" / "app"
+    app = tmp_path / dest.lstrip("/")   # a `target` above the tree does not make its files build outputs
     engine.set_source_provider(sources.__getitem__)
     try:
-        engine.tree_apply(local, {"dest": "/opt/app", "commit": old})
+        engine.tree_apply(local, {"dest": dest, "commit": old})
         leftovers = ["libs/rules/target/release/x", "libs/rules/src/rules/_native.abi3.so",
                      "libs/rules/src/rules/__pycache__/i.pyc"]
-        mine = ["settings.toml", "libs/other/my-data.db"]
+        mine = ["settings.toml", "libs/other/my-data.db", "libs/rules/notes.txt"]
         for name in [*leftovers, *mine]:
             (app / name).parent.mkdir(parents=True, exist_ok=True)
             (app / name).write_text("y")
@@ -1039,9 +1040,9 @@ def test_a_tree_step_takes_out_what_the_new_commit_dropped_and_nothing_else(tmp_
             remote = targets.SshTarget.__new__(targets.SshTarget)
             remote._sh = sh   # type: ignore[method-assign]
             local.remove_file, local.prune_tree = remote.remove_file, remote.prune_tree   # type: ignore[method-assign]
-        engine.tree_apply(local, {"dest": "/opt/app", "commit": new})
+        engine.tree_apply(local, {"dest": dest, "commit": new})
     finally:
         engine.set_source_provider(None)
     assert (app / "keep.py").exists() and not (app / "gone.py").exists()
-    assert not (app / "libs" / "rules").exists()
+    assert sorted(p.name for p in (app / "libs" / "rules").rglob("*")) == ["notes.txt"]
     assert all((app / name).read_text() == "y" for name in mine)
