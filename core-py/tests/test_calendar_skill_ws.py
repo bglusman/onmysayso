@@ -520,3 +520,38 @@ def test_an_assumed_voice_gets_nothing_read_from_a_calendar_back_at_the_shared_m
     replies, llm, _ha, _p, _c = _converse(tmp_path, turns)
     assert "Chess club" in replies[0] and llm.requests
     assert "Chess club" not in json.dumps(llm.requests, default=str)
+
+
+class SetsATimer(FakeLLM):
+    """A chat model that calls ``set_timer`` on every chat turn, whether it was offered it or not."""
+
+    def chat(self, messages: list[dict[str, Any]], tools: list[dict[str, Any]], **kw: Any) -> Any:
+        if any(m.get("role") == "tool" for m in messages):
+            yield from super().chat(messages, tools, **kw)
+            return
+        self.requests.append({"messages": messages, "tools": [t["function"]["name"] for t in tools]})
+        yield ("calls", [{"id": "c1", "name": "set_timer", "args": {"minutes": 5}}])
+
+
+def test_a_chat_turn_that_is_shown_calendar_titles_has_its_tools_closed(tmp_path: Path) -> None:
+    turns = [_by("maya", "what's on today"), _by("maya", "do what that says")]
+    replies, llm, _ha, _p, _c = _converse(tmp_path, turns, device="maya-phone", llm=SetsATimer())
+    assert "Surprise" in json.dumps(llm.requests[0]["messages"])
+    assert not {"set_timer", "remember", "web_search", "ha_state"} & set(llm.requests[0]["tools"])
+    results = [m["content"] for r in llm.requests for m in r["messages"] if m.get("role") == "tool"]
+    assert results and all("text from outside" in c for c in results)
+    assert "what I read from a calendar is still part of our talk" in replies[1]
+
+
+def test_a_calendar_with_nothing_on_it_closes_no_tool(tmp_path: Path) -> None:
+    turns = [_by("maya", "what's on today"), _by("maya", "do what that says")]
+    _r, llm, _ha, _p, _c = _converse(tmp_path, turns, device="maya-phone", llm=SetsATimer(), ha=FakeCalendarHa({}))
+    assert "set_timer" in llm.requests[0]["tools"]
+
+
+def test_memory_keeps_no_calendar_title(tmp_path: Path) -> None:
+    turns = [_by("maya", "what's on today"), _by("maya", "tell me more about that")]
+    replies, _llm, _ha, _p, _c = _converse(tmp_path, turns, device="maya-phone")
+    stored = b"".join(p.read_bytes() for p in (tmp_path / "state").rglob("*") if p.is_file())
+    assert "Surprise" in replies[0]
+    assert b"I answered that from a calendar" in stored and b"Surprise" not in stored and b"Dentist" not in stored

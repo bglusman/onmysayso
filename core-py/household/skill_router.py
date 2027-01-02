@@ -711,6 +711,8 @@ def _dispatch_chosen(
             turn_log.must_hear = True
         if result.private:
             _mark_private_reply(turn_log, ctx)
+        if result.outside:
+            turn_log.outside_reply = result.outside
         if cancel.is_set() or not still_valid():
             if chosen.tool is not None and isinstance(result.value, (Outcome, Looked)):
                 turn_log.facts.add(target_name, call_args, result.value)

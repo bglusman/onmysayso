@@ -345,7 +345,7 @@ def read_calendars(args: Mapping[str, Any], ctx: Any) -> SkillResult:
         text += " I couldn't read every calendar, so there may be more."
     if withheld:
         text += f" {withheld}"
-    return SkillResult(SkillStatus.OK, value=text, private=True)
+    return SkillResult(SkillStatus.OK, value=text, private=True, outside="a calendar" if events else "")
 
 
 def speak_calendar_result(result: SkillResult) -> str:

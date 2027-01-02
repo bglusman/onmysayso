@@ -286,6 +286,9 @@ class SkillResult:
     value: Any = None
     reason: str = ""
     private: bool = False
+    # Whose words ``value`` repeats, when strangers can write them ("a calendar": anybody may send an invitation). A later prompt
+    # that repeats this reply has its tools closed, as after text from the web, and the memory does not keep the words.
+    outside: str = ""
 
 
 @dataclass(frozen=True)

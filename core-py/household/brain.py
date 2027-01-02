@@ -439,6 +439,7 @@ class _TurnLog:
     notes: list[str] = field(default_factory=list)
     tool_results: list[tuple[str, dict[str, Any], str]] = field(default_factory=list)
     outside: TurnOutside = field(default_factory=TurnOutside)  # what this turn has read from the web or from memory
+    outside_reply: str = ""  # whose words a skill's reply repeats, when strangers can write them
     socratic_action: str | None = None
     socratic_named: bool = False  # "stop learning mode", not a plain "stop"
     asked_first: bool = False
@@ -1627,6 +1628,9 @@ class HouseholdAgent(Agent):
              + (("\n\n" + ONE_LANGUAGE.format(language=language)) if (language := getattr(self.assistant, "language", None)) else "")},
             {"role": "user", "content": command},
         ]
+        for event in self.memory.recent(viewer):  # the prompt repeats it, so this turn holds what somebody else may have written
+            if source := event.meta.get("outside"):
+                turn_log.outside.sources.add(source)
         turn_log.route.setdefault("tools", [])
         turn_log.tool_results = []
         if private_warning:
@@ -3959,7 +3963,8 @@ class HouseholdBrain:
                         user_text=text, reply_text=kept(said, note), said_by=agent_user,
                         visibility=turn_visibility(), no_store=no_store, guest=guest, devices=turn_log.devices,
                         storable=mem_keep.may_log, refused=decide_keep(zone_can_store=zone_can_store).zone_refuses,
-                        private_turn=decision.private_turn, core_private_reply=turn_log.core_private_reply))
+                        private_turn=decision.private_turn, core_private_reply=turn_log.core_private_reply,
+                        outside_from=turn_log.outside_reply))
             elif (outcome == "cancelled" and still_valid() and not chunks and not acting and turn_source != "followup"
                   and rec is not None and rec.gateway and (listening_mode is not None or reply_max_words is not None)  # a voice call
                   and forgetting.asked is None and not forgetting.gone):
@@ -4059,6 +4064,7 @@ class HouseholdBrain:
             refused=decide_keep(zone_can_store=zone_can_store).zone_refuses,
             private_turn=decision.private_turn,
             core_private_reply=turn_log.core_private_reply,
+            outside_from=turn_log.outside_reply,
             seen_by=turn_log.seen_by,
             at=time.monotonic(),
             private_since=(turn_log.private_since or time.monotonic()) if turn_log.private_context else None,
@@ -4093,7 +4099,8 @@ class HouseholdBrain:
                 session_id=state.session_id,
                 said_by=said_by,
                 kind="assistant",
-                text=kept(reply_text),
+                # The connection's own window may repeat what strangers wrote, and closes tools when it does. The memory may not.
+                text=TurnOutside(sources={turn_log.outside_reply}).kept(reply_text) if turn_log.outside_reply else kept(reply_text),
                 turn_id=turn_id,
                 visibility=vis,
                 meta=dict(near),

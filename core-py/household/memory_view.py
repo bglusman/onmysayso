@@ -52,10 +52,13 @@ class HistoryTurn:
     seen_by: EndpointKey | None = None  # the LLM endpoint that was already sent user_text and reply_text
     private_since: float | None = None  # when the private matter it belongs to was last named; turns beside it take that time over
     mark_tainted: bool = False  # True when private content beyond a person's own normal turns touched this turn
+    outside_from: str = ""  # whose words the reply repeats, when strangers can write them
 
 
 def _event(t: HistoryTurn, session_id: str, kind: str, text: str) -> Event:
-    return Event(session_id=session_id, said_by=t.said_by, kind=kind, text=text, visibility=t.visibility, no_store=t.no_store, guest=t.guest)
+    meta = {"outside": t.outside_from} if t.outside_from and kind == "assistant" else {}
+    return Event(session_id=session_id, said_by=t.said_by, kind=kind, text=text, visibility=t.visibility, no_store=t.no_store, guest=t.guest,
+                 meta=meta)
 
 
 class ConnectionHistory:

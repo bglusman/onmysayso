@@ -25,7 +25,7 @@ from onmysayso_tools.home import FORECAST_TOOL, HOME_CONTROL_TOOLS, HOME_TOOL, N
 from onmysayso_tools.media import MEDIA_TOOL, BookOffer, MediaTool
 from onmysayso_tools.media import changes as media_changes
 from onmysayso_tools.outcome import Changed, Closed, Failed, Looked, LookupFailed, Malformed, Outcome, went_wrong
-from onmysayso_tools.outside import CLOSED, NOT_AN_ADDRESS, TurnOutside, mark_printed, plain
+from onmysayso_tools.outside import NOT_AN_ADDRESS, TurnOutside, mark_printed, plain
 from onmysayso_tools.recipes import RECIPE_TOOL, RecipeTool, run_in_turn
 from onmysayso_tools.tools import BY_NAME, RESULT_MAX_CHARS, Tool, ToolContext, dispatch, offered
 from onmysayso_voice.speakerid.access import HIGH_HARM, Cap, TurnAccess
@@ -307,7 +307,7 @@ def _outside_refusal(name: str, args: dict[str, Any], outside: TurnOutside, skil
         outside.refuses(name, args, leaves_house=False) if name not in _ONLY_TELLS else None)
     if refusal is None or not may_change(name, args, skills=skills):
         return refusal
-    return Closed(refusal, CLOSED)
+    return Closed(refusal, outside.closed_line())
 
 
 def _note_source(skill: Skill, outside: TurnOutside) -> None:
