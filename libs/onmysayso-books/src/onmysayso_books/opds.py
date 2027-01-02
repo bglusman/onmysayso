@@ -16,7 +16,15 @@ from dataclasses import replace
 from pathlib import Path
 
 from onmysayso_books.booklore import match_books, parse_book_query
-from onmysayso_books.place import PlaceAuthError, PlaceError, PlaceResponseError, Transport, _default_transport, validate_server_url
+from onmysayso_books.place import (
+    PlaceAuthError,
+    PlaceError,
+    PlaceResponseError,
+    PlaceUnreachableError,
+    Transport,
+    _default_transport,
+    validate_server_url,
+)
 from onmysayso_books.shelf import EbookShelf
 from onmysayso_books.sources import MAX_CACHED_BOOKS, OwnPlaces, ShelfBook, UnreadableBook, keep_last
 from onmysayso_books.speak import write_private_bytes
@@ -28,6 +36,7 @@ MAX_ENTRIES = 5000
 MAX_KNOWN = 200
 FEED_TIMEOUT = 10.0
 BOOK_TIMEOUT = 30.0
+WALK_TIMEOUT = 30.0  # for all the pages one question reads
 
 _ATOM = "{http://www.w3.org/2005/Atom}"
 _ACQUIRE = "http://opds-spec.org/acquisition"
@@ -67,9 +76,12 @@ class OpdsSource(OwnPlaces):
 
     def _ours(self, base: str, href: str) -> str | None:
         """``href`` of a feed at ``base`` as a full address, None when it leads anywhere but the catalog's own server."""
-        url = urllib.parse.urljoin(base, href.strip())
-        a, b = urllib.parse.urlsplit(url), urllib.parse.urlsplit(self.url)
-        if (a.scheme, a.hostname, a.port) != (b.scheme, b.hostname, b.port) or a.username is not None:
+        try:
+            url = urllib.parse.urljoin(base, href.strip())
+            a, b = urllib.parse.urlsplit(url), urllib.parse.urlsplit(self.url)
+            if (a.scheme, a.hostname, a.port) != (b.scheme, b.hostname, b.port) or a.username is not None:
+                return None
+        except ValueError:  # a port or bracket that is none
             return None
         return url if url.isascii() and not any(c.isspace() or ord(c) < 32 for c in url) else None
 
@@ -86,8 +98,13 @@ class OpdsSource(OwnPlaces):
             raise PlaceResponseError("the OPDS catalog's answer is too large")
         return response.body
 
-    def _feed(self, url: str) -> ET.Element:
-        body = self._get(url, MAX_FEED_BYTES, FEED_TIMEOUT)
+    def _feed(self, url: str, deadline: float | None = None) -> ET.Element:
+        timeout = FEED_TIMEOUT if deadline is None else min(FEED_TIMEOUT, deadline - time.monotonic())
+        if timeout <= 0:  # part of a catalog must not pass for all of it
+            raise PlaceUnreachableError("the OPDS catalog took too long")
+        body = self._get(url, MAX_FEED_BYTES, timeout)
+        if b"\x00" in body:  # UTF-16 would pass the document type check below unseen
+            raise PlaceResponseError("the OPDS catalog's answer is not a feed")
         try:
             text = body.decode("utf-8-sig")
             if "<!DOCTYPE" in text or "<!ENTITY" in text:
@@ -111,7 +128,7 @@ class OpdsSource(OwnPlaces):
             authors = ", ".join(" ".join((a.findtext(f"{_ATOM}name") or "").split()) for a in entry.findall(f"{_ATOM}author"))
             yield "opds-" + hashlib.sha256(identity.encode()).hexdigest()[:12], (url, title, authors[:300], kind)
 
-    def _search_template(self, root: ET.Element) -> str | None:
+    def _search_template(self, root: ET.Element, deadline: float) -> str | None:
         for link in root.findall(f"{_ATOM}link"):
             if link.get("rel") != "search":
                 continue
@@ -119,17 +136,17 @@ class OpdsSource(OwnPlaces):
             if "{searchTerms}" in href:
                 return href
             if "opensearchdescription" in link.get("type", "") and (url := self._ours(self.url, href)):
-                for element in self._feed(url).iter():
+                for element in self._feed(url, deadline).iter():
                     template = element.get("template", "")
                     if element.tag.endswith("Url") and "atom" in element.get("type", "") and "{searchTerms}" in template:
                         return urllib.parse.urljoin(url, template)
         return None
 
-    def _pages(self, start: str, *, into_sections: bool) -> Iterator[tuple[ET.Element, str]]:
+    def _pages(self, start: str, deadline: float, *, into_sections: bool) -> Iterator[tuple[ET.Element, str]]:
         todo, seen = [start], {start}
         while todo and len(seen) <= MAX_PAGES:
             url = todo.pop(0)
-            feed = self._feed(url)
+            feed = self._feed(url, deadline)
             yield feed, url
             links = list(feed.findall(f"{_ATOM}link"))
             if into_sections:
@@ -143,15 +160,15 @@ class OpdsSource(OwnPlaces):
 
     # -- the source ----------------------------------------------------
 
-    def _collect(self, start: str, *, into_sections: bool) -> dict[str, tuple[str, ...]]:
+    def _collect(self, start: str, deadline: float, *, into_sections: bool) -> dict[str, tuple[str, ...]]:
         found: dict[str, tuple[str, ...]] = {}
-        for feed, base in self._pages(start, into_sections=into_sections):
+        for feed, base in self._pages(start, deadline, into_sections=into_sections):
             found.update(self._books_in(feed, base))
             if len(found) >= MAX_ENTRIES:
                 break
         return found
 
-    def _whole_catalog(self, root: ET.Element) -> dict[str, tuple[str, ...]]:
+    def _whole_catalog(self, root: ET.Element, deadline: float) -> dict[str, tuple[str, ...]]:
         """For a catalog without search. The section that holds every book is walked alone when there is one; the walk is
         kept for some minutes."""
         if self._listing is not None and time.monotonic() - self._listing[0] < LISTING_KEPT_S:
@@ -159,16 +176,17 @@ class OpdsSource(OwnPlaces):
         every = next((url for entry in root.findall(f"{_ATOM}entry") for link in entry.findall(f"{_ATOM}link")
                       if (url := self._ours(self.url, link.get("href", "")))
                       and urllib.parse.urlsplit(url).path.rstrip("/").endswith("/catalog")), None)
-        found = self._collect(every or self.url, into_sections=every is None)
+        found = self._collect(every or self.url, deadline, into_sections=every is None)
         self._listing = time.monotonic(), found
         return found
 
     def candidates(self, query: str) -> list[ShelfBook]:
-        root = self._feed(self.url)
-        template = self._search_template(root)
+        deadline = time.monotonic() + WALK_TIMEOUT
+        root = self._feed(self.url, deadline)
+        template = self._search_template(root, deadline)
         found: dict[str, tuple[str, ...]] = {}
         if template is None:
-            found = self._whole_catalog(root)
+            found = self._whole_catalog(root, deadline)
         else:
             title, author = parse_book_query(query)
             template = re.sub(r"\{[^{}]*\?\}", "", template)  # the parameters that may be left out
@@ -176,7 +194,7 @@ class OpdsSource(OwnPlaces):
                 url = self._ours(self.url, template.replace("{searchTerms}", urllib.parse.quote(terms, safe="")))
                 if url is None:
                     break
-                found.update(self._collect(url, into_sections=False))
+                found.update(self._collect(url, deadline, into_sections=False))
                 if match_books([ShelfBook(i, e[1], e[2]) for i, e in found.items()], query):  # type: ignore[misc,arg-type]
                     break
         self._seen.update(found)
@@ -220,10 +238,10 @@ class OpdsSource(OwnPlaces):
         suffix = entry[3] if entry[3] in _FORMATS.values() else ".epub"
         path = self.cache / f"{book_id}{suffix}"
         # A copy from the last hour is used again: a changed file on the server is picked up after that.
-        if not (path.is_file() and time.time() - path.stat().st_mtime < 3600):
+        if not (path.is_file() and (path in self.held or time.time() - path.stat().st_mtime < 3600)):
             data = self._get(url, MAX_BOOK_BYTES, BOOK_TIMEOUT)
             if not (data.startswith(b"PK\x03\x04") if suffix == ".epub" else data[60:68] in (b"BOOKMOBI", b"TEXtREAd")):
                 raise PlaceError(f"the OPDS catalog did not send an {suffix[1:].upper()} file")
             write_private_bytes(path, data)
-        keep_last(self.cache, path, MAX_CACHED_BOOKS)
+        keep_last(self.cache, path, MAX_CACHED_BOOKS, self.held)
         return path

@@ -52,7 +52,7 @@ import itertools
 import json
 import re
 import sys
-from collections.abc import Iterable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import replace
 from pathlib import Path
 from typing import Any
@@ -241,8 +241,11 @@ class _StubMedia:
         room_blocked: set[str] | None = None,
         caller: Any = None,
         may_hear_owner: bool = False,
+        on_owner: Callable[[], None] | None = None,
     ) -> str:
         self.last_flags = (may_play_audiobooks, may_send_out)
+        if self._return_book_offer and on_owner is not None:
+            on_owner()
         return BookOffer("book-list") if self._return_book_offer else "ok-media"
 
 
@@ -1033,6 +1036,7 @@ def test_forget_refusals_and_media_book_offer() -> None:
         out = dispatch_tool("media", {"action": "suggest_audiobooks"}, ctx_book, decision=d)
         assert isinstance(out, BookOffer)
         assert handles["assistant"].offered_books is True
+        assert handles["assistant"].core_private_reply is True  # what the tool told of the owner's books
 
         ctx_timer, timer_handles = _make_stub_ctx(policy)
         d_ctx_priv = _build_privacy_decision(d, "context_private")

@@ -1,6 +1,7 @@
 """The reading place of the owner's KOReader sync login, which goes before every source's own. A book is known to it by a
-hash of the file. The KOReader place is never moved back: not even a book read again from the start changes it until the
-reading passes it."""
+hash of the file. The KOReader place is never moved back: positions in the text are compared (a percentage counted in pages
+says nothing about ours), and one that cannot be placed in the file is left as it is. Not even a book read again from the
+start changes it until the reading passes it."""
 
 from __future__ import annotations
 
@@ -13,7 +14,15 @@ from typing import Any
 
 from onmysayso_books.booklore import DEFAULT_SAVE_INTERVAL_S
 from onmysayso_books.epub import Book
-from onmysayso_books.place import KoreaderSync, PlaceError, PlaceNotFoundError, TextPlace, partial_md5, position_to_xpointer
+from onmysayso_books.place import (
+    KoreaderSync,
+    PlaceError,
+    PlaceNotFoundError,
+    TextPlace,
+    partial_md5,
+    position_to_xpointer,
+    xpointer_to_position,
+)
 from onmysayso_books.sources import Bookmark, Place, place_at, place_of
 from onmysayso_books.speak import write_private_bytes
 
@@ -69,15 +78,22 @@ class KoreaderPlaces:
         self._keep("books", book_id, found)
         return found
 
+    @staticmethod
+    def _theirs(path: Path, book: Book, remote: Any) -> Place | None:
+        """The sentence the other device is at, None when its position cannot be found in this file."""
+        here = xpointer_to_position(path, remote.progress, remote.percentage)
+        return place_of(book, here.chapter_index, here.paragraph, here.char) if here.xpointer else None
+
     def over(self, book_id: str, original: Path, path: Path, book: Book, own: Bookmark, *, restart: bool) -> Bookmark:
-        """``own`` (the source's place) with the KOReader place before it. ``original`` is the file the device has, ``path``
+        """``own`` (the source's place) with the KOReader place before it; for a copy that is not one EPUB, the later of
+        the two, so neither is gone back on. ``original`` is the file the device has, ``path``
         the one read here: when they are not one EPUB, the KOReader place is only read, by percentage, never written
         (a position KOReader can go to cannot be said for it)."""
         if original != path or path.suffix.lower() != ".epub":
             remote = self._seen_at(original)
-            if remote is None or restart:
+            if remote is None or restart or (theirs := place_at(book, remote.percentage * 100.0)) <= own.start:
                 return own
-            return Bookmark(place_at(book, remote.percentage * 100.0), own.save_at, restart=False)
+            return Bookmark(theirs, own.save_at, restart=False)
         digest = partial_md5(path)
         remote = self._seen_at(path)
         again = restart or bool(self._data()["again"].get(digest))
@@ -88,7 +104,7 @@ class KoreaderPlaces:
             try:
                 here = self.sync.get(path)
                 start = place_of(book, here.chapter_index, here.paragraph, here.char)
-            except (PlaceError, OSError) as exc:
+            except (PlaceError, OSError, ValueError) as exc:
                 log.warning("could not use the KOReader place: %s", type(exc).__name__)
         last = [self._clock()]
 
@@ -104,8 +120,12 @@ class KoreaderPlaces:
             xpointer, pct = position_to_xpointer(path, position)
             pct = 1.0 if finished else pct
             now = self._remote(path)  # another device may have read on meanwhile
-            if now is not None and pct <= now.percentage:
-                return True
+            if now is not None:
+                if now.progress == xpointer and now.percentage >= pct:
+                    return own.saved is not False  # it holds exactly this place already
+                theirs = self._theirs(path, book, now)
+                if theirs is None or place < theirs or (place == theirs and not finished):
+                    return False  # not written, so not said to be saved
             self.sync.put_raw(digest, xpointer, pct)
             self._keep("books", book_id, {"pct": pct * 100.0, "at": time.time(), "finished": finished})
             self._keep("again", digest, None)

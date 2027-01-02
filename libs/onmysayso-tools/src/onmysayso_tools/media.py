@@ -996,6 +996,7 @@ class MediaTool:
     _lock: threading.Lock = field(default_factory=threading.Lock)  # never held during a call to Home Assistant
     _speaker_locks: dict[str, threading.RLock] = field(default_factory=dict)  # per-speaker playback/mode serialization
     _quiet_io_lock: threading.Lock = field(default_factory=threading.Lock)  # one quieting or restoring at a time; no turn takes it
+    _this_turn: threading.local = field(default_factory=threading.local)  # ``run``'s ``on_owner``, for the thread it runs on
     clock: Callable[[], datetime] = _now
     monotonic: Callable[[], float] = time.monotonic
     quiet_state_path: Path | None = None
@@ -1111,7 +1112,8 @@ class MediaTool:
             said: str | None = None, about_books: bool = False, may_send_out: bool = False,
             followup_rooms: Iterable[str] = (), last_room: str | None = None,
             on_room: Callable[[str], None] | None = None, room_blocked: set[str] | None = None,
-            caller: CallerTarget | None = None, may_hear_owner: bool = False) -> str:
+            caller: CallerTarget | None = None, may_hear_owner: bool = False,
+            on_owner: Callable[[], None] | None = None) -> str:
         """One call. Never raises; failures come back as text for the model to explain (no ids, no URLs, no tokens).
         ``may_play_audiobooks``: the turn is an identified adult's. The library and its saved place are the household's, so
         any other turn (a guest, a teen, nobody identified) cannot start or resume a book. Pausing or stopping a book an
@@ -1119,7 +1121,9 @@ class MediaTool:
         ``said`` is what the person said and ``about_books`` whether the last turns were about audiobooks: together they
         decide between a book and music of the same name, because a small model often picks the wrong ``kind``.
         ``may_send_out``: False once the conversation holds private content, or on a turn that may not use the web. Speakers, the book library and Plex are in the
-        house and still work; a backend that searches a streaming provider is not asked."""
+        house and still work; a backend that searches a streaming provider is not asked.
+        ``on_owner``: called when the answer tells something about the owner's books, so the reply is kept private."""
+        self._this_turn.on_owner = on_owner
         if isinstance(args, Mapping) and isinstance(exact := args.get("_exact"), MediaAction):
             return self.execute(exact, may_play_audiobooks=may_play_audiobooks, may_send_out=may_send_out,
                                 on_room=on_room, caller=caller, may_hear_owner=may_hear_owner)
@@ -1164,10 +1168,12 @@ class MediaTool:
                 return self._tag_followup(self._told(args, room, out), said)
             if action == "resume" and not may_play_audiobooks and self._holds_book(entity):
                 return REFUSED_BOOK
-            if not may_hear_owner and self._holds_account_book(entity):
-                if action in ("resume", "next", "previous"):
+            if self._holds_account_book(entity):
+                if may_hear_owner:
+                    self._told_of_owner()
+                elif action in ("resume", "next", "previous"):
                     return REFUSED_BOOK
-                if action == "now_playing":
+                elif action == "now_playing":
                     return "A book is being read."
             if _is_satellite(entity) and action in ("stop", "pause", "resume", "volume"):
                 out = getattr(self, f"_{action}")(args, room, entity, actor=caller)
@@ -1626,7 +1632,9 @@ class MediaTool:
         if has_ebooks and (asked_book or asked_ebook or by_author or not asked_music):
             ebook_hits = self._ebooks_called(query, loose=asked_book or asked_ebook or about_books)
         theirs = None
-        if owners and not named_book and (asked_book or asked_ebook or by_author or not asked_music):
+        # A plain "play X" is most often music: the owner's books are asked at once only when the words say a book.
+        book_words = asked_book or asked_ebook or bool(_READ_WORD.search(said))
+        if owners and not named_book and book_words:
             theirs = self._owners_called(query, "", loose=asked_book or asked_ebook or about_books)
         if theirs is not None:
             ebook_hits, has_ebooks = [theirs], True
@@ -1650,6 +1658,9 @@ class MediaTool:
             return BookOffer(f"I have {title} as both an audiobook and an ebook. Which would you like?")
         if ebook_hits and not hits and (asked_book or asked_ebook or about_books):
             return self._offer_ebook(ebook_hits[0], room, entity)
+        second = owners and not (book_words or asked_music or named_book)  # may still be one of theirs, never downloaded
+        if hits and about_books and second and (theirs := self._owners_called(query, "", loose=True, look_up=False)):
+            return self._which_one(hits[0], theirs, room, entity, elsewhere=elsewhere)
         if hits and (asked_book or about_books):
             return self._start_one_of(hits, query, room, entity, elsewhere=elsewhere, room_ask=room_ask, caller=caller)
         mtype = args.get("media_type") if args.get("media_type") in MUSIC_TYPES else None
@@ -1683,6 +1694,9 @@ class MediaTool:
                 if not (hits or ebook_hits):
                     raise
                 log.warning("music lookup failed, checking books instead: %s", _log_reason(e))
+            if found is None and not ebook_hits and second and (
+                    offer := self._owners_offer(query, hits, room, entity, elsewhere=elsewhere)):
+                return offer
             if found is None and style and not (hits or ebook_hits):
                 return Untried(f"Spotify has no {style} playlist. Nothing was changed. Say so; do not play another thing unasked.",
                                f"I didn't find a {style} playlist", name=query, named=f"I didn't find a {style} playlist")
@@ -1729,6 +1743,9 @@ class MediaTool:
                 if not (hits or ebook_hits):
                     raise
                 log.warning("music lookup failed, checking books instead: %s", _log_reason(e))
+            if not problem and found is None and not ebook_hits and second and (
+                    offer := self._owners_offer(query, hits, room, entity, elsewhere=elsewhere)):
+                return offer
             if not problem and found is None and not (hits or ebook_hits) and origin:
                 return Untried(f"Music Assistant has no {query} from {origin}. Nothing was changed. Say so; do not play another one unasked.",
                                "I didn't find that one", name=query, named=f"I didn't find {query} from {origin}")
@@ -1738,6 +1755,9 @@ class MediaTool:
                                "series), say that this cannot be played here.", "Music Assistant has nothing by that name",
                                among="Music Assistant has nothing for {n} of those", name=query,
                                named=f"Music Assistant has nothing called {query}"))
+        # Music that could not be searched, or (with no streaming search) that only the player itself will look for.
+        if problem and not ebook_hits and second and (offer := self._owners_offer(query, hits, room, entity, elsewhere=elsewhere)):
+            return offer
         # Part of a book's title, and no music of that very name: the book is offered, never another song started.
         if (searches and not (problem or hits or ebook_hits or origin or style) and books and not asked_music
                 and len(_title_key(query).split()) > 1 and (found is None or not found.exact)
@@ -1797,6 +1817,9 @@ class MediaTool:
         out = self._play_music(query, mtype, found, room, entity, elsewhere=elsewhere,
                                shuffle=effective_shuffle, only=effective_only, radio_mode=effective_radio,
                                time_limit=time_limit, caller=caller)
+        if found is None and isinstance(out, Untried) and second and (
+                offer := self._owners_offer(query, hits, room, entity, elsewhere=elsewhere)):
+            return offer
         if not on_sat and found is not None and isinstance(out, Changed):
             self._last_played[entity] = (found.uris, time.monotonic())
         return out
@@ -2367,23 +2390,41 @@ class MediaTool:
     def _asker_reads(self, caller: CallerTarget | None, entity: str) -> bool:
         return self.account_books is not None and caller is not None and caller.can_play and caller.entity == entity
 
-    def _owners_called(self, query: str, item_id: str, *, loose: bool) -> Any:
+    def _told_of_owner(self) -> None:
+        if (tell := getattr(self._this_turn, "on_owner", None)) is not None:
+            tell()
+
+    def _owners_called(self, query: str, item_id: str, *, loose: bool, look_up: bool = True) -> Any:
         """The owner's book of this id or name, else None."""
         if item_id:
-            return self.account_books.seen(item_id)
+            if (seen := self.account_books.seen(item_id)) is not None:
+                self._told_of_owner()
+            return seen
         if not query:
             return None
         try:
-            hits = self.account_books.search(query)
+            hits = self.account_books.search(query, look_up=look_up)
         except Exception as e:  # noqa: BLE001 - a failing book server must not break music
             log.warning("book lookup failed: %s", type(e).__name__)
             return None
         wanted = _title_key(query.rpartition(" by ")[0] or query)
         exact = [h for h in hits if _title_key(h.title) in (wanted, _title_key(query))]
         named = exact or ([h for h in hits if wanted and f" {wanted} " in f" {_plain(h.title.replace('&', ' and '))} "] if loose else [])
-        return named[0] if len(named) == 1 else None
+        if len(named) != 1:
+            return None
+        self._told_of_owner()
+        return named[0]
+
+    def _owners_offer(self, query: str, hits: list[AbsBook], room: str, entity: str, *, elsewhere: bool) -> str | None:
+        """For a plain "play X" that nothing else has: the owner's book of that name, asked about. Nothing is downloaded."""
+        if (book := self._owners_called(query, "", loose=False, look_up=False)) is None:
+            return None
+        if hits:
+            return self._which_one(hits[0], book, room, entity, elsewhere=elsewhere)
+        return self._offer_ebook(book, room, entity)
 
     def _read_owners(self, item_id: str, title: str, room: str, caller: CallerTarget, *, restart: bool = False) -> str:
+        self._told_of_owner()
         seen = self.account_books.seen(item_id)
         if problem := self.account_books.prepare(item_id, title, seen.author if seen else "",
                                                  restart=restart or bool(seen and seen.finished)):

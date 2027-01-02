@@ -98,3 +98,24 @@ def test_without_a_converter_it_says_so_and_a_protected_book_never_reaches_one(t
             _library(tmp_path, _book(tmp_path, encryption_type=2, compression_override=compression), converter).open("x-1")
     assert not ran.exists()
     assert issubclass(MobiDrmError, MobiError)
+
+
+@pytest.mark.parametrize(("theirs", "own", "start"), [
+    (0.2, (0, 20), (0, 20)),  # listened further than the device read: never gone back on
+    (0.9, (0, 3), None),  # the device read on
+])
+def test_a_converted_book_starts_at_the_later_of_its_two_places(
+        tmp_path: Path, theirs: float, own: tuple[int, int], start: tuple[int, int] | None) -> None:
+    path = _book(tmp_path, compression_override=17480)
+
+    def sync(*_a: object) -> HttpResponse:
+        return HttpResponse(200, json.dumps({"percentage": theirs, "progress": "/body/x"}).encode())
+
+    converter = _converter(tmp_path, "shutil.copy(MADE, sys.argv[2])")
+    _library(tmp_path, path, converter).open("x-1")[2].save(own, final=True)
+    koreader = KoreaderPlaces(KoreaderSync("http://127.0.0.1:9", "device", "ko", transport=sync), tmp_path / "ko.json")
+    library = _library(tmp_path, path, converter, koreader)
+    mark = library.open("x-1")[2]
+    assert mark.start == start if start else mark.start[1] > 15
+    mark.save((0, mark.start[1] - 1), final=True)  # gone back within this reading
+    assert library.open("x-1")[2].start >= max(own, mark.start)

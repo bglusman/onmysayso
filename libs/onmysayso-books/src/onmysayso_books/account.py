@@ -51,9 +51,9 @@ class AccountShelf(EbookShelf):
         self._open_lock = threading.Lock()
         self._writer = ThreadPoolExecutor(max_workers=1, thread_name_prefix="book-place")  # a slow server holds up no turn
 
-    def search(self, query: str) -> list[Found]:  # type: ignore[override]
+    def search(self, query: str, *, look_up: bool = True) -> list[Found]:  # type: ignore[override]
         try:
-            books = self.library.find(query)
+            books = self.library.find(query, look_up=look_up)
         except SourceUnavailable as exc:
             log.warning("books: nothing answered: %s", type(exc).__name__)
             return []
@@ -92,6 +92,9 @@ class AccountShelf(EbookShelf):
         except (PlaceError, SourceUnavailable) as exc:
             log.warning("could not open a book: %s", type(exc).__name__)
             return f"I couldn't reach where {title} or its reading place is kept, so I haven't started it."
+        except Exception as exc:  # noqa: BLE001 - a file or an answer nobody foresaw is still answered in words
+            log.warning("could not open a book: %s", type(exc).__name__)
+            return f"I couldn't open {title}, so I haven't started it."
         with self._open_lock:
             self._books_open[item_id] = _Open(EbookEntry(item_id, title, author, path), book, mark, mark.start)
         return ""

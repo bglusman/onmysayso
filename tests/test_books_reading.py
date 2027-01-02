@@ -5,10 +5,10 @@ Made-up titles, authors and accounts only.
 
 from __future__ import annotations
 
-import sys
 import time
 from dataclasses import replace
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 from onmysayso_books.place import PlaceError
@@ -21,10 +21,10 @@ from onmysayso_tools.books_player import AccountBookPlayer
 from onmysayso_tools.books_skill import BOOKS_FORM, BookSummary, run_books
 from onmysayso_tools.form import Ask, Executed, FormStore, HandOn
 from onmysayso_tools.media import REFUSED_BOOK, ConfirmAsk, MediaTool
+from onmysayso_tools.spotify import Found as Found_
 
-sys.path.insert(0, str(Path(__file__).resolve().parent))
-from test_books_skill import FakeBooksHost, _turn_call
-from test_satellite_media import AnsweringTool, FakeHA, FakeSynth, RecordingCaller, _cfg, _write_epub
+from tests.test_books_skill import FakeBooksHost, _turn_call
+from tests.test_satellite_media import AnsweringTool, FakeHA, FakeSynth, RecordingCaller, _cfg, _write_epub
 
 
 def _say(text: str, host: FakeBooksHost, store: FormStore) -> object:
@@ -215,7 +215,8 @@ def test_what_is_playing_names_the_book_only_to_who_may_hear_it(tmp_path: Path) 
     assert "Harbor Signal" in tool.run(args, room_hint="!call:example.org", may_hear_owner=True, caller=caller.target)
 
 
-@pytest.mark.parametrize(("error", "said"), [(PlaceError("down"), "couldn't reach"), (UnreadableBook("that book is gone"), "that book is gone")])
+@pytest.mark.parametrize(("error", "said"), [(PlaceError("down"), "couldn't reach"), (UnreadableBook("that book is gone"), "that book is gone"),
+                                              (RuntimeError("boom"), "couldn't open")])
 def test_a_book_that_cannot_be_had_is_said(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, error: Exception, said: str) -> None:
     tool, caller, _shelf, book_id = _reading(tmp_path)
 
@@ -320,6 +321,104 @@ def test_and_is_the_sign_in_a_title_so_one_clear_book_starts(said: str, monkeypa
 
 def test_and_finds_the_sign_for_the_speaker_tool_too(tmp_path: Path) -> None:
     tool, caller, _shelf, _ = _reading(tmp_path)
-    tool.account_books.search = lambda _q: [Found("dir-1", "Salt & Tide", "X", started=True)]  # type: ignore[method-assign]
+    tool.account_books.search = lambda _q, **_k: [Found("dir-1", "Salt & Tide", "X", started=True)]  # type: ignore[method-assign]
     assert tool._owners_called("salt and tide", "", loose=False).item_id == "dir-1"
     assert tool._owners_called("and tide", "", loose=True).item_id == "dir-1"
+
+
+# ------------------------------------------------------------------ a plain "play X", and what stays private
+
+
+class Spy(FolderSource):
+    """A source that says when it is asked and when a file is fetched."""
+
+    def __init__(self, shelf: EbookShelf) -> None:
+        super().__init__(shelf)
+        self.did: list[str] = []
+
+    def books(self) -> list[object]:  # type: ignore[override]
+        self.did.append("list")
+        return super().books()  # type: ignore[return-value]
+
+    def fetch(self, book_id: str) -> Path:
+        self.did.append("fetch")
+        return super().fetch(book_id)
+
+
+class NoPlaces:
+    name = "KOReader sync"
+
+    def known_places(self) -> dict[str, object]:
+        return {}
+
+    def look(self, *_a: object) -> None:
+        return None
+
+
+def _spied(tmp_path: Path, music: bool | None) -> tuple[AnsweringTool, RecordingCaller, Spy]:
+    """``music``: whether a Spotify search has the name; None for no streaming search at all."""
+    tool, caller, shelf, _ = _reading(tmp_path)
+    spy = Spy(shelf)
+    tool.account_books = AccountShelf(Library([spy], koreader=NoPlaces()), synth_factory=FakeSynth)
+    if music is not None:
+        found = Found_("track", "Harbor Signal", "", ("spotify:track:1",), True)
+        tool.config = replace(tool.config, music_backend="spotify")
+        tool.spotify = SimpleNamespace(find=lambda *_a: found if music else None)  # type: ignore[assignment]
+        tool._not_set_up = lambda: None  # type: ignore[method-assign]
+        tool.stream_opener = lambda *_a: None  # type: ignore[assignment, return-value]  # this device can play music
+        tool._play_music = lambda *_a, **_k: "music"  # type: ignore[method-assign]
+    return tool, caller, spy
+
+
+def test_a_plain_play_that_is_music_never_goes_to_the_owners_books(tmp_path: Path) -> None:
+    tool, caller, spy = _spied(tmp_path, music=True)
+    told: list[bool] = []
+    assert tool.run({"action": "play", "query": "Harbor Signal"}, said="play harbor signal", caller=caller.target,
+                    may_play_audiobooks=True, may_hear_owner=True, may_send_out=True,
+                    on_owner=lambda: told.append(True)) == "music"
+    assert spy.did == [] and told == []
+
+
+def test_a_name_no_music_has_is_offered_from_the_owners_books_without_a_download(tmp_path: Path) -> None:
+    tool, caller, spy = _spied(tmp_path, music=False)
+    told: list[bool] = []
+    out = tool.run({"action": "play", "query": "Harbor Signal"}, said="play harbor signal", caller=caller.target,
+                   may_play_audiobooks=True, may_hear_owner=True, may_send_out=True, on_owner=lambda: told.append(True))
+    assert isinstance(out, ConfirmAsk) and "as an ebook" in out and caller.played == []
+    assert spy.did == ["list"] and told
+    assert "fetch" not in spy.did
+
+
+def test_with_the_audiobook_too_a_plain_play_asks_which_without_a_download(tmp_path: Path) -> None:
+    tool, caller, spy = _spied(tmp_path, music=False)
+    tool.config = replace(tool.config, audiobooks=True)
+    tool.abs = AudioShelf((12.0, time.time()))  # type: ignore[assignment]
+    out = tool.run({"action": "play", "query": "Harbor Signal"}, said="play harbor signal", caller=caller.target,
+                   may_play_audiobooks=True, may_hear_owner=True, may_send_out=True)
+    assert isinstance(out, ConfirmAsk) and "both ways" in out and "fetch" not in spy.did
+
+
+@pytest.mark.parametrize("action", ["pause", "now_playing", "stop"])
+def test_whatever_is_told_of_a_book_being_read_is_reported_as_the_owners(tmp_path: Path, action: str) -> None:
+    tool, caller, shelf, _ = _reading(tmp_path)
+    shelf.save_progress(shelf.list_books()[0].item_id, chapter_index=1, sentence_index=0, total_chapters=3, pct=33.0)
+    told: list[str] = []
+
+    def run(args: dict[str, str], said: str) -> object:
+        return tool.run(args, said=said, caller=caller.target, room_hint=caller.target.room, may_play_audiobooks=True,
+                        may_hear_owner=True, on_owner=lambda: told.append(said))
+
+    run({"action": "play", "query": "Harbor Signal"}, "read me Harbor Signal")
+    assert caller.played and "read me Harbor Signal" in told
+    run({"action": action, "room": "here"}, action)
+    assert action in told
+
+
+def test_agreeing_to_the_offer_is_reported_as_the_owners_too(tmp_path: Path) -> None:
+    tool, caller, _ = _both(tmp_path, heard=(12.0, time.time()), read=False)
+    ask = _ask_for(tool, caller, "read me Harbor Signal")
+    assert isinstance(ask, ConfirmAsk)
+    told: list[bool] = []
+    tool.run(ask.confirm[1], caller=caller.target, may_play_audiobooks=True, may_hear_owner=True,
+             on_owner=lambda: told.append(True))
+    assert told and caller.played

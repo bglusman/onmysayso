@@ -3,12 +3,16 @@
 from __future__ import annotations
 
 import hashlib
+import re
 import sqlite3
+import zipfile
+from collections.abc import Callable
 from pathlib import Path
 
 import pytest
 from books_fakes import make_epub3
 from fake_booklore import FakeBooklore
+from onmysayso_books.account import AccountShelf
 from onmysayso_books.booklore import BookloreClient
 from onmysayso_books.mobi import read_book
 from onmysayso_books.place import PlaceResponseError
@@ -207,7 +211,7 @@ def test_a_place_known_only_by_percentage_is_written_only_once_it_is_passed(tmp_
     assert fake.books["1"]["epubProgress"]["percentage"] > 60.0 and fake.books["1"]["epubProgress"]["cfi"]
 
 
-def test_a_booklore_place_that_cannot_be_read_does_not_stop_the_book_and_is_not_written_over(
+def test_a_booklore_place_that_cannot_be_read_is_an_error_and_from_the_start_writes_nothing_over_it(
         tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     fake = FakeBooklore()
     fake.add_book("1", _dto("The Harbor Bell", "A. Lantern", {"percentage": 50.0, "cfi": ""}),
@@ -219,6 +223,59 @@ def test_a_booklore_place_that_cannot_be_read_does_not_stop_the_book_and_is_not_
         raise PlaceResponseError("invalid percentage")
 
     monkeypatch.setattr(source.client, "get_progress", broken)
-    mark = source.place("bl-1", path, read_book(path))
+    with pytest.raises(PlaceResponseError):  # not started somewhere guessed
+        source.place("bl-1", path, read_book(path))
+    mark = source.place("bl-1", path, read_book(path), restart=True)
     mark.save((1, 3), final=True)
     assert mark.start == (0, 0) and mark.saved is False
+
+
+def _damaged(path: Path) -> Path:
+    path.write_bytes(b"PK\x03\x04garbage")
+    return path
+
+
+def _protected(path: Path) -> Path:
+    _book(path, "The Harbor Bell", "A. Lantern")
+    with zipfile.ZipFile(path, "a") as z:
+        z.writestr("META-INF/encryption.xml", '<encryption xmlns="urn:oasis:names:tc:opendocument:xmlns:container" '
+                   'xmlns:e="http://www.w3.org/2001/04/xmlenc#"><e:EncryptedData><e:EncryptionMethod '
+                   'Algorithm="http://www.w3.org/2001/04/xmlenc#aes256-cbc"/><e:CipherData><e:CipherReference '
+                   'URI="OEBPS/ch1.xhtml"/></e:CipherData></e:EncryptedData></encryption>')
+    return path
+
+
+def _deflate_garbage(path: Path) -> Path:
+    """A good directory over compressed data that is not: what fails is nothing the reader names."""
+    _book(path, "The Harbor Bell", "A. Lantern")
+    with zipfile.ZipFile(path) as z:
+        info = next(i for i in z.infolist() if i.compress_type == zipfile.ZIP_DEFLATED)
+    data = bytearray(path.read_bytes())
+    start = info.header_offset + 30 + len(info.filename) + len(info.extra)
+    data[start:start + info.compress_size] = b"\xff" * info.compress_size
+    path.write_bytes(bytes(data))
+    return path
+
+
+@pytest.mark.parametrize(("spoil", "said"), [
+    (_damaged, "damaged"), (_protected, "copy-protected"), (_deflate_garbage, "damaged|couldn't open"),
+])
+def test_a_file_that_cannot_be_read_is_told_in_words(tmp_path: Path, spoil: Callable[[Path], Path], said: str) -> None:
+    fake = FakeBooklore()
+    fake.add_book("1", _dto("The Harbor Bell", "A. Lantern"), spoil(tmp_path / "a.epub").read_bytes())
+    shelf = AccountShelf(Library([_booklore(tmp_path, fake)]))
+    assert re.search(said, shelf.prepare("bl-1", "The Harbor Bell", "A. Lantern"))
+    assert shelf.get("bl-1") is None
+
+
+def test_a_booklore_place_that_cannot_be_read_is_said(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    fake = FakeBooklore()
+    fake.add_book("1", _dto("The Harbor Bell", "A. Lantern"), _book(tmp_path / "a.epub", "The Harbor Bell", "A. Lantern").read_bytes())
+    source = _booklore(tmp_path, fake)
+
+    def broken(_id: str) -> None:
+        raise PlaceResponseError("invalid percentage")
+
+    monkeypatch.setattr(source.client, "get_progress", broken)
+    said = AccountShelf(Library([source])).prepare("bl-1", "The Harbor Bell", "A. Lantern")
+    assert "reading place is kept" in said

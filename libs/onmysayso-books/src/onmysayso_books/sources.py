@@ -16,6 +16,7 @@ import re
 import sqlite3
 import time
 import urllib.parse
+import zipfile
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path
@@ -23,7 +24,7 @@ from typing import Any
 
 from onmysayso_books.booklore import BookloreClient, ReadingSession, _norm_text, match_books, resolve_book_place
 from onmysayso_books.convert import ConversionError, Converter
-from onmysayso_books.epub import Book, Sentence
+from onmysayso_books.epub import Book, EpubDrmError, EpubError, Sentence
 from onmysayso_books.mobi import MobiDrmError, MobiError, read_book
 from onmysayso_books.place import PlaceAuthError, PlaceError, TextPlace
 from onmysayso_books.shelf import EbookShelf, inside
@@ -37,6 +38,7 @@ _BOOKLORE_FORMATS = ("epub", "mobi", "azw3", "azw", "prc")
 MAX_CACHED_BOOKS = 5
 MAX_CALIBRE_BOOKS = 100_000
 MAX_LOOKED_UP = 3  # how many matches have their file fetched to ask KOReader for a place
+DAMAGED = "That book's file is damaged, so I can't read it aloud."
 
 
 class SourceUnavailable(RuntimeError):
@@ -67,10 +69,11 @@ class ShelfBook:
         return self.started and not self.finished
 
 
-def keep_last(folder: Path, newest: Path, count: int) -> None:
-    """Remove all but ``newest`` and the ``count - 1`` latest other files of a download folder."""
-    others = sorted((p for p in folder.iterdir() if p.is_file() and p != newest), key=lambda p: p.stat().st_mtime)
-    for old in others[: max(0, len(others) - (count - 1))]:
+def keep_last(folder: Path, newest: Path, count: int, held: Sequence[Path] = ()) -> None:
+    """Remove all but ``newest``, the ``held`` files (opened for reading) and the latest others, ``count`` in all."""
+    others = sorted((p for p in folder.iterdir() if p.is_file() and p != newest and p not in held),
+                    key=lambda p: p.stat().st_mtime)
+    for old in others[: max(0, len(others) - max(0, count - 1 - len(held)))]:
         old.unlink(missing_ok=True)
 
 
@@ -128,6 +131,10 @@ class Bookmark:
 
 class BookSource:
     name = ""  # as it is said: "I couldn't reach <name>"
+    held: tuple[Path, ...] = ()  # the files opened for reading last: a download folder keeps them
+
+    def hold(self, path: Path) -> None:
+        self.held = (*(p for p in self.held if p != path), path)[-(MAX_CACHED_BOOKS - 2):]
 
     def books(self) -> list[ShelfBook]:
         raise NotImplementedError
@@ -188,7 +195,7 @@ class BookloreSource(BookSource):
         if fmt not in _BOOKLORE_FORMATS:
             raise UnreadableBook(f"{record.title} is not an EPUB or MOBI file, so I can't read it aloud")
         path = self.client.fetch(number, self.cache / f"{number}.{fmt}")
-        keep_last(self.cache, path, MAX_CACHED_BOOKS)
+        keep_last(self.cache, path, MAX_CACHED_BOOKS, self.held)
         return path
 
     def percent(self, book_id: str) -> float | None:
@@ -200,9 +207,11 @@ class BookloreSource(BookSource):
         number = book_id.removeprefix("bl-")
         try:
             progress = self.client.get_progress(number)
-        except PlaceError as exc:  # read from the beginning, and save nothing over a place that could not be seen
+        except PlaceError as exc:
+            if not restart:  # where to go on is not known, and starting anywhere else would be a guess: it is said
+                raise
             log.warning("could not look up the reading place: %s", type(exc).__name__)
-            return Bookmark((0, 0), lambda *_a: False, restart=False)
+            return Bookmark((0, 0), lambda *_a: False, restart=False)  # and nothing is saved over what was not seen
         resolved = resolve_book_place(path, progress)
         session = ReadingSession(self.client, number, path, resolved, started_at=time.time())
         here = resolved.place
@@ -366,7 +375,7 @@ class Library:
         for source in self.sources:
             try:
                 found = ask(source)
-            except (PlaceError, SourceUnavailable, OSError, sqlite3.Error) as exc:
+            except (PlaceError, SourceUnavailable, OSError, sqlite3.Error, ValueError) as exc:  # the others are still asked
                 log.warning("books: %s did not answer: %s", source.name, type(exc).__name__)
                 failed.append(source.name + (" (the login was refused)" if isinstance(exc, PlaceAuthError) else ""))
                 continue
@@ -384,9 +393,10 @@ class Library:
     def books(self) -> list[ShelfBook]:
         return self._gather(lambda source: source.books())
 
-    def find(self, query: str) -> list[ShelfBook]:
+    def find(self, query: str, *, look_up: bool = True) -> list[ShelfBook]:
+        """``look_up``: fetch the file of a few matches to ask KOReader where they are; off, nothing is downloaded."""
         found: list[ShelfBook] = match_books(self._gather(lambda source: source.candidates(query)), query)  # type: ignore[arg-type,assignment]
-        if self.koreader is not None and len(found) <= MAX_LOOKED_UP:
+        if look_up and self.koreader is not None and len(found) <= MAX_LOOKED_UP:
             found = [self._look_up(book) for book in found]
         return found
 
@@ -399,7 +409,7 @@ class Library:
             seen = self.koreader.look(book.book_id, source.fetch(book.book_id))
         except UnreadableBook:
             return book
-        except (PlaceError, SourceUnavailable, OSError) as exc:
+        except (PlaceError, SourceUnavailable, OSError, ValueError, zipfile.BadZipFile) as exc:  # no book is lost over it
             log.warning("books: no KOReader place: %s", type(exc).__name__)
             self.failed = (*self.failed, self.koreader.name)
             return book
@@ -423,8 +433,11 @@ class Library:
     def open(self, book_id: str, *, restart: bool = False) -> tuple[Path, Book, Bookmark]:
         source = self.source_of(book_id)
         path = original = source.fetch(book_id)
+        source.hold(original)
         try:
             book = read_book(path)
+        except EpubDrmError:
+            raise UnreadableBook("That book is copy-protected (DRM), so I can't read it aloud.") from None
         except MobiDrmError:
             raise UnreadableBook("That book is copy-protected (DRM), so I can't read it aloud.") from None
         except MobiError:
@@ -435,6 +448,8 @@ class Library:
             except ConversionError as exc:
                 raise UnreadableBook(str(exc)) from None
             book = read_book(path)
+        except (EpubError, zipfile.BadZipFile):  # after MobiError, which is one too
+            raise UnreadableBook(DAMAGED) from None
         # A chapter with no sentence cannot be a place.
         book = replace(book, chapters=tuple(c for c in book.chapters if c.sentences))
         if not book.active_chapters:
