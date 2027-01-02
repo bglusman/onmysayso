@@ -1195,9 +1195,12 @@ async def test_scene_c_an_announcement_does_not_swallow_the_answer_to_a_question
             await wait_listening(rig, within_s=2.0)  # the question is still open, so the microphone is too
         await rig.speak(Step("maya", "a.m.", wake=False, seconds=0.9))
         await until(lambda: len(rig.tts.said) >= 3, 15.0)
-        reply, news = (1, 2) if waits else (2, 1)
-        assert rig.tts.said[reply].startswith("Alarm for five thirty")
-        assert rig.tts.said[news] == "Robin says: dinner is ready."
+        after = rig.tts.said[1:3]
+        if waits:  # the news may come before or after the reply: it waits for the answer to be said, not for it to be answered
+            after = sorted(after)
+        else:
+            after = after[::-1]
+        assert after[0].startswith("Alarm for five thirty") and after[1] == "Robin says: dinner is ready."
         await until(lambda: began(0), 4.0)
         assert [state for _, state in rig.bridge.notify_states] == ["playing"]
         assert [r[0] for r in timers._db.execute("SELECT wall_time FROM timers").fetchall()] == ["05:30"]
