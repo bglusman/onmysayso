@@ -2,7 +2,7 @@
 
     local-satellite devices          list the audio devices by name (opens none of them)
     local-satellite check            check config, models, devices, the core and the speech servers (no microphone, no sound)
-    local-satellite run              talk to it (m: mute, s: stop talking, q: quit)
+    local-satellite run              talk to it (space: talk, m: mute, s: stop talking, q: quit)
     local-satellite learn NAME --role adult|teen|child FILE...   learn a voice from recordings, for [people]
     local-satellite who FILE...                                  how much a recording is like each voice
 """
@@ -16,7 +16,10 @@ import logging
 import os
 import signal
 import sys
+import time
+from collections.abc import Callable, Coroutine
 from pathlib import Path
+from typing import Any
 
 from onmysayso_protocol.messages import room_name_problem
 from onmysayso_client.core_brain import CoreBrain
@@ -34,6 +37,7 @@ from local_satellite.other_apps import microphone_user
 from local_satellite.session import CORE_PROBLEMS, Session, build_spotter, recording_check, silero_model
 
 log = logging.getLogger("local_satellite")
+REPEAT_S = 0.6  # a talk key held down repeats: presses closer together than this are one
 
 
 class StateLine:
@@ -78,6 +82,26 @@ def keys(on_key):
         termios.tcsetattr(fd, termios.TCSADRAIN, old)
 
 
+def key_handler(session: Session, go: Callable[[Coroutine[Any, Any, None]], None], talk_key: str,
+                clock: Callable[[], float] = time.monotonic) -> Callable[[str], None]:
+    """What one key press does. ``go`` runs a coroutine beside the voice loop."""
+    talked = float("-inf")
+
+    def key(k: str) -> None:
+        nonlocal talked
+        if k == talk_key:
+            again, talked = clock() - talked < REPEAT_S, clock()
+            if not again:
+                go(session.press())
+        elif k == "m":
+            go(session.set_mute(not session.muted))
+        elif k == "s":
+            go(session.interrupt())
+        elif k == "q":
+            session.quit()
+    return key
+
+
 async def run(cfg: Config) -> None:
     line = StateLine()
     session = Session(cfg, SoundDeviceBackend(), on_change=lambda: line.show(session.state_line()),
@@ -89,13 +113,7 @@ async def run(cfg: Config) -> None:
         tasks.add(t)
         t.add_done_callback(tasks.discard)
 
-    def key(k: str) -> None:
-        if k == "m":
-            go(session.set_mute(not session.muted))
-        elif k == "s":
-            go(session.interrupt())
-        elif k == "q":
-            session.quit()
+    key = key_handler(session, go, cfg.talk_key)
 
     async def refresh() -> None:  # a conversation window closes by time, with no event
         while True:
@@ -227,7 +245,7 @@ def main(argv: list[str] | None = None) -> int:
                    "transcript": "TRANSCRIPT WAKE: everything said here is sent to the speech-to-text server."}[cfg.wake])
         if cfg.turn_detector.detector == "voxturn":
             print(f"TURN DETECTOR: voxturn ({VOXTURN_LICENSE}) from {cfg.turn_detector.voxturn_model_dir}")
-        print("Keys: m mute, s stop talking, q quit.")
+        print(f"Keys: {'space' if cfg.talk_key == ' ' else cfg.talk_key} talk, m mute, s stop talking, q quit.")
         asyncio.run(run(cfg))
         return 0
     except (ConfigError, DeviceNotFound) as e:
