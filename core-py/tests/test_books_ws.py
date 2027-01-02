@@ -77,7 +77,7 @@ def _turns(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, shelf: FakeBooklore, turns: list[tuple[str, str]],
     *, tool_call: tuple[str, dict[str, Any]] | None = None, tool_calls: list[tuple[str, dict[str, Any]]] | None = None,
     voice: dict[str, str] = MATCHED, audiobooks: bool = False, playing: bool = False, paused: bool = False,
-    books: dict[str, Any] = {"owner": "Alice"},
+    books: dict[str, Any] | None = None,
 ) -> tuple[list[str], list[FakeLLM]]:
     """``turns``: (who speaks, what is said). Returns the replies and the chat models, which only a handed-on turn reaches."""
     monkeypatch.setenv("BOOKS_TEST_PW", "stub-books-value")
@@ -97,7 +97,7 @@ def _turns(
         "llm": {"url": "http://127.0.0.1:9", "model": "stub-local", "private_capable": True},
         "hosted": {"url": "http://127.0.0.1:9", "model": "stub-hosted", "prefer": True},
         "ha": {"url": "http://127.0.0.1:9", "token": "ha-tok", "dry_run": True},
-        "books": {"url": "http://127.0.0.1:9", "user": "reader", "password_env": "BOOKS_TEST_PW", **books},
+        "books": {"url": "http://127.0.0.1:9", "user": "reader", "password_env": "BOOKS_TEST_PW", **({"owner": "Alice"} if books is None else books)},
         "decisions": {"router": "gemini-decision-2", "routes": ["books"]},
     }
     if audiobooks:
