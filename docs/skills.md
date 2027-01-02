@@ -12,20 +12,20 @@ In "Who may by default", "household" means an unidentified shared-room turn befo
 
 | Ability | Try saying | Decision model | Chat LLM | Who may by default | What leaves the house | Tested |
 | --- | --- | --- | --- | --- | --- | --- |
-| Time and Date | "what time is it"; "what is today's date" | no | always | grown-up, teen, household, guest, child, unknown voice | No extra data sent by this ability. | tests only |
+| Time and Date | "what time is it"; "what is today's date" | yes | sometimes | grown-up, teen, household, guest, child, unknown voice | No extra data sent by this ability. | tests only |
 | Weather | "what's the weather like tomorrow"; "do I need a coat today"; "weather this week" | yes | sometimes | grown-up, teen, household, guest, child, unknown voice | Reads Home Assistant state (its integration may contact its provider); when using Open-Meteo, sends only coordinates rounded to one decimal (about 10 km), forecast days and units to api.open-meteo.com (never who asked or the words). Open-Meteo is not called on private turns; ordinary turns of children, guests and unknown voices may still get the weather. | tests only |
 | Timers | "set a timer for 5 minutes"; "how long is left on the pasta timer"; "cancel all timers" | yes | sometimes | grown-up, teen, household, guest, child, unknown voice (not on private turns) | No extra data sent by this ability. | in daily use (as of 2026-12-28) |
 | Lights | "turn on the kitchen light"; "dim the office lamp to 30 percent"; "make the den spots warmer" | yes | sometimes | grown-up, teen, household, guest | No extra data sent by this ability. | in daily use (as of 2026-12-28) |
-| Other Home Devices | "what is the office temperature"; "turn off the den fan"; "check the front door sensor" | no | sometimes | grown-up, teen, household, guest | No extra data sent by this ability. | in daily use (as of 2026-12-28) |
-| Memory | "remember that the spare key is in the drawer"; "what did I ask you to remember" | no | always | grown-up, teen | No extra data sent by this ability. | tests only |
-| Forget | "forget what I told you about the dentist"; "forget my note from yesterday" | no | always | grown-up, teen | No extra data sent by this ability. | tests only |
-| Web Search and Fetch | "search the web for sourdough starter ratios"; "read example dot com to me" | no | always | grown-up, guest (not on private turns) | Your search query or requested public URL leaves the house. | tests only |
+| Other Home Devices | "what is the office temperature"; "turn off the den fan"; "check the front door sensor" | yes | sometimes | grown-up, teen, household, guest | No extra data sent by this ability. | in daily use (as of 2026-12-28) |
+| Memory | "remember that the spare key is in the drawer"; "what did I ask you to remember" | yes | sometimes | grown-up, teen | No extra data sent by this ability. | tests only |
+| Forget | "forget what I told you about the dentist"; "forget my note from yesterday" | yes | sometimes | grown-up, teen | No extra data sent by this ability. | tests only |
+| Web Search and Fetch | "search the web for sourdough starter ratios"; "read example dot com to me" | yes | always | grown-up, guest (not on private turns) | Your search query or requested public URL leaves the house. | tests only |
 | Music, Radio and Audiobooks | "play jazz in the living room"; "pause the music"; "play me an audiobook" | yes | sometimes | grown-up, teen, household, guest (not on private turns) | Music search goes to Spotify or Music Assistant (needs web egress); playback controls and Audiobookshelf stay local. | in daily use (as of 2026-12-28) |
-| Recipes | "find a recipe for arrabiata"; "what ingredients do I need for pancakes"; "next step" | no | sometimes | grown-up, guest (not on private turns) | The dish name leaves the house for TheMealDB if it is not in your household recipe file. | tests only |
+| Recipes | "find a recipe for arrabiata"; "what ingredients do I need for pancakes"; "next step" | yes | sometimes | grown-up, guest (not on private turns) | The dish name leaves the house for TheMealDB if it is not in your household recipe file. | tests only |
 | Multi-step Actions | "check the weather and set a timer if it is sunny" | no | always | grown-up, teen, household, guest (not on private turns) | No extra data sent by this ability. | tests only |
-| Game of Questions | "start the game of questions"; "what games can we play" | no | sometimes | grown-up, teen, child (not on private turns) | No extra data sent by this ability. | tests only |
-| Learning Mode | "start learning mode"; "stop learning mode"; "what is learning mode" | no | sometimes | grown-up, teen, child | No extra data sent by this ability. | tests only |
-| How I Listen | "switch to push to talk"; "listen continuously" | no | sometimes | grown-up | No extra data sent by this ability. | tests only |
+| Game of Questions | "start the game of questions"; "what games can we play" | yes | sometimes | grown-up, teen, child (not on private turns) | No extra data sent by this ability. | tests only |
+| Learning Mode | "start learning mode"; "stop learning mode"; "what is learning mode" | yes | sometimes | grown-up, teen, child | No extra data sent by this ability. | tests only |
+| How I Listen | "switch to push to talk"; "listen continuously" | yes | sometimes | grown-up | No extra data sent by this ability. | tests only |
 | Conversions and Sums | "how many tablespoons in a cup"; "what is 18 percent of 64"; "350 fahrenheit in celsius" | yes | never | grown-up, teen, household, guest, child, unknown voice | No extra data sent by this ability. | tests only |
 | Announce | "tell everybody dinner is ready"; "announce that we leave in ten minutes"; "tell the kitchen the parcel is here" | yes | sometimes | grown-up, teen, household, guest, child (not on private turns); household, guest: only to the room they are in | No extra data sent by this ability. | tests only |
 | Books | "where am I in my book"; "read me my book" | yes | sometimes | grown-up (not on private turns) | No extra data sent by this ability. | tests only |
@@ -41,8 +41,8 @@ In "Who may by default", "household" means an unidentified shared-room turn befo
 Report the current local date and time.
 
 - **Try saying:** "what time is it"; "what is today's date"
-- **Decision model:** no
-- **Chat LLM:** always
+- **Decision model:** yes
+- **Chat LLM:** sometimes
 - **Who may by default:** grown-up, teen, household, guest, child, unknown voice
 - **What leaves the house:** No extra data sent by this ability.
 - **Tested:** tests only
@@ -87,7 +87,7 @@ Switch, dim, or change the colour of allowlisted lights, including the office li
 Read allowlisted Home Assistant sensors and control permitted devices.
 
 - **Try saying:** "what is the office temperature"; "turn off the den fan"; "check the front door sensor"
-- **Decision model:** no
+- **Decision model:** yes
 - **Chat LLM:** sometimes
 - **Who may by default:** grown-up, teen, household, guest
 - **What leaves the house:** No extra data sent by this ability.
@@ -99,8 +99,8 @@ Read allowlisted Home Assistant sensors and control permitted devices.
 Remember facts and search earlier conversations or saved facts for permitted speakers.
 
 - **Try saying:** "remember that the spare key is in the drawer"; "what did I ask you to remember"
-- **Decision model:** no
-- **Chat LLM:** always
+- **Decision model:** yes
+- **Chat LLM:** sometimes
 - **Who may by default:** grown-up, teen
 - **What leaves the house:** No extra data sent by this ability.
 - **Tested:** tests only
@@ -110,8 +110,8 @@ Remember facts and search earlier conversations or saved facts for permitted spe
 Remove remembered facts or past conversation entries matching what you name.
 
 - **Try saying:** "forget what I told you about the dentist"; "forget my note from yesterday"
-- **Decision model:** no
-- **Chat LLM:** always
+- **Decision model:** yes
+- **Chat LLM:** sometimes
 - **Who may by default:** grown-up, teen
 - **What leaves the house:** No extra data sent by this ability.
 - **Tested:** tests only
@@ -122,7 +122,7 @@ Remove remembered facts or past conversation entries matching what you name.
 Search the web via Brave or DuckDuckGo HTML and fetch readable text from public web pages.
 
 - **Try saying:** "search the web for sourdough starter ratios"; "read example dot com to me"
-- **Decision model:** no
+- **Decision model:** yes
 - **Chat LLM:** always
 - **Who may by default:** grown-up, guest (not on private turns)
 - **What leaves the house:** Your search query or requested public URL leaves the house.
@@ -145,7 +145,7 @@ Play music, radio, and Audiobookshelf audiobooks on configured speakers and cont
 Look up recipes from your household file or TheMealDB and read ingredients and steps one at a time.
 
 - **Try saying:** "find a recipe for arrabiata"; "what ingredients do I need for pancakes"; "next step"
-- **Decision model:** no
+- **Decision model:** yes
 - **Chat LLM:** sometimes
 - **Who may by default:** grown-up, guest (not on private turns)
 - **What leaves the house:** The dish name leaves the house for TheMealDB if it is not in your household recipe file.
@@ -167,7 +167,7 @@ Run short sandboxed programs that combine permitted tools under time and call li
 Play or umpire the Game of Questions with tennis scoring.
 
 - **Try saying:** "start the game of questions"; "what games can we play"
-- **Decision model:** no
+- **Decision model:** yes
 - **Chat LLM:** sometimes
 - **Who may by default:** grown-up, teen, child (not on private turns)
 - **What leaves the house:** No extra data sent by this ability.
@@ -179,7 +179,7 @@ Play or umpire the Game of Questions with tennis scoring.
 Switch into Socratic learning mode with one guiding question at a time.
 
 - **Try saying:** "start learning mode"; "stop learning mode"; "what is learning mode"
-- **Decision model:** no
+- **Decision model:** yes
 - **Chat LLM:** sometimes
 - **Who may by default:** grown-up, teen, child
 - **What leaves the house:** No extra data sent by this ability.
@@ -191,7 +191,7 @@ Switch into Socratic learning mode with one guiding question at a time.
 Change how this voice call listens (push to talk or continuous).
 
 - **Try saying:** "switch to push to talk"; "listen continuously"
-- **Decision model:** no
+- **Decision model:** yes
 - **Chat LLM:** sometimes
 - **Who may by default:** grown-up
 - **What leaves the house:** No extra data sent by this ability.

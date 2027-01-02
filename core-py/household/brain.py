@@ -104,10 +104,11 @@ from household.questions import (
     is_game_ask, is_invitation, is_stop, parse_generated_question,
 )
 from household.questions_judge import DecisionQuestionsJudge
-from household.recipe_route import NOT_OFFERED, RecipeCursors, RecipeKey, recipe_directive, run_recipe_ask
+from onmysayso_tools.openings import OPENINGS, OPENINGS_ASK
+from onmysayso_tools.recipe_steps import NOT_OFFERED, RecipeCursors, RecipeKey, recipe_directive, run_recipe_ask
 from household.skill_offers import DEFAULT_OFFER_TIMEOUT_S, OfferKey, OfferStore, is_shared_room, offer_tier, overlap_report
 from household.skill_router import (
-    ROUTER_TIMEOUT_S, PendingRoute, SkillRouter, never_drop, run_open_form, run_pending_offers, run_routed_skill)
+    ROUTER_TIMEOUT_S, PendingRoute, SkillRouter, never_drop, pick_listed, run_open_form, run_pending_offers, run_routed_skill)
 from onmysayso_client.settings import host_on_house_network
 from onmysayso_voice.stt_hints import bound_words
 from onmysayso_voice.transport.reply_budget import is_continue, last_question, plain_question
@@ -725,8 +726,8 @@ class HouseholdAgent(Agent):
         cursors: RecipeCursors | None = getattr(self.assistant, "recipe_cursors", None)
         recipe_key: RecipeKey = getattr(self.assistant, "recipe_key", RecipeKey("", "", ""))
         recipe_ask = recipe_directive(command) if cursors is not None else None
-        if cursors is not None and recipe_ask is None:
-            cursors.stale(recipe_key)  # whatever answers this turn: a bare "next" after it is not the recipe's
+        if cursors is not None:  # whatever else answers this turn: a bare "next" after it does not mean this
+            cursors.new_turn(recipe_key, keep=recipe_ask is not None)
         _offer_store: OfferStore | None = getattr(self.assistant, "offer_store", None)
         _offer_key: OfferKey | None = getattr(self.assistant, "offer_key", None)
         _form_store: FormStore | None = getattr(self.assistant, "form_store", None)
@@ -1370,7 +1371,13 @@ class HouseholdAgent(Agent):
                 if cancel.is_set() or not still_valid():
                     raise TurnCancelled("turn cancelled")
                 if routed is not None:
-                    if getattr(self.assistant, "pending_offer", None) is not None:
+                    if forgetting is not None and forgetting.has_line:  # the route only found it: the core's own question is the reply
+                        if (forgetting.asked is not None and (forgetting.asked.private or forgetting.asked.local)) or forgetting.touched_private:
+                            turn_log.private_context = True
+                            turn_log.core_private_reply = True
+                        turn_log.must_hear = forgetting.put = True
+                        routed = forgetting.line(after_words=False)
+                    elif getattr(self.assistant, "pending_offer", None) is not None:
                         turn_log.must_hear = True
                     # As after the model's own call: a speaker asked for few words says nothing about what is heard.
                     elif (getattr(self.assistant, "reply_max_words", None) is not None and routed_out
@@ -1564,7 +1571,10 @@ class HouseholdAgent(Agent):
             if not invited and not game.settles(command) and (
                 (phase is not None and not game.paused()) or any(word in command.lower() for word in ("game", "question", "stoppard"))
             ):
-                decision_json = game_json(
+                if phase is None and (addr := getattr(self.assistant, "skill_router", None)) is not None:
+                    intent = pick_listed(addr, command, OPENINGS, OPENINGS_ASK, decision=decision, cancel=cancel,
+                                         remaining_s=t0 + deadline_s - time.perf_counter())
+                decision_json = {"intent": intent} if intent is not None else game_json(
                     'Classify the speaker’s intent for the Game of Questions. This is a routing decision, not a reply. '
                     'Use start_shared when the speaker wants TWO HUMAN players using one phone, microphone, or device, '
                     'even if the request includes a long explanation of previous trouble. '

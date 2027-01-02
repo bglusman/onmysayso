@@ -1205,7 +1205,7 @@ def _run_skill_body(
         chosen, args, command=command, registry=registry, ctx=ctx, decision=decision, still_valid=still_valid,
         cancel=cancel, on_tool=on_tool, turn_log=turn_log, on_result=on_result,
     )
-    if cancel.is_set() or not still_valid():
+    if cancel.is_set() or not still_valid() or _handed_back(chosen, result, ctx):
         return None
     if dispatched is not None and result.status is SkillStatus.OK:
         dispatched.append((args, None if _only_asks(result) else result))
@@ -1572,7 +1572,7 @@ def run_routed_skill(
             chosen, args, command=command, registry=registry, ctx=ctx, decision=decision, still_valid=still_valid,
             cancel=cancel, on_tool=on_tool, turn_log=turn_log, on_result=on_result,
         )
-        if cancel.is_set() or not still_valid():
+        if cancel.is_set() or not still_valid() or _handed_back(chosen, result, ctx):
             return None
         if result.status is SkillStatus.OK:
             dispatched.append((args, None if _only_asks(result) else result))
@@ -1598,3 +1598,12 @@ def run_routed_skill(
         else:
             offer_store.clear(offer_key)
     return spoken
+
+
+def pick_listed(router: SkillRouter, command: str, options: Mapping[str, str], instructions: str, *,
+                decision: TurnDecision, cancel: CancelHandle, remaining_s: float | None) -> str | None:
+    """One key of a fixed list, picked by the decision model under this turn's gate; ``None`` to go on without it."""
+    if not decision.hosted_allowed and router.local_client is None:
+        return None
+    return router.choose_option(command, options, instructions=instructions, decision=decision, cancel=cancel,
+                                remaining_s=remaining_s, stage="pick")
