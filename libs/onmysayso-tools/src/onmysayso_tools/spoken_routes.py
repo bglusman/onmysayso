@@ -133,11 +133,17 @@ _ABOUT = re.compile(
     r"what do you (?:remember|know|have saved) (?:about|on)|"
     r"(?:read|tell) me (?:my|the) notes? (?:about|on)|"
     r"(?:find|search|check) (?:my|the) notes? (?:for|about|on))[ ,:]*", re.I)
-_RECALL_CUE = re.compile(r"\b(?:remember|told you|tell you|said|note|notes|saved|asked you)\b", re.I)
+# Only an ask that is plainly about a saved note: "what did I say about ..." may mean an earlier conversation, which the
+# chat model searches and answers.
+_RECALL_CUE = re.compile(
+    r"\b(?:(?:my|the|any) notes? (?:about|on|for)|saved (?:about|on)|ask(?:ed)? you to (?:remember|note))\b", re.I)
 
 
 def _topics(text: str) -> tuple[str, ...]:
     return candidates(text, _ABOUT) if _RECALL_CUE.search(plain_apostrophes(text)) else ()
+
+
+_NO_NOTE = "no_saved_note"
 
 
 def _recall(args: Mapping[str, Any], ctx: ToolContext, call: Call) -> SkillResult:
@@ -145,14 +151,14 @@ def _recall(args: Mapping[str, Any], ctx: ToolContext, call: Call) -> SkillResul
     if went_wrong(out):
         return SkillResult(SkillStatus.FAILED, value=out, reason=str(out))
     if str(out) == NOTHING_REMEMBERED:
-        return SkillResult(SkillStatus.OK, value=f"I have nothing saved about {args['query']}.")
+        return SkillResult(SkillStatus.REFUSED, reason=_NO_NOTE)
     try:
         hits = json.loads(str(out))
         saved = [str(h["text"]).strip().rstrip(".") for h in hits if h.get("kind") != "utterance" and h.get("kind") != "assistant"]
     except (ValueError, TypeError, AttributeError, KeyError):
         return SkillResult(SkillStatus.FAILED, reason="unreadable_memory")
     if not saved:
-        return SkillResult(SkillStatus.OK, value=f"I have no saved note about {args['query']}.")
+        return SkillResult(SkillStatus.REFUSED, reason=_NO_NOTE)
     said = ". ".join(s[:_MOST_SPOKEN] for s in saved[:3])
     return SkillResult(SkillStatus.OK, value=f"I have this saved: {said}.", private=True)
 
@@ -161,11 +167,12 @@ RECALL_SKILL = Skill(
     name="recall_note",
     title="Memory",
     description="Answer what the speaker saved or told the assistant before about a topic.",
-    examples=("what did I ask you to remember about the spare key", "do you remember where I put the passport"),
+    examples=("what did I ask you to remember about the spare key", "find my note about the passport"),
     read_args=_no_args,
     run=None,
     tool="memory_search",
     through=_recall,
+    hands_back=lambda result, _settings: result.reason == _NO_NOTE,
     speak=speak_tool_result,
     cap=Cap.MEMORY_READ,
     choice=_free_text(_topics, "query", "Look up",
@@ -235,23 +242,38 @@ def _speak_search(result: SkillResult) -> str:
     return f"From the web, {title[:120]}: {snippet[:_MOST_SPOKEN]}"
 
 
-WEB_SKILL = Skill(
-    name="web_lookup",
-    title="Web Search and Fetch",
-    description="Search the web when the speaker asks to search, google or look something up online. Not reading one "
-    "named web page, not recipes, not the weather.",
-    examples=("search the web for sourdough starter ratios", "google the opening hours of the science museum"),
-    read_args=_no_args,
-    run=None,
-    tool="web_search",
-    speak=_speak_search,
-    cap=Cap.WEB_EGRESS,
-    choice=_free_text(_queries, "query", "Search for",
-                      "Which text is the search query, without the command words? Choose 'none' if they did not ask "
-                      "for a web search, or want more than search results."),
-    egress=True, allow_private=False, allow_guest=True, allow_child=False,
-    llm=SkillLlm.SOMETIMES, decision_model=True,
-)
+def make_web_skill(*, read_first_result: bool = False) -> Skill:
+    """By default the chat model searches and sums up, as before: the skill can be picked and offers no query of its own.
+    With ``read_first_result`` code sends the query and reads the first result out."""
+    return Skill(
+        name="web_lookup",
+        title="Web Search and Fetch",
+        description="Search the web when the speaker asks to search, google or look something up online. Not reading one "
+        "named web page, not recipes, not the weather.",
+        examples=("search the web for sourdough starter ratios", "google the opening hours of the science museum"),
+        read_args=_no_args,
+        run=None,
+        tool="web_search",
+        speak=_speak_search,
+        cap=Cap.WEB_EGRESS,
+        choice=None if not read_first_result else _free_text(_queries, "query", "Search for",
+                          "Which text is the search query, without the command words? Choose 'none' if they did not ask "
+                          "for a web search, or want more than search results."),
+        egress=True, allow_private=False, allow_guest=True, allow_child=False,
+        llm=SkillLlm.SOMETIMES if read_first_result else SkillLlm.ALWAYS, decision_model=True,
+    )
+
+
+WEB_SKILL = make_web_skill()
+
+
+def parse_web_settings(raw: Any) -> dict[str, bool]:
+    """``skills.web_lookup``: only ``read_first_result`` (true or false, default false)."""
+    if raw is None:
+        return {"read_first_result": False}
+    if not isinstance(raw, Mapping) or set(raw) - {"read_first_result"} or not isinstance(raw.get("read_first_result", False), bool):
+        raise ValueError("skills.web_lookup takes only read_first_result (true or false)")
+    return {"read_first_result": raw.get("read_first_result", False)}
 
 # ------------------------------------------------------------------------------------------- other home devices
 

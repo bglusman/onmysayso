@@ -14,6 +14,7 @@ import os
 import sys
 import tempfile
 from collections import defaultdict
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -75,7 +76,8 @@ def measure(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> dict[str, tuple[
     for i, case in enumerate((*PHRASE_TABLE, *MORE)):
         (tmp_path / str(i)).mkdir()
         with monkeypatch.context() as patch:
-            out[case.ability].append((case.phrase, _handled(tmp_path / str(i), patch, case)))
+            # every setting at its default: what a household that changed nothing gets
+            out[case.ability].append((case.phrase, _handled(tmp_path / str(i), patch, replace(case, read_first=False))))
     return {a: (sum(ok for _, ok in rows), len(rows), [p for p, ok in rows if not ok]) for a, rows in out.items()}
 
 
@@ -87,7 +89,7 @@ def report(shares: dict[str, tuple[int, int, list[str]]]) -> str:
 
 # The least each newly routed skill handles of the whole corpus above. Raise when code learns more phrasings.
 FLOOR = {
-    "time": 10, "memory": 9, "forget": 5, "web_search": 7, "other_devices": 8, "recipe": 7, "socratic": 6,
+    "time": 10, "memory": 9, "forget": 5, "other_devices": 8, "recipe": 7, "socratic": 6,
     "listening_mode": 6, "questions_game": 7,
 }
 

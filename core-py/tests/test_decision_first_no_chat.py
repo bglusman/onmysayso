@@ -53,6 +53,7 @@ class PhraseCase:
     expect: str = ""  # part of the reply that shows the thing was really done
     before: str = ""  # an earlier turn of the same call
     listening: str = ""  # what the voice call says it is doing now
+    read_first: bool = False  # skills.web_lookup.read_first_result, off by default
 
 
 # Every ability with decision_model=True in skill_index must have at least 5 distinct everyday phrasings here.
@@ -156,8 +157,12 @@ PHRASE_TABLE: tuple[PhraseCase, ...] = (
 )
 
 
-def _say(ability: str, skill: str, phrase: str, expect: str, pick: str = "", **more: str) -> PhraseCase:
+def _say(ability: str, skill: str, phrase: str, expect: str, pick: str = "", **more: Any) -> PhraseCase:
     return PhraseCase(ability, skill, phrase, pick=pick, expect=expect, **more)
+
+
+def _read(ability: str, skill: str, phrase: str, expect: str, pick: str = "") -> PhraseCase:
+    return _say(ability, skill, phrase, expect, pick, read_first=True)
 
 
 _FIND_PANCAKES = "find a recipe for pancakes"
@@ -178,7 +183,7 @@ PHRASE_TABLE += (
          "the plumber comes on Friday"),
     _say("memory", "remember_note", "the paint is in the shed, remember that", "Remembered", "the paint is in the shed"),
     _say("memory", "recall_note", "what did I ask you to remember about the spare key", "in the drawer", "the spare key"),
-    _say("memory", "recall_note", "do you remember where the ladder is", "behind the shed", "the ladder is"),
+    _say("memory", "recall_note", "find my note about the ladder", "behind the shed", "the ladder"),
     # forget
     _say("forget", "forget_note", "forget what I told you about the dentist", "Shall I forget", "the dentist"),
     _say("forget", "forget_note", "delete my note about the spare key", "Shall I forget", "the spare key"),
@@ -186,12 +191,12 @@ PHRASE_TABLE += (
     _say("forget", "forget_note", "get rid of my note about the dentist please", "Shall I forget", "the dentist"),
     _say("forget", "forget_note", "scrap what I said about the spare key", "Shall I forget", "the spare key"),
     # web search
-    _say("web_search", "web_lookup", "search the web for sourdough starter ratios", "From the web", "sourdough starter ratios"),
-    _say("web_search", "web_lookup", "google the opening hours of the science museum", "From the web",
+    _read("web_search", "web_lookup", "search the web for sourdough starter ratios", "From the web", "sourdough starter ratios"),
+    _read("web_search", "web_lookup", "google the opening hours of the science museum", "From the web",
          "the opening hours of the science museum"),
-    _say("web_search", "web_lookup", "look up how tall a giraffe is", "From the web", "how tall a giraffe is"),
-    _say("web_search", "web_lookup", "search online for bus times to the city", "From the web", "bus times to the city"),
-    _say("web_search", "web_lookup", "can you find out who painted the night watch online", "From the web",
+    _read("web_search", "web_lookup", "look up how tall a giraffe is", "From the web", "how tall a giraffe is"),
+    _read("web_search", "web_lookup", "search online for bus times to the city", "From the web", "bus times to the city"),
+    _read("web_search", "web_lookup", "can you find out who painted the night watch online", "From the web",
          "who painted the night watch"),
     # other home devices
     _say("other_devices", "home_devices", "turn off the den fan", "den fan off"),
@@ -496,6 +501,8 @@ def _run_gateway_phrase(
         "recipes": {"file": str(recipe_file)},
         "decisions": {"router": "gemini-decision-2"},
     }
+    if case.read_first:
+        raw["skills"] = {"web_lookup": {"read_first_result": True}}
     monkeypatch.setenv("BOOKS_TEST_PW", "stub-books-value")
     hh_cfg = parse_config(raw)
     cfg = build_household_config(hh_cfg, decision_client=dec_client)

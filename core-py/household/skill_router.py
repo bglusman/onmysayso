@@ -1201,7 +1201,7 @@ def _run_skill_body(
         chosen, args, command=command, registry=registry, ctx=ctx, decision=decision, still_valid=still_valid,
         cancel=cancel, on_tool=on_tool, turn_log=turn_log, on_result=on_result,
     )
-    if cancel.is_set() or not still_valid():
+    if cancel.is_set() or not still_valid() or _handed_back(chosen, result, ctx):
         return None
     if dispatched is not None and result.status is SkillStatus.OK:
         dispatched.append((args, None if _only_asks(result) else result))
@@ -1561,7 +1561,7 @@ def run_routed_skill(
             chosen, args, command=command, registry=registry, ctx=ctx, decision=decision, still_valid=still_valid,
             cancel=cancel, on_tool=on_tool, turn_log=turn_log, on_result=on_result,
         )
-        if cancel.is_set() or not still_valid():
+        if cancel.is_set() or not still_valid() or _handed_back(chosen, result, ctx):
             return None
         if result.status is SkillStatus.OK:
             dispatched.append((args, None if _only_asks(result) else result))

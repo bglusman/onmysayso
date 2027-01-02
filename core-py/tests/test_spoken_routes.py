@@ -11,7 +11,7 @@ from typing import Any
 import pytest
 from onmysayso_tools.builtin_routes import load_builtin_routes
 from onmysayso_tools.skill_spec import SkillRegistry, safe_prepare_choice, safe_read_args
-from onmysayso_tools.spoken_routes import CLOCK_SKILL, make_devices_skill
+from onmysayso_tools.spoken_routes import CLOCK_SKILL, make_devices_skill, make_web_skill
 from onmysayso_tools.trims import candidates
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -22,7 +22,7 @@ from household.policy import decide_turn
 
 GROUPS = ("clock", "memory", "web", "devices", "recipes", "listening", "learning", "game")
 SKILLS = load_builtin_routes(GROUPS)
-BY_NAME = {s.name: s for s in SKILLS}
+BY_NAME = {s.name: s for s in SKILLS} | {"web_lookup": make_web_skill(read_first_result=True)}
 
 
 def _permitted(**turn: Any) -> set[str]:
@@ -80,6 +80,10 @@ def test_a_trailing_time_is_offered_both_ways_and_a_negation_is_never_cut() -> N
     ("forget_note", "forget it"),
     ("forget_note", "cancel the pasta timer"),
     ("recall_note", "what is the capital of France"),
+    ("recall_note", "what did I say about the ladder"),
+    ("recall_note", "where did I tell you the spare key was"),
+    ("recall_note", "do you remember where the ladder is"),
+    ("recall_note", "what did I say about the note from school"),
     ("web_lookup", "what is the capital of France"),
     ("web_lookup", "find my reading glasses"),
     ("recipe_steps", "next"),
@@ -166,3 +170,26 @@ def test_starting_learning_mode_leaves_a_paused_game() -> None:
     assert LEARNING_SKILL.run is not None
     LEARNING_SKILL.run({"mode": "start"}, SimpleNamespace(assistant=SimpleNamespace(socratic=session, questions=game)))  # type: ignore[arg-type]
     assert done == ["left", {"on": True}]
+
+
+def test_a_web_search_is_the_chat_models_unless_the_household_chose_the_readout(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from onmysayso_tools.skill_spec import SkillLlm
+
+    default = load_builtin_routes(("web",))[0]
+    assert default.llm is SkillLlm.ALWAYS and default.choice is None
+    case = rig._say("web_search", "web_lookup", "search the web for giraffes", "", "giraffes")
+    spoken, hosted, local, _ = _turn(tmp_path, monkeypatch, case)
+    assert hosted.requests or local.requests
+    assert "From the web" not in spoken
+
+
+@pytest.mark.parametrize("topic", ["the passport", "the car"])  # no note at all, and only something said in passing
+def test_recall_with_no_saved_note_goes_to_the_chat_model(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, topic: str,
+) -> None:
+    case = rig._say("memory", "recall_note", f"find my note about {topic}", "", topic)
+    spoken, hosted, local, _ = _turn(tmp_path, monkeypatch, case)
+    assert hosted.requests or local.requests, spoken
+    assert "saved" not in spoken, spoken

@@ -144,7 +144,7 @@ ABILITY_TABLE: tuple[AbilityDescription, ...] = (
                        ("web_search", "fetch_url"), Cap.WEB_EGRESS, True,
                        egress_note="Your search query or requested public URL leaves the house.",
                        allow_private=False, allow_child=False, maturity=_T,
-                       llm=SkillLlm.SOMETIMES, decision_model=True),
+                       llm=SkillLlm.ALWAYS, decision_model=True),
     AbilityDescription("media", "Music, Radio and Audiobooks", "play music",
                        "Play music, radio, and Audiobookshelf audiobooks on configured speakers and control playback.",
                        ("play jazz in the living room", "pause the music", "play me an audiobook"),

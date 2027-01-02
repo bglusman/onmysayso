@@ -15,7 +15,7 @@ from onmysayso_tools.media_skill import MEDIA_SKILL, parse_music_settings
 from onmysayso_tools.skill_spec import Skill
 from onmysayso_tools.spoken_routes import (
     CLOCK_SKILL, FORGET_SKILL, GAME_SKILL, LEARNING_SKILL, LISTENING_SKILL, RECALL_SKILL, RECIPE_SKILL, REMEMBER_SKILL, WEB_SKILL,
-    make_devices_skill,
+    make_devices_skill, make_web_skill, parse_web_settings,
 )
 from onmysayso_tools.timer_routes import TIMER_ROUTES
 from onmysayso_tools.weather_skill import WEATHER_SKILL
@@ -48,6 +48,7 @@ BUILTIN_ROUTE_NAMES: tuple[str, ...] = tuple(BUILTIN_ROUTE_GROUPS)
 _SETTINGS_PARSERS: dict[str, Any] = {
     "lists": parse_list_settings,
     MEDIA_SKILL.name: parse_music_settings,
+    WEB_SKILL.name: parse_web_settings,
 }
 
 
@@ -88,6 +89,9 @@ def load_builtin_routes(
             out.append(make_lights_skill(send_targets=(target_picker == "model")))
         elif name == "devices":
             out.append(make_devices_skill(send_targets=(target_picker == "model")))
+        elif name == "web":
+            raw = skill_settings.get(WEB_SKILL.name) if isinstance(skill_settings, Mapping) else None
+            out.append(make_web_skill(**parse_web_settings(raw)))
         elif name == "lists":
             raw = skill_settings.get("lists") if isinstance(skill_settings, Mapping) else None
             settings = raw if isinstance(raw, ListSettings) else parse_list_settings(raw)

@@ -19,7 +19,7 @@ In "Who may by default", "household" means an unidentified shared-room turn befo
 | Other Home Devices | "what is the office temperature"; "turn off the den fan"; "check the front door sensor" | yes | sometimes | grown-up, teen, household, guest | No extra data sent by this ability. | in daily use (as of 2026-12-28) |
 | Memory | "remember that the spare key is in the drawer"; "what did I ask you to remember" | yes | sometimes | grown-up, teen | No extra data sent by this ability. | tests only |
 | Forget | "forget what I told you about the dentist"; "forget my note from yesterday" | yes | sometimes | grown-up, teen | No extra data sent by this ability. | tests only |
-| Web Search and Fetch | "search the web for sourdough starter ratios"; "read example dot com to me" | yes | sometimes | grown-up, guest (not on private turns) | Your search query or requested public URL leaves the house. | tests only |
+| Web Search and Fetch | "search the web for sourdough starter ratios"; "read example dot com to me" | yes | always | grown-up, guest (not on private turns) | Your search query or requested public URL leaves the house. | tests only |
 | Music, Radio and Audiobooks | "play jazz in the living room"; "pause the music"; "play me an audiobook" | yes | sometimes | grown-up, teen, household, guest (not on private turns) | Music search goes to Spotify or Music Assistant (needs web egress); playback controls and Audiobookshelf stay local. | in daily use (as of 2026-12-28) |
 | Recipes | "find a recipe for arrabiata"; "what ingredients do I need for pancakes"; "next step" | yes | sometimes | grown-up, guest (not on private turns) | The dish name leaves the house for TheMealDB if it is not in your household recipe file. | tests only |
 | Multi-step Actions | "check the weather and set a timer if it is sunny" | no | always | grown-up, teen, household, guest (not on private turns) | No extra data sent by this ability. | tests only |
@@ -122,7 +122,7 @@ Search the web via Brave or DuckDuckGo HTML and fetch readable text from public 
 
 - **Try saying:** "search the web for sourdough starter ratios"; "read example dot com to me"
 - **Decision model:** yes
-- **Chat LLM:** sometimes
+- **Chat LLM:** always
 - **Who may by default:** grown-up, guest (not on private turns)
 - **What leaves the house:** Your search query or requested public URL leaves the house.
 - **Tested:** tests only
