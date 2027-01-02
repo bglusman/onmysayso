@@ -1990,6 +1990,9 @@ class HouseholdBrain:
         cfg.state_dir.mkdir(parents=True, exist_ok=True)
         self._records: dict[str, DeviceRecord] = cfg.device_records()
         self._language, self._people = cfg.language, dict(cfg.people)
+        if self._language is None or not self.english_replies:
+            log.warning('"private" and "off the record" are recognised only in English: said in another language, a turn is '
+                        'remembered and sent as a normal one (a device with "default_mode": "private" needs no phrase)')
         self._household_words: tuple[str, ...] = cfg.words
         n_private = sum(1 for p in cfg.people.values() if p.words)
         if self._household_words or n_private:
@@ -2317,6 +2320,11 @@ class HouseholdBrain:
     def voice_newcomer_default_kind(self) -> str:
         """The most a voice-introduced person counts as."""
         return self._cfg.gateway.voice_newcomer_default_kind
+
+    @property
+    def english_replies(self) -> bool:
+        """False only when a language other than English is named: voice clients then leave replies as written."""
+        return self._language is None or "english" in self._language.lower().split()
 
     @property
     def router_features(self) -> tuple[str, ...]:
