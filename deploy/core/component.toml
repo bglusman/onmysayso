@@ -203,17 +203,35 @@ undo = "none"
 leaves_behind = "uv inside tools_dir (removed with the tools-venv step)"
 timeout = 600
 after = ["tools-venv"]
+# The new commit is built beside the code in use first, so that a host where it cannot be built keeps running what it has.
+[[install]]
+id = "prebuild-source"
+kind = "staging"
+dest = "${tools_dir}/next-core"
+commit = "${commit}"
+after = ["uv"]
+[[install]]
+id = "prebuild"
+kind = "run"
+argv = [["rm", "-rf", "--", "${tools_dir}/next-core-venv"], ["env", "UV_PROJECT_ENVIRONMENT=${tools_dir}/next-core-venv", "UV_PYTHON_INSTALL_DIR=${tools_dir}/python", "${tools_dir}/bin/uv", "sync", "--project", "${tools_dir}/next-core", "--frozen", "--no-default-groups", "--package", "web-client", "--package", "onmysayso-tools", "--package", "onmysayso-voice", "--package", "onmysayso-lua", "--package", "onmysayso-programs", "--package", "onmysayso-memory", "--package", "onmysayso-protocol", "--package", "onmysayso-client", "--package", "onmysayso-books"], ["rm", "-rf", "--", "${tools_dir}/next-core-venv"], ["sh", "-c", "printf '%s\\n' \"$1\" > \"$2\"", "sh", "${commit}", "${tools_dir}/next-core.built"]]
+check = ["sh", "-c", "[ \"$(cat \"$1\" 2>/dev/null)\" = \"$2\" ]", "sh", "${tools_dir}/next-core.built", "${commit}"]
+undo = "none"
+leaves_behind = "the staged copy in tools_dir and uv's download cache"
+timeout = 1800
+after = ["prebuild-source"]
 [[install]]
 id = "source"
 kind = "tree"
 dest = "${app_dir}"
 commit = "${commit}"
+after = ["prebuild"]
 [[install]]
 id = "venv"
 kind = "run"
 # uv keeps its managed Python under the installing user's home by default, which the hardened unit cannot see
 # (ProtectHome); UV_PYTHON_INSTALL_DIR puts the interpreter beside the tools, readable by the service.
-argv = [["rm", "-rf", "--", "${app_dir}/.venv"], ["env", "UV_PYTHON_INSTALL_DIR=${tools_dir}/python", "${tools_dir}/bin/uv", "sync", "--project", "${app_dir}", "--frozen", "--no-default-groups", "--package", "web-client", "--package", "onmysayso-tools", "--package", "onmysayso-voice", "--package", "onmysayso-lua", "--package", "onmysayso-programs", "--package", "onmysayso-memory", "--package", "onmysayso-protocol", "--package", "onmysayso-client", "--package", "onmysayso-books"], ["sh", "-c", "printf '%s\\n' \"$1\" > \"$2\"", "sh", "${commit}", "${app_dir}/.venv/.synced-commit"]]
+# The old environment stays until the new one is built: uv builds every package before it takes any out.
+argv = [["sh", "-c", "if [ -e \"$1\" ] && ! readlink -f \"$1/bin/python\" | grep -q \"^$2/\"; then rm -rf -- \"$1\"; fi", "sh", "${app_dir}/.venv", "${tools_dir}/python"], ["env", "UV_PYTHON_INSTALL_DIR=${tools_dir}/python", "${tools_dir}/bin/uv", "sync", "--project", "${app_dir}", "--frozen", "--no-default-groups", "--package", "web-client", "--package", "onmysayso-tools", "--package", "onmysayso-voice", "--package", "onmysayso-lua", "--package", "onmysayso-programs", "--package", "onmysayso-memory", "--package", "onmysayso-protocol", "--package", "onmysayso-client", "--package", "onmysayso-books"], ["sh", "-c", "printf '%s\\n' \"$1\" > \"$2\"", "sh", "${commit}", "${app_dir}/.venv/.synced-commit"]]
 check = ["sh", "-c", "test -x \"$1\" && readlink -f \"$1\" | grep -q \"^$2/\" && [ \"$(cat \"$3\" 2>/dev/null)\" = \"$4\" ]", "sh", "${app_dir}/.venv/bin/python", "${tools_dir}/python", "${app_dir}/.venv/.synced-commit", "${commit}"]   # done only for this commit, so a new commit rebuilds the venv
 undo = ["rm", "-rf", "--", "${app_dir}/.venv"]
 creates = ["${app_dir}/.venv"]

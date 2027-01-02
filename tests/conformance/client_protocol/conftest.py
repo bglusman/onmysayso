@@ -23,6 +23,7 @@ import pytest
 sys.path.insert(0, str(Path(__file__).resolve().parent))  # ws_client.py; test dirs have no __init__ (importlib mode)
 sys.path.append(str(Path(__file__).resolve().parent.parent))
 from conformance_options import add_server_cmd_option
+from server_ports import reserve_port
 from ws_client import LOOPBACK_HOSTS, env_flag, host_of, page_origin
 
 
@@ -65,12 +66,6 @@ def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item
             item.add_marker(skip)
 
 
-def free_port() -> int:
-    with socket.socket() as s:
-        s.bind(("127.0.0.1", 0))
-        return s.getsockname()[1]
-
-
 def wait_listening(port: int, proc: subprocess.Popen[bytes], seconds: float = 20.0) -> None:
     end = time.monotonic() + seconds
     while time.monotonic() < end:
@@ -94,8 +89,9 @@ def server(request: pytest.FixtureRequest) -> Iterator[dict[str, Any]]:
     log = request.config.getoption("--server-log")
     proc: subprocess.Popen[bytes] | None = None
     logfile = None
+    port_lock = None  # kept while the server runs: no other test worker is given its port
     if not url:
-        port = free_port()
+        port, port_lock = reserve_port()
         logfile = tempfile.NamedTemporaryFile(prefix="server-", suffix=".log", delete=False)
         cmd_line = request.config.getoption("--server-cmd")
         cmd = ([a.replace("{port}", str(port)) for a in shlex.split(cmd_line)] if cmd_line else
@@ -110,6 +106,7 @@ def server(request: pytest.FixtureRequest) -> Iterator[dict[str, Any]]:
             proc.wait()  # reap it; the log is not kept for a server that never started
             logfile.close()
             Path(logfile.name).unlink(missing_ok=True)
+            port_lock.close()
             raise
         url, log = f"ws://127.0.0.1:{port}/ws", logfile.name
     if host_of(url) not in LOOPBACK_HOSTS and not request.config.getoption("--allow-non-loopback"):
@@ -134,6 +131,8 @@ def server(request: pytest.FixtureRequest) -> Iterator[dict[str, Any]]:
         if logfile is not None:
             logfile.close()
             Path(logfile.name).unlink(missing_ok=True)
+        if port_lock is not None:
+            port_lock.close()
 
 
 @pytest.fixture

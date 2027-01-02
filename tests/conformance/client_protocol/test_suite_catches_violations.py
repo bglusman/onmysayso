@@ -10,7 +10,7 @@ import sys
 from pathlib import Path
 
 import pytest
-from conftest import free_port
+from server_ports import free_port  # conftest.py has put its folder on the path
 from ws_client import env_flag, other_port_origin, page_origin
 
 HERE = Path(__file__).resolve().parent

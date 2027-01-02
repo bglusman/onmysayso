@@ -83,7 +83,9 @@ async def test_the_real_core_gives_each_voice_its_own_rights(tmp_path):
         await dev.wake()
         for n, lights in enumerate((0, 0, 1), 1):
             await dev.say(noise(0.6))
-            await until(lambda n=n: len(dev.heard) == n and dev.runs == n + 1, 15)
+            # The device listens again a moment before the core has noted that the reply was heard. Words said in that
+            # moment count as said over it, and these repeat the reply: its echo, which is not answered.
+            await until(lambda n=n: len(dev.heard) == n and dev.runs == n + 1 and not s.core.playing, 15)
             assert len(core.ha.requests) == lights
     finally:
         s.quit()

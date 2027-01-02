@@ -74,8 +74,8 @@ def pytest_generate_tests(metafunc: pytest.Metafunc) -> None:
 
 
 class _Browsers:
-    """One browser for all tests after each other. Playwright keeps a loop in this thread while it runs, and tests elsewhere start one of their
-    own: so it ends with the last test of this folder, and not with the last of the run as a fixture would."""
+    """One browser for all tests of a file after each other. Playwright keeps a loop in this thread and a process of its own while it runs,
+    and tests elsewhere start a loop of their own: so it ends with each file, and not with the last of the run."""
 
     driver: Any = None
     kind, opened = "", None
@@ -103,13 +103,11 @@ class _Browsers:
 OPEN = _Browsers()
 
 
-@pytest.hookimpl(wrapper=True)
-def pytest_runtest_teardown(item: pytest.Item, nextitem: pytest.Item | None) -> Iterator[None]:
-    try:
-        return (yield)
-    finally:
-        if nextitem is None or Path(__file__).parent not in nextitem.path.parents:
-            OPEN.stop()
+@pytest.fixture(autouse=True, scope="module")
+def _browser_ends_with_its_file() -> Iterator[None]:
+    """Before the root conftest.py looks for what a file left running: its check of the file was set up first, so it runs after this."""
+    yield
+    OPEN.stop()
 
 
 @pytest.fixture

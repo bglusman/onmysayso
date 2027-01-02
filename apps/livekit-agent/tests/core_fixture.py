@@ -28,6 +28,9 @@ from urllib.parse import urlsplit
 from aiohttp import web
 from onmysayso_voice.transport import Speaker, TurnCheck
 
+sys.path.append(str(Path(__file__).resolve().parents[3] / "tests" / "conformance"))
+from server_ports import free_port, reserve_port  # noqa: F401 - other tests take free_port from here
+
 ROOT = Path(__file__).resolve().parents[3]
 ENDPOINT = ROOT / "core-py" / "endpoint.py"
 GW_DEVICE_ID = "matrix-gw"
@@ -261,12 +264,6 @@ class FakeHA:
 # -------------------------------------------------------------------------- real core-py subprocess
 
 
-def free_port() -> int:
-    with socket.socket() as sock:
-        sock.bind(("127.0.0.1", 0))
-        return int(sock.getsockname()[1])
-
-
 def _wait_listening(port: int, proc: subprocess.Popen[bytes], seconds: float = 15.0) -> None:
     end = time.monotonic() + seconds
     while time.monotonic() < end:
@@ -297,7 +294,7 @@ class CoreProcess:
         self.token = token
         self.llm = FakeLLM()
         self.ha = FakeHA()
-        self.port = free_port()
+        self.port, self._port_lock = reserve_port()  # held until stop(): a restart uses the same port
         self.home_db: Path | None = None
         self.work_db: Path | None = None
         self.cfg_path = tmp_path / "household.json"
@@ -419,6 +416,7 @@ class CoreProcess:
             self.ha.answers.set()
             self.llm.stop()
             self.ha.stop()
+            self._port_lock.close()
 
 
 # -------------------------------------------------------------------------- scripted TurnChecker & stub WS server
