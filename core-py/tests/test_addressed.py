@@ -1358,3 +1358,27 @@ def test_unsure_wake_band_boundaries_and_lua_policy(tmp_path: Path) -> None:
         assert brain.take_ignored("@alice:example.org", "uw-7") is True
 
     asyncio.run(run())
+
+
+def test_speech_not_meant_for_the_assistant_is_not_counted_as_a_turn(tmp_path: Path) -> None:
+    """A skill's "undo that" ends with the next answered turn: talk in the room that was ignored must not end it."""
+
+    async def run() -> None:
+        noul = FakeNoulClient(0.9)
+        brain, _llm, dev, conn = _make_brain(tmp_path, noul=noul)
+        keys: list[Any] = []
+        count = brain._form_store.end_turn
+
+        def end_turn(key: Any, *, changed: bool) -> None:
+            keys.append(key)
+            count(key, changed=changed)
+
+        brain._form_store.end_turn = end_turn  # type: ignore[method-assign]
+        await _identify(brain, dev, conn)
+        await _say(brain, dev, conn, "what a day", turn_id="a1")
+        assert len(keys) == 1
+        noul.score = 0.01
+        assert await _say(brain, dev, conn, "did you see that game", turn_id="a2") == []
+        assert len(keys) == 1
+
+    asyncio.run(run())
