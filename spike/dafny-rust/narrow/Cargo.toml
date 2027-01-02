@@ -1,0 +1,17 @@
+# Spike. build.sh copies this beside the code `dafny translate rs` generates; it does not build in place.
+[package]
+name = "sayso-policy"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+# The generated code is its own crate and nothing from it is re-exported, so a caller of this crate cannot reach a
+# function whose precondition the generated code no longer checks.
+[dependencies]
+dafny_runtime = { path = "../runtime" }
+policy_gen = { package = "policy-gen", path = "../policy-gen" }
+
+[dev-dependencies]
+serde_json = "1"
+
+[workspace]

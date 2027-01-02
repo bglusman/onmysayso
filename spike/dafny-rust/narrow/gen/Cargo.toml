@@ -1,0 +1,13 @@
+# Spike. The library is `dafny translate rs` output (gen.rs), used unchanged.
+[package]
+name = "policy-gen"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[lib]
+name = "policy_gen"
+doctest = false
+
+[dependencies]
+dafny_runtime = { path = "../runtime" }
