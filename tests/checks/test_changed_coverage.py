@@ -5,6 +5,7 @@ from __future__ import annotations
 import re
 import shutil
 import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -83,6 +84,49 @@ def test_no_changed_python_runs_no_tests(tmp_path: Path, monkeypatch: pytest.Mon
     monkeypatch.delenv("GITHUB_STEP_SUMMARY", raising=False)
     assert changed_coverage.main(["--base", base, "--root", str(repo)]) == 0
     assert "No changed lines of Python" in capsys.readouterr().out
+
+
+def test_code_with_no_source_does_not_stop_the_report(tmp_path: Path) -> None:
+    """As PyAV's compiled modules do: code that names a file, relative to the working folder, that is not there."""
+    pytest.importorskip("coverage")
+    (tmp_path / "used.py").write_text("one = 1\ndef two():\n    return 2\n", encoding="utf-8")
+    (tmp_path / "never.py").write_text("three = 3\n", encoding="utf-8")
+    (tmp_path / "main.py").write_text(
+        "import used\nexec(compile('x = 1', 'generated/gone.py', 'exec'))\n", encoding="utf-8")
+    rc_file = tmp_path / "rc"
+    rc_file.write_text(f"[run]\nsource = {tmp_path}\ndata_file = {tmp_path / 'data'}\n", encoding="utf-8")
+    subprocess.run([sys.executable, "-m", "coverage", "run", f"--rcfile={rc_file}", "main.py"], cwd=tmp_path, check=True)
+    measured = changed_coverage._measured(["used.py"], rc_file, tmp_path / "out.json", tmp_path)
+    assert list(measured) == ["used.py"] and measured["used.py"]["missing_lines"] == [3]
+    assert changed_coverage._measured(["absent/x.py"], rc_file, tmp_path / "out.json", tmp_path) == {}
+    (tmp_path / "used.py").write_text("def broken(:\n", encoding="utf-8")
+    with pytest.raises(subprocess.CalledProcessError):  # any other failure still fails the job
+        changed_coverage._measured(["used.py"], rc_file, tmp_path / "out.json", tmp_path)
+
+
+def test_the_json_report_is_of_the_changed_files_and_only_no_data_is_forgiven(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The same without coverage.py, which the gate does not install."""
+    asked: list[list[str]] = []
+    said = [(0, ""), (1, "No data to report.\n"), (1, "No source for code: 'x.py'\n")]
+
+    def run(cmd: list[str], **_kw: object) -> subprocess.CompletedProcess[str]:
+        asked.append(cmd)
+        code, text = said[len(asked) - 1]
+        if not code:
+            Path(cmd[cmd.index("-o") + 1]).write_text('{"files": {"b.py": {}}}', encoding="utf-8")
+        return subprocess.CompletedProcess(cmd, code, text, "")
+
+    monkeypatch.setattr(changed_coverage.subprocess, "run", run)
+    def measured() -> object:
+        return changed_coverage._measured({"b.py", "a.py"}, tmp_path / "rc", tmp_path / "out.json", tmp_path)
+
+    assert measured() == {"b.py": {}}
+    assert f"--include={tmp_path / 'a.py'},{tmp_path / 'b.py'}" in asked[0]
+    assert measured() == {}
+    with pytest.raises(subprocess.CalledProcessError):
+        measured()
 
 
 def test_the_workflow_reports_and_is_no_gate() -> None:

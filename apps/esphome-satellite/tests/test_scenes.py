@@ -764,6 +764,17 @@ async def wait_idle(rig: SceneRig, within_s: float = 4.0) -> None:
     await until(lambda: rig.dev.state == "IDLE" and rig.transport.phase is Phase.IDLE, within_s)
 
 
+async def said_or_mic_closed(rig: SceneRig, pred: Callable[[], bool], within_s: float) -> None:
+    """``until``, but where nothing came because the microphone closed, say that: on a slow machine (coverage) ``wait_listening``
+    can still see the turn before it open, and the closing is then first noticed as a reply that never comes."""
+    try:
+        await until(pred, within_s)
+    except AssertionError as e:
+        if rig.dev.state == "IDLE":
+            raise _IntroMicClosed(f"mic closed, so what was said next was never heard: {e}") from e
+        raise
+
+
 # ============================================================================
 # Scene (a): an adult introduces a newcomer; every question gets its answer heard
 # ============================================================================
@@ -829,7 +840,7 @@ async def test_scene_a_adult_introduces_newcomer_every_question_heard(
         runs_before = rig.dev.runs
         said_before = len(rig.tts.said)
         await rig.speak(Step(consent_who, "Yes.", wake=False, seconds=2.0))
-        await until(lambda: len(rig.tts.said) == said_before + 1, 4.0)
+        await said_or_mic_closed(rig, lambda: len(rig.tts.said) == said_before + 1, 4.0)
         try:
             await wait_listening(rig, after_runs=0 if barge_in else runs_before)
         except AssertionError as e:
@@ -840,7 +851,7 @@ async def test_scene_a_adult_introduces_newcomer_every_question_heard(
             runs_before = rig.dev.runs
             said_before = len(rig.tts.said)
             await rig.speak(Step("robin", answer, wake=False, seconds=6.5))
-            await until(lambda n=said_before + 1: len(rig.tts.said) >= n, 5.0)
+            await said_or_mic_closed(rig, lambda n=said_before + 1: len(rig.tts.said) >= n, 5.0)
             if "I know your voice now" in rig.tts.said[-1]:
                 break
             try:
@@ -851,7 +862,7 @@ async def test_scene_a_adult_introduces_newcomer_every_question_heard(
                 assert not child and "robin" not in ProfileStore.load(rig.profiles).roles
                 rig.stt.texts[:] = ["Yes.", "What time is it?"]  # not every answer was needed
                 await rig.speak(Step("maya", "Yes.", wake=False, seconds=2.0))
-                await until(lambda: "I know your voice now" in rig.tts.said[-1], 5.0)
+                await said_or_mic_closed(rig, lambda: "I know your voice now" in rig.tts.said[-1], 5.0)
                 break
 
         store = ProfileStore.load(rig.profiles)
@@ -864,7 +875,7 @@ async def test_scene_a_adult_introduces_newcomer_every_question_heard(
         except AssertionError as e:
             raise _IntroMicClosed(f"mic closed before the follow-up: {e}") from e
         await rig.speak(Step("robin", "What time is it?", wake=False, seconds=2.0))
-        await until(lambda: len(rig.bridge.turns) == 1, 4.0)
+        await said_or_mic_closed(rig, lambda: len(rig.bridge.turns) == 1, 4.0)
         assert rig.bridge.turns[0]["account"] == ROBIN
     finally:
         await rig.stop()
