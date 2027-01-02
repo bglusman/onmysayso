@@ -22,6 +22,7 @@ dev = [
     # Workflow syntax/security linters (PyPI-installable without Go/Rust toolchains). Upload dates in uv.lock
     # (live release check unavailable offline): actionlint-py 1.7.12.25 (2026-09-22), zizmor 1.34.0 (2026-12-29).
     "actionlint-py>=1.7.12.25",
+    "hypothesis>=6",  # property tests of the code that reads spoken words
     "pyright[nodejs]==1.1.414",
     "pytest>=8",
     "pytest-xdist>=3.9.0",
