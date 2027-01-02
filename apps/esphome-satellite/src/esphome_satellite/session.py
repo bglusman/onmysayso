@@ -132,7 +132,8 @@ class Session:
             person_picker=picker, open_room=True, barge_words=cfg.barge_in_min_words if cfg.barge_in else 0,
             barge_pause=False,  # the firmware cannot pause a reply: it plays on until there are words
             reply_target_words=cfg.target_words, reply_detail_words=cfg.detail_words,
-            stream_first_sentence=cfg.stream_first_sentence, unfinished_wait_s=unfinished_wait_s, on_event=self._event)
+            stream_first_sentence=cfg.stream_first_sentence, unfinished_wait_s=unfinished_wait_s, on_event=self._event,
+            announce_wait_s=cfg.announce_wait_s)
         self.transport.on_cut, self.transport.floor = self.core.interrupt, self.core.floor
         self.transport.more_to_hear = self.core.has_more_to_hear
         self.transport.on_abandon = self.core.abandon

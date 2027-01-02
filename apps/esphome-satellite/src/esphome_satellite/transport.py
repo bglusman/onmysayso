@@ -364,6 +364,11 @@ class EspTransport(Transport):
             log.info("playback mode: closing the microphone that nobody asked to open")
             self._end_run()
 
+    def awaiting_command(self) -> bool:
+        """The microphone is open after the wake word or the button and nothing has answered yet, or somebody is speaking into it.
+        Not a follow-up window in which nobody speaks: nothing was asked there."""
+        return self.phase is Phase.LISTENING and (self._spoke or (self._asked and not self._said))
+
     # -- what the voice loop tells us ----------------------------------------------------------------------------------------
     def turn_started(self) -> None:
         self._turns += 1

@@ -40,7 +40,7 @@ _KEYS = {
     "core": None,  # checked by ``core_section``
     "stt": set(STT_KEYS),
     "tts": set(TTS_KEYS),
-    "listening": {"listen_s", "conversation_max_s", "unfinished_wait_s", "vad_gain_db", "models_dir",
+    "listening": {"listen_s", "conversation_max_s", "unfinished_wait_s", "announce_wait_s", "vad_gain_db", "models_dir",
                   "phrases", "barge_in", "barge_in_ms", "barge_in_min_words",
                   "turn_silence_s", "turn_detector", "voxturn_model_dir", "turn_detector_eot_threshold", "turn_detector_min_silence_ms"},
     "while_playing": None,  # checked by ``playback_settings``
@@ -82,6 +82,7 @@ class Config:
     playback: PlaybackSettings = field(default_factory=PlaybackSettings)
     unknown_ceiling: Tier = Tier.RESTRICTED  # with [people]: what an unclear or unknown voice may do
     phrases: tuple[str, ...] = DEFAULT_PHRASES
+    announce_wait_s: float = 30.0  # an announcement waits this long at most while something is said to the assistant (0: not at all)
 
     def speakers(self, roles: Mapping[str, Role] | None = None,
                  introduced: Mapping[str, str] | None = None) -> list[Speaker]:
@@ -165,6 +166,7 @@ def parse_config(raw: dict[str, Any]) -> Config:
     listen = number(listening, "listen_s", "[listening] listen_s", 7.0, float, errors, positive=True)
     longest = number(listening, "conversation_max_s", "[listening] conversation_max_s", 300.0, float, errors, positive=True)
     unfinished = number(listening, "unfinished_wait_s", "[listening] unfinished_wait_s", 0.8, float, errors, minimum=0)
+    announce_wait = number(listening, "announce_wait_s", "[listening] announce_wait_s", 30.0, float, errors, minimum=0)
     gain = number(listening, "vad_gain_db", "[listening] vad_gain_db", 15.0, float, errors, minimum=0)
     if gain > 25:  # more than this clips a voice nearby so hard that the detector loses it
         errors.append("[listening] vad_gain_db must be between 0 and 25")
@@ -188,7 +190,7 @@ def parse_config(raw: dict[str, Any]) -> Config:
         host=host, port=port, key_env=str(dev.get("key_env") or "") or None, wake_words=wake_words,
         audio_port=audio_port, room=name, private=kind == "private", account=account, core=core, stt=hearing.endpoint,
         stt_language=hearing.language, tts=speaking.endpoint, tts_voice=speaking.voice,
-        tts_sample_rate=speaking.sample_rate, listen_s=listen, conversation_max_s=longest, unfinished_wait_s=unfinished, vad_gain_db=gain,
+        tts_sample_rate=speaking.sample_rate, listen_s=listen, conversation_max_s=longest, unfinished_wait_s=unfinished, announce_wait_s=announce_wait, vad_gain_db=gain,
         vad_model=Path(str(listening.get("models_dir") or vendor_dir())).expanduser() / "silero-vad" / "silero_vad.onnx",
         barge_in=barge, barge_in_ms=barge_ms, barge_in_min_words=barge_words,
         turn_detector=turn_detector,

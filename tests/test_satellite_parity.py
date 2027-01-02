@@ -147,6 +147,13 @@ PARITY: dict[str, dict[str, str]] = {
         "matrix_chat": "gap: TextChats does not wire set_household_notify_sink",
         "web": "not proven: the web page has not been tried with this against the real core",
     },
+    "announcements_wait_for_commands": {
+        "esphome": "yes",
+        "local": "yes",
+        "matrix_call": "yes",
+        "matrix_chat": "typed: there is no voice",
+        "web": "gap: only the beep of the page waits, while the talk button is held (apps/web-client/tests/test_js.py); no setting",
+    },
     "person_presence_routing": {
         "esphome": "yes",
         "local": "yes",
@@ -292,6 +299,7 @@ KNOWN_VOICE_CORE_PARAMS: dict[str, str] = {
     "rest_min_score": "confirmation",
     "stream_first_sentence": "core plumbing",
     "unfinished_wait_s": "core plumbing",
+    "announce_wait_s": "announcements_wait_for_commands",
     "barge_words": "barge_in",
     "barge_verify_ms": "barge_in",
     "voice_gate": "barge_in",
@@ -977,6 +985,34 @@ def _prove_announcements_receive_voice(monkeypatch: pytest.MonkeyPatch, tmp_path
     asyncio.run(run())
     assert "Dinner is ready." in tts.spoken
     assert (sp.identity, "ann-1", "playing") in brain.notify_states
+
+
+def _prove_announcements_wait_voice(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, sat: str) -> None:
+    brain = RecordingBrain("ok")
+    core = _wire_for_satellite(monkeypatch, tmp_path, sat, brain, wake_word="off")
+    sp = Speaker(RINA_ID if sat == "matrix_call" else RINA_ACCT, Tier.ADULT)
+    tts = RecordingTts()
+    core._tts = tts
+    core._stt = StubTranscriber("turn on the light")  # type: ignore[assignment]
+
+    async def run() -> None:
+        t = RosterTransport([sp])
+
+        async def script() -> None:
+            t.add_speaker(sp)
+            await _wait_until(lambda: brain.household_sink is not None)
+            t.feed(sp.identity, _sound(1.0, 0.6))  # speech that has not ended
+            await _wait_until(lambda: bool(core._hears))
+            brain.household_sink(sp.identity, "ann-1", "Dinner is ready.", 60)
+            await asyncio.sleep(0.3)
+            assert "Dinner is ready." not in tts.spoken
+            t.feed(sp.identity, bytes(16 * 2000 * 2))
+            await _wait_until(lambda: "Dinner is ready." in tts.spoken)
+
+        await _drive_core(core, t, script)
+
+    asyncio.run(run())
+    assert [c["text"] for c in brain.calls] == ["turn on the light"]
 
 
 def _prove_simple_turn_voice(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, sat: str, phrase: str) -> None:
@@ -1752,6 +1788,7 @@ for _sat in ("esphome", "local", "matrix_call"):
     PROOFS[("multi_person_games", _sat)] = lambda mp, tp, s=_sat: _prove_games_voice(mp, tp, s)
     PROOFS[("timers_alarms_reminders", _sat)] = lambda mp, tp, s=_sat: _prove_timers_voice(mp, tp, s)
     PROOFS[("announcements_receive", _sat)] = lambda mp, tp, s=_sat: _prove_announcements_receive_voice(mp, tp, s)
+    PROOFS[("announcements_wait_for_commands", _sat)] = lambda mp, tp, s=_sat: _prove_announcements_wait_voice(mp, tp, s)
     PROOFS[("barge_in", _sat)] = lambda mp, tp, s=_sat: _prove_barge_in_voice(mp, tp, s)
     PROOFS[("followup_listening", _sat)] = lambda mp, tp, s=_sat: _prove_followup_voice(mp, tp, s)
     if _sat != "matrix_call":
