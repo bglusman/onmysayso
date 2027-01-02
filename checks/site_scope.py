@@ -2,7 +2,8 @@
 
     python3 checks/site_scope.py --root CHECKOUT BASE HEAD      # prints true or false
 
-True only when every path that differs between the merge base and HEAD is an ordinary file under ``site/``. Anything else, and any
+True only when every path that differs between the merge base and HEAD is an ordinary file under ``site/`` that is not Python (tests scan every
+``*.py``). Anything else, and any
 doubt (bad commit ids, a git error, no change, more than one merge base, a link or submodule), is false: everything runs. A move out of
 or into ``site/`` counts as a removal and an addition, so the outside path is seen. Standard library only; CI runs the base commit's copy.
 """
@@ -49,7 +50,7 @@ def site_only(root: Path, base: str, head: str) -> bool:
         return False
     for meta, path in zip(fields[::2], fields[1::2], strict=True):
         words = meta.removeprefix(b":").split()
-        if not meta.startswith(b":") or len(words) != 5 or not set(words[:2]) <= PLAIN_MODES or not path.startswith(PREFIX):
+        if not meta.startswith(b":") or len(words) != 5 or not set(words[:2]) <= PLAIN_MODES or not path.startswith(PREFIX) or path.endswith(b".py"):
             return False
     return True
 

@@ -30,7 +30,8 @@ jobs:
   # All CI checks run ./scripts/check (with --part). Tests that need models, microphones, GPUs or the
   # network skip without them. Only the website-only test, the push-to-main guard and the count/result gate are CI-only.
 
-  # A pull request that changes only site/ runs `checks` and `site`; the other jobs are skipped and `check` expects exactly that.
+  # A pull request into main that changes only site/ runs `checks` and `site`; the other jobs are skipped and `check` expects exactly that.
+  # (into another branch it runs everything: retargeting it to main starts no new run, so its green check would stay).
   # Decided by the base commit's checks/site_scope.py, so a pull request cannot answer for itself. Anything else, a push to main,
   # or a base without the script runs everything. CodeQL (codeql.yml) runs as always.
   scope:
@@ -47,10 +48,11 @@ jobs:
         env:
           EVENT: ${{ github.event_name }}
           BASE: ${{ github.event.pull_request.base.sha }}
+          BASE_REF: ${{ github.event.pull_request.base.ref }}
           HEAD: ${{ github.event.pull_request.head.sha }}
         run: |
           site_only=false
-          if [ "$EVENT" = pull_request ] && git worktree add --detach --quiet "$RUNNER_TEMP/base" "$BASE" \
+          if [ "$EVENT" = pull_request ] && [ "$BASE_REF" = main ] && git worktree add --detach --quiet "$RUNNER_TEMP/base" "$BASE" \
               && [ -f "$RUNNER_TEMP/base/checks/site_scope.py" ]; then
             answer=$(python3 -I "$RUNNER_TEMP/base/checks/site_scope.py" --root "$GITHUB_WORKSPACE" "$BASE" "$HEAD") || answer=false
             if [ "$answer" = true ]; then site_only=true; fi

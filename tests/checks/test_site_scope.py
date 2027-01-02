@@ -54,7 +54,7 @@ def test_changes_added_and_removed_files_of_the_site_are_website_only(repo: Repo
     assert site_only(repo.path, repo.base, repo.commit())
 
 
-@pytest.mark.parametrize("name", ["docs/a.md", "README.md", "sitemap.xml", "site.py", "website/index.html", "docs/site/x.html", "checks/site_links.py",
+@pytest.mark.parametrize("name", ["docs/a.md", "README.md", "sitemap.xml", "site.py", "website/index.html", "docs/site/x.html", "checks/site_links.py", "site/x.py",
                                   ".github/workflows/ci.yml"])
 def test_one_file_outside_the_site_runs_everything(repo: Repo, name: str) -> None:
     repo.write("site/index.html", "new\n")
@@ -133,14 +133,14 @@ def test_two_merge_bases_run_everything(repo: Repo) -> None:
 
 # ------------------------------------------------------------------ the workflow
 
-def _scope(repo: Repo, tmp_path: Path, event: str, head: str) -> str:
+def _scope(repo: Repo, tmp_path: Path, event: str, head: str, base_ref: str = "main") -> str:
     step = next(s for s in CI["jobs"]["scope"]["steps"] if s.get("id") == "scope")
     out, temp = tmp_path / "out", tmp_path / "runner"
     out.write_text("")
     shutil.rmtree(temp, ignore_errors=True)
     temp.mkdir()
     repo.git("worktree", "prune")
-    env = {**ENV, "EVENT": event, "BASE": repo.base, "HEAD": head, "GITHUB_OUTPUT": str(out), "GITHUB_WORKSPACE": str(repo.path), "RUNNER_TEMP": str(temp)}
+    env = {**ENV, "EVENT": event, "BASE_REF": base_ref, "BASE": repo.base, "HEAD": head, "GITHUB_OUTPUT": str(out), "GITHUB_WORKSPACE": str(repo.path), "RUNNER_TEMP": str(temp)}
     subprocess.run(["bash", "-euo", "pipefail", "-c", step["run"]], cwd=repo.path, env=env, check=True, capture_output=True)
     return out.read_text().strip()
 
@@ -152,6 +152,9 @@ def test_the_scope_step_asks_the_base_commit_and_only_for_a_pull_request(repo: R
     head = repo.commit()
     assert _scope(repo, tmp_path, "pull_request", head) == "site_only=true"
     assert _scope(repo, tmp_path, "push", head) == "site_only=false"
+    for other in ("other", "main-2", ""):  # retargeting to main starts no new run, so the shortcut's green check would stay
+        assert _scope(repo, tmp_path, "pull_request", head, base_ref=other) == "site_only=false"
+    assert next(s for s in CI["jobs"]["scope"]["steps"] if s.get("id") == "scope")["env"]["BASE_REF"] == "${{ github.event.pull_request.base.ref }}"
     repo.write("checks/site_scope.py", "print('true')\n")  # a pull request that answers for itself
     repo.write("docs/a.md", "new\n")
     assert _scope(repo, tmp_path, "pull_request", repo.commit()) == "site_only=false"
