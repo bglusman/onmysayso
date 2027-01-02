@@ -620,6 +620,23 @@ def _meant_to_be_heard(assistant: Any, turn_log: _TurnLog, facts: TurnFacts, *, 
     return lines
 
 
+def _said_of_step(assistant: Any, turn_log: _TurnLog, facts: TurnFacts, direct_outs: Sequence[tuple[str, str]], *,
+                  private_here: bool, prog: TurnPrograms | None) -> str:
+    """What is said at the end of a step that does not go back to the model."""
+    parts: list[str] = []
+    for _name, out in direct_outs:
+        if isinstance(out, Failed):
+            turn_log.must_hear = True
+            line = out.said or Failed.said
+            parts.append(line if line.endswith((".", "!", "?")) else f"{line}.")
+        elif line := str(out).strip():
+            parts.append(line)
+    if private_here:
+        parts += _meant_to_be_heard(assistant, turn_log, facts, went_on=prog is not None and bool(prog.started), said_already=bool(direct_outs))
+        parts = list(dict.fromkeys(parts))  # a skill's words are both its result and what it says
+    return " ".join(filter(None, parts))
+
+
 def all_answered(command: str, results: Sequence[Heard]) -> bool:
     """Whether every word of ``command`` belongs to what was done. One left over may be a second wish, or how it was wanted: then the
     model is asked, as always, whether something is left."""
@@ -728,6 +745,18 @@ class HouseholdAgent(Agent):
         self.local_is_private, self._open_q = local_is_private, open_question
         self.models_at_home = models_at_home
 
+    def _heeding_kept_home(self, decision: TurnDecision, turn_log: _TurnLog) -> TurnDecision | None:
+        """The turn's decision with what was kept at home earlier in the conversation; None: it asks to be kept at home
+        and there is no model there to answer it."""
+        if decision.kept_home and not (self.models_at_home and self.local is not None and self.local_is_private
+                                       and getattr(getattr(self.assistant, "skill_router", None), "local_client", None) is not None):
+            turn_log.route["via"], turn_log.route["tools"] = "direct", []
+            return None
+        history = getattr(self.memory, "_history", None)
+        if isinstance(history, ConnectionHistory):
+            return replace(decision, after_kept_home=history.has_kept_home())
+        return decision
+
     def _answer_saved_private_at_home(self, decision: TurnDecision, guest: bool, command: str, turn_log: _TurnLog) -> TurnDecision:  # noqa: FBT001
         """"Just for me" may go to a hosted model, which is given nothing that was saved as private. A turn that is about
         something saved that way is answered at home instead, where it can be read; with no model there, it is said."""
@@ -767,14 +796,10 @@ class HouseholdAgent(Agent):
         child = decision.child
         if cancel.is_set() or not still_valid():
             raise TurnCancelled("turn cancelled")
-        if decision.kept_home and not (self.models_at_home and self.local is not None and self.local_is_private
-                                       and getattr(getattr(self.assistant, "skill_router", None), "local_client", None) is not None):
-            turn_log.route["via"], turn_log.route["tools"] = "direct", []
+        if (at_home := self._heeding_kept_home(decision, turn_log)) is None:
             yield CANNOT_KEEP_HOME
             return
-        history = getattr(self.memory, "_history", None)
-        if isinstance(history, ConnectionHistory):
-            decision = replace(decision, after_kept_home=history.has_kept_home())
+        decision = at_home
         game: RoomQuestions | None = getattr(self.assistant, "questions", None)
         activity_on = game is not None and game.active()
         has_appeal = bool(game.is_appeal(command)) if game is not None else False
@@ -2013,21 +2038,8 @@ class HouseholdAgent(Agent):
             private_here = getattr(self.assistant, "core_private_reply", False) and not viewer.local
             if private_here or (direct_outs and (len(direct_outs) == len(calls) or (turn_log.core_private_reply and not viewer.local))
                                 and not dup_direct):
-                spoken_parts: list[str] = []
-                for _dn, dout in direct_outs:
-                    if isinstance(dout, Failed):
-                        turn_log.must_hear = True
-                        line = dout.said or Failed.said
-                        spoken_parts.append(line if line.endswith((".", "!", "?")) else f"{line}.")
-                    else:
-                        line = str(dout).strip()
-                        if line:
-                            spoken_parts.append(line)
-                if private_here:
-                    spoken_parts += _meant_to_be_heard(self.assistant, turn_log, facts, went_on=prog is not None and bool(prog.started),
-                                                      said_already=bool(direct_outs))
-                if spoken_parts:
-                    yield from out_loud(" ".join(filter(None, dict.fromkeys(spoken_parts))), first=True)
+                if said := _said_of_step(self.assistant, turn_log, facts, direct_outs, private_here=private_here, prog=prog):
+                    yield from out_loud(said, first=True)
                 break
             heard = [out for _, _, out in turn_log.tool_results if isinstance(out, Heard)]
             if (getattr(self.assistant, "reply_max_words", None) is not None and len(heard) == len(turn_log.tool_results)
