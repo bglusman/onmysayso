@@ -74,21 +74,24 @@ record their own voice and say yes to it first. The rules under "Consent and pri
 **Record, for each of the two:**
 - 30 seconds or more of ordinary speech close to the device, in a quiet room.
 - 30 seconds or more of other sentences from where they usually talk to it, across the room, with the room's usual noise.
-- Ten short sentences (2-5 seconds), one file each, on another day. These are only for checking and are not learned.
+- Ten short sentences (2-5 seconds), one file each (a phone or a Mac is easiest for these), on another day. These are only for checking
+  and are not learned.
 
 A recording made through the device itself is the most like what it will hear: `esphome-satellite record-room --minutes 1 --out DIR`, with
-the DIR outside every git checkout. It needs the firmware and the steps under "To capture raw background noise" in
+the DIR outside every git checkout. It writes one file per run, so run it once for the quiet recording and once for the one across the
+room, and give the files the pseudonym names used below (`adult_a`, `adult_b`: never first names, as above). It needs the firmware and the steps under "To capture raw background noise" in
 `apps/esphome-satellite/README.md`: stop the satellite first and tell the household. A phone or a Mac works too (see above; convert to wav).
 
 **Learn both recordings in one command.** `learn` replaces what was known of that person, so two commands would keep only the second one:
 ```sh
-esphome-satellite learn alex --role adult alex_quiet.wav alex_room.wav   # or: local-satellite learn ...
-esphome-satellite learn sam  --role adult sam_quiet.wav  sam_room.wav
+esphome-satellite learn alex --role adult adult_a_quiet.wav adult_a_room.wav   # or: local-satellite learn ...
+esphome-satellite learn sam  --role adult adult_b_quiet.wav adult_b_room.wav
 ```
-Learned with the room in it, a voice is accepted more easily, by strangers too, so also set this in `[people]`:
+Learned with the room in it, a voice is accepted more easily, by strangers too, so with `sensitivity = "balanced"` (the default) also set this in `[people]`:
 ```toml
-threshold = 0.43    # with the default model, campplus
+threshold = 0.43    # with the default model, campplus, and sensitivity "balanced"
 ```
+A `threshold` set by hand replaces the level's own. At `relaxed` or `strict` leave it out: this number was not measured for them.
 Measured on public audiobook recordings with a simulated room, not on household voices: learning both in one command at this
 threshold had the household turned away less often than learning in the quiet alone, with no measurable rise in strangers or in one
 person taken for the other. It does not solve the problem of two close voices.
@@ -97,8 +100,9 @@ person taken for the other. It does not solve the problem of two close voices.
 one person for the other less often than campplus in the same kind of measurement, with the voices learned in the quiet and the usual limits.
 Strangers were accepted about as often or slightly more often. It was not better with the room learned too, so do not combine it with
 the `threshold` above. It is not the default: it has not been tried on household voices. The two models cannot read each other's saved
-voices, so after changing `model`, move the voices file aside and learn everybody again.
+voices: after changing `model`, voices made by the other one are ignored, and everybody has to be learned again, also the people added
+by "Meet".
 
-**Check with the ten sentences** that were not learned: `esphome-satellite who alex_check_*.wav` prints, per file, how alike it is to each
+**Check with the ten sentences** that were not learned: `esphome-satellite who adult_a_check_*.wav` prints, per file, how alike it is to each
 saved voice. A turn is recognized when the best score reaches `threshold` and leads the next by `margin` (0.05). A file where the other
 person leads is the failure to look for. Delete the recordings afterwards; the saved voices are numbers, not sound.

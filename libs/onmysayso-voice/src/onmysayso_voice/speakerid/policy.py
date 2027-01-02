@@ -262,6 +262,20 @@ class VoiceCollision:
     min_gap: float  # min(own - cross) across both voices
 
 
+def _made_for(mark: str, reads: str) -> bool:
+    """Whether prints marked ``mark`` can be compared by the model ``reads``. Files from before marks were made by campplus."""
+    return not reads or mark == reads or (not mark and reads.startswith("campplus/"))
+
+
+def _padded(vecs: list[np.ndarray]) -> tuple[np.ndarray, np.ndarray]:
+    """Embeddings of different models in one table, and the length of each."""
+    dims = np.array([len(v) for v in vecs], dtype=np.int64)
+    table = np.zeros((len(vecs), int(dims.max()) if len(vecs) else 1))
+    for i, v in enumerate(vecs):
+        table[i, : len(v)] = v
+    return table, dims
+
+
 @dataclass
 class ProfileStore:
     """A few mean embeddings per voice: one for each time it was learned. ``roles`` maps profile name -> Role."""
@@ -272,6 +286,16 @@ class ProfileStore:
     _next_group: int = 0
     introduced: dict[str, _IntroducedVoice] = field(default_factory=dict[str, _IntroducedVoice])
     added_counts: dict[str, int] = field(default_factory=dict[str, int])  # ISO date -> count of voice-introduced additions (kept after forget)
+    reads: str = ""  # ``front_end`` of the model whose embeddings are compared here; "": not said, everything is taken
+    made_with: dict[str, str] = field(default_factory=dict[str, str])  # name -> ``front_end`` their prints were made by
+    # Prints and clips made for another model: never compared, kept in the file, gone when that person is learned again or forgotten.
+    _aside: dict[str, tuple[list[tuple[np.ndarray, bool, VoiceChannel]], list[tuple[np.ndarray, bool, int, VoiceChannel]]]] = field(
+        default_factory=dict[str, tuple[list[tuple[np.ndarray, bool, VoiceChannel]], list[tuple[np.ndarray, bool, int, VoiceChannel]]]])
+
+    @property
+    def ignored(self) -> tuple[str, ...]:
+        """Whose saved voice was made for another model, so that they have to be learned again."""
+        return tuple(sorted(self._aside))
 
     def enroll(self, name: str, role: Role, embeddings: list[np.ndarray], *, add: bool = False, practice: bool = False,
                channel: VoiceChannel = VoiceChannel.HOUSE) -> None:
@@ -281,6 +305,11 @@ class ProfileStore:
         if not embeddings:
             raise ValueError("enrolment needs at least one embedding")
         self.roles[name] = role
+        self._aside.pop(name, None)
+        if self.reads:
+            self.made_with[name] = self.reads
+        elif not add:
+            self.made_with.pop(name, None)
         normed = [_unit(e) for e in embeddings]
         group_id = self._next_group
         self._next_group += 1
@@ -329,11 +358,19 @@ class ProfileStore:
     def forget(self, name: str) -> None:
         del self.roles[name], self._prints[name]
         self._clips.pop(name, None)
+        self._aside.pop(name, None)
+        self.made_with.pop(name, None)
         self.introduced.pop(name, None)
 
     def replace(self, name: str, other: ProfileStore) -> None:
         """What ``other`` knows of this voice, in place of what is known here."""
         self.roles[name], self._prints[name] = other.roles[name], list(other._prints[name])
+        self._aside.pop(name, None)
+        self.made_with.pop(name, None)
+        if name in other._aside:
+            self._aside[name] = other._aside[name]
+        if name in other.made_with:
+            self.made_with[name] = other.made_with[name]
         if name in other.introduced:
             self.introduced[name] = other.introduced[name]
         else:
@@ -469,18 +506,24 @@ class ProfileStore:
         if p.suffix != ".npz":  # np.savez would append it silently and load() would then miss the file
             p = p.with_name(p.name + ".npz")
         p.parent.mkdir(parents=True, exist_ok=True)
-        rows = [(n, c, practice, ch) for n in sorted(self._prints) for c, practice, ch in self._prints[n]]
-        clip_rows = [(n, c, practice, gid, ch) for n in sorted(self._clips) for c, practice, gid, ch in self._clips[n]]
+        prints = {**self._prints, **{n: rows for n, (rows, _) in self._aside.items()}}
+        clips = {**self._clips, **{n: rows for n, (_, rows) in self._aside.items()}}
+        rows = [(n, c, practice, ch) for n in sorted(prints) for c, practice, ch in prints[n]]
+        clip_rows = [(n, c, practice, gid, ch) for n in sorted(clips) for c, practice, gid, ch in clips[n]]
+        vecs, dims = _padded([c for _, c, _, _ in rows])
+        clip_vecs, clip_dims = _padded([c for _, c, _, _, _ in clip_rows])
         intro_rows = [(n, self.introduced[n]) for n in sorted(self.introduced) if n in self.roles]
         fd, name = tempfile.mkstemp(dir=p.parent, prefix=f".{p.stem}-", suffix=".npz")  # made with mode 0600
         try:
             with os.fdopen(fd, "wb") as f:
                 np.savez(f, names=np.array([n for n, _, _, _ in rows]), roles=np.array([self.roles[n].value for n, _, _, _ in rows]),
-                         vecs=np.stack([c for _, c, _, _ in rows]) if rows else np.zeros((0, 1)),
+                         vecs=vecs, dims=dims,
+                         made_with_names=np.array(sorted(self.made_with), dtype=str),
+                         made_with=np.array([self.made_with[n] for n in sorted(self.made_with)], dtype=str),
                          practice=np.array([x for _, _, x, _ in rows], dtype=bool),
                          channels=np.array([ch.value for _, _, _, ch in rows]),
                          clip_names=np.array([n for n, _, _, _, _ in clip_rows]),
-                         clip_vecs=np.stack([c for _, c, _, _, _ in clip_rows]) if clip_rows else np.zeros((0, 1)),
+                         clip_vecs=clip_vecs, clip_dims=clip_dims,
                          clip_practice=np.array([x for _, _, x, _, _ in clip_rows], dtype=bool),
                          clip_groups=np.array([g for _, _, _, g, _ in clip_rows], dtype=np.int64),
                          clip_channels=np.array([ch.value for _, _, _, _, ch in clip_rows]),
@@ -496,24 +539,30 @@ class ProfileStore:
             Path(name).unlink(missing_ok=True)
 
     @classmethod
-    def load(cls, path: Path) -> "ProfileStore":
-        """ValueError or KeyError: not a voice file, or a damaged one."""
-        s = cls()
+    def load(cls, path: Path, *, reads: str = "") -> "ProfileStore":
+        """ValueError or KeyError: not a voice file, or a damaged one. ``reads``: the ``front_end`` of the model in use; a voice
+        made for another one keeps its role and has no prints to compare."""
+        s = cls(reads=reads)
         try:
             with np.load(Path(path).expanduser(), allow_pickle=False) as z:
                 practice = z["practice"] if "practice" in z.files else np.zeros(len(z["names"]), dtype=bool)
                 channels = z["channels"] if "channels" in z.files else np.full(len(z["names"]), VoiceChannel.HOUSE.value)
-                for n, r, v, x, ch in zip(z["names"], z["roles"], z["vecs"], practice, channels, strict=True):
+                dims = z["dims"] if "dims" in z.files else [None] * len(z["names"])
+                if "made_with" in z.files:
+                    s.made_with = {str(n): str(m) for n, m in zip(z["made_with_names"], z["made_with"], strict=True)}
+                for n, r, v, d, x, ch in zip(z["names"], z["roles"], z["vecs"], dims, practice, channels, strict=True):
                     s.roles[str(n)] = Role(str(r))
-                    s._prints.setdefault(str(n), []).append((v, bool(x), VoiceChannel(str(ch))))
+                    s._prints.setdefault(str(n), []).append((v[:d], bool(x), VoiceChannel(str(ch))))
                 if "clip_names" in z.files and "clip_vecs" in z.files:
                     clip_practice = z["clip_practice"] if "clip_practice" in z.files else np.zeros(len(z["clip_names"]), dtype=bool)
                     clip_groups = z["clip_groups"] if "clip_groups" in z.files else np.zeros(len(z["clip_names"]), dtype=np.int64)
                     clip_channels = z["clip_channels"] if "clip_channels" in z.files else np.full(len(z["clip_names"]), VoiceChannel.HOUSE.value)
-                    for n, v, x, g, ch in zip(z["clip_names"], z["clip_vecs"], clip_practice, clip_groups, clip_channels, strict=True):
+                    clip_dims = z["clip_dims"] if "clip_dims" in z.files else [None] * len(z["clip_names"])
+                    for n, v, d, x, g, ch in zip(z["clip_names"], z["clip_vecs"], clip_dims, clip_practice, clip_groups,
+                                                 clip_channels, strict=True):
                         if str(n) in s._prints:
                             gid = int(g)
-                            s._clips.setdefault(str(n), []).append((v, bool(x), gid, VoiceChannel(str(ch))))
+                            s._clips.setdefault(str(n), []).append((v[:d], bool(x), gid, VoiceChannel(str(ch))))
                             s._next_group = max(s._next_group, gid + 1)
                 if "intro_names" in z.files:
                     for n, acct, day, by, at in zip(
@@ -529,7 +578,19 @@ class ProfileStore:
                             s.added_counts[str(d)] = val
         except (zipfile.BadZipFile, EOFError) as e:
             raise ValueError("the voice file is damaged") from e
+        for n in [n for n in s._prints if not _made_for(s.made_with.get(n, ""), reads)]:
+            s._aside[n] = (s._prints[n], s._clips.pop(n, []))
+            s._prints[n] = []
+        if s._aside:
+            log.error("%s", relearn_notice(len(s._aside)))
         return s
+
+
+def relearn_notice(count: int) -> str:
+    """What to tell whoever runs the device about voices that are not compared."""
+    return (f"{count} saved voice(s) were made for another voice model, or for an earlier version of this one, and are ignored. "
+            "Learn each of those people again: with `learn`, or by 'Meet NAME' or their own 'Learn my voice' for those added by "
+            "'Meet'. Children too: a child who has not been learned again is not compared with anybody")
 
 
 def _best_own_score(e: np.ndarray, group_clips: list[np.ndarray], idx_in_group: int, other_group_means: list[np.ndarray],
@@ -668,7 +729,7 @@ def close_map(store: ProfileStore, policy: Policy, *, names: Collection[str] | N
 
 
 @contextmanager
-def changing(path: Path) -> Generator[ProfileStore]:
+def changing(path: Path, *, reads: str = "") -> Generator[ProfileStore]:
     """The voices as they are saved now, saved again at the end: no other program, device or thread changes them meanwhile. Compute the
     embeddings before. A missing file is an empty one."""
     p = assert_outside_git(path)
@@ -677,7 +738,7 @@ def changing(path: Path) -> Generator[ProfileStore]:
     p.parent.mkdir(parents=True, exist_ok=True)
     with p.with_name(p.name + ".lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
-        store = ProfileStore.load(p) if p.exists() else ProfileStore()
+        store = ProfileStore.load(p, reads=reads) if p.exists() else ProfileStore(reads=reads)
         yield store
         store.save(p)
 

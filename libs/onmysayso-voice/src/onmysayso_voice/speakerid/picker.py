@@ -325,8 +325,10 @@ class SavedVoices:
     ``make``: a picker for the voices known now. Whose voice is not in the file is not recognized; without a file that is everybody. While
     the file is damaged, what was read last stays."""
 
-    def __init__(self, path: Path, accounts: Mapping[str, str], unknown: str, make: Callable[[ProfileStore, dict[str, str]], VoicePicker]) -> None:
+    def __init__(self, path: Path, accounts: Mapping[str, str], unknown: str, make: Callable[[ProfileStore, dict[str, str]], VoicePicker],
+                 *, reads: str = "") -> None:
         self._path, self._accounts, self._unknown, self._make = path, dict(accounts), unknown, make
+        self._reads = reads  # ``front_end`` of the embedder that ``make`` uses
         self._picker: VoicePicker | None = None
         self._pending_picker: VoicePicker | None = None
         self.certain, self.alike, self.too_short, self.score, self.known_by = False, False, False, -1.0, KnownBy("none", "nobody_saved")  # about the last turn, also when the voices change during it
@@ -337,7 +339,7 @@ class SavedVoices:
     def read(self) -> None:
         """All or nothing."""
         stamp = self._stamp_now()
-        store = ProfileStore() if stamp is None else ProfileStore.load(self._path)
+        store = ProfileStore(reads=self._reads) if stamp is None else ProfileStore.load(self._path, reads=self._reads)
         known = {n: a for n, a in self._accounts.items() if n in store.roles and n not in store.introduced}
         used_accounts = {*self._accounts.values(), self._unknown}
         introduced_accounts: dict[str, str] = {}

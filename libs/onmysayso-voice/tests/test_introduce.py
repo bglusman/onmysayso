@@ -2149,8 +2149,8 @@ async def test_p2_stop_during_save_cancels_and_deletes_nothing_left(tmp_path, mo
     from contextlib import contextmanager
 
     @contextmanager
-    def cancel_on_enter(p):
-        with orig_changing(p) as st:
+    def cancel_on_enter(p, **kw):
+        with orig_changing(p, **kw) as st:
             intro1b._in_flight_learn["theo"].cancel.set()
             yield st
 
@@ -2178,8 +2178,8 @@ async def test_p2_stop_during_save_cancels_and_deletes_nothing_left(tmp_path, mo
     from contextlib import contextmanager
 
     @contextmanager
-    def slow_commit_changing(p):
-        with orig_changing(p) as st:
+    def slow_commit_changing(p, **kw):
+        with orig_changing(p, **kw) as st:
             yield st
         loop.call_soon_threadsafe(committed_evt.set)
         after_commit_release.wait(timeout=5.0)
@@ -2251,8 +2251,8 @@ async def test_p2_stop_during_relearn_preserves_existing_adult_voice(tmp_path, m
     from contextlib import contextmanager
 
     @contextmanager
-    def pause_after_commit(p):
-        with orig_changing(p) as st:
+    def pause_after_commit(p, **kw):
+        with orig_changing(p, **kw) as st:
             yield st
         if not committed.is_set():
             loop.call_soon_threadsafe(committed.set)
@@ -2483,8 +2483,8 @@ async def test_window_closed_during_running_save_cancels_and_reverts(tmp_path, m
     release_b = threading.Event()
 
     @contextmanager
-    def pause_after_commit(p):
-        with orig_changing(p) as st:
+    def pause_after_commit(p, **kw):
+        with orig_changing(p, **kw) as st:
             yield st
         loop.call_soon_threadsafe(committed_b.set)
         release_b.wait(timeout=5.0)

@@ -49,7 +49,25 @@ def _require(model: str) -> None:
                                "or set HA_VENDOR_DIR to the folder that has it")
 
 
+def front_end(model: str) -> str:
+    """What saved voices are marked with: embeddings can be compared only if the same model got its sound the same way."""
+    return f"{model}/" + ("sherpa" if model == "campplus" else "fbank-cmn" if model == "ecapa" or model in SHERPA else "wave")
+
+
+class _Embedder:
+    def __init__(self, run: Callable[[np.ndarray], np.ndarray], mark: str) -> None:
+        self._run, self.front_end = run, mark
+
+    def __call__(self, x: np.ndarray) -> np.ndarray:
+        return self._run(x)
+
+
 def load_embedder(model: str, num_threads: int = 1) -> Callable[[np.ndarray], np.ndarray]:
+    """The model as a function of 16 kHz mono sound. Its ``front_end`` attribute is what saved voices are marked with."""
+    return _Embedder(_load(model, num_threads), front_end(model))
+
+
+def _load(model: str, num_threads: int) -> Callable[[np.ndarray], np.ndarray]:
     if model not in MODELS:
         raise ValueError(f"unknown model {model!r}; expected one of {MODELS}")
     _require(model)
@@ -78,7 +96,7 @@ def load_embedder(model: str, num_threads: int = 1) -> Callable[[np.ndarray], np
         except ImportError as exc:
             raise ImportError(
                 f"kaldi-native-fbank and onnxruntime are required for the {model} embedder; "
-                "install onmysayso-voice[ecapa]"
+                "install onmysayso-voice[ecapa] (uv sync --all-packages --extra ecapa)"
             ) from exc
 
         so = ort.SessionOptions()
