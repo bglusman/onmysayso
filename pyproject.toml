@@ -5,6 +5,9 @@ members = ["libs/*", "apps/*"]
 
 [tool.uv]
 default-groups = ["dev", "speech"]
+# Intel Macs (x86_64 macOS) are not supported: cryptography 49 and later, which fix three advisories, publish nothing
+# for them. Everything else resolves: Apple silicon, Linux on x86_64 and arm64.
+environments = ["sys_platform != 'darwin' or platform_machine != 'x86_64'"]
 
 [dependency-groups]
 # Runtime deps of the demo and the speech evaluations that no lib declares yet.

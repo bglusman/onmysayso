@@ -4,9 +4,7 @@ version = "0.1.0"
 description = "One admin API for the household's settings, and the page that uses it"
 requires-python = ">=3.12,<3.13"
 dependencies = [
-    # 49 and later publish no Intel-Mac wheel (aioesphomeapi caps it there too), so only that platform stays below 50.
-    "cryptography>=50; sys_platform != 'darwin' or platform_machine != 'x86_64'",
-    "cryptography>=48.0.1; sys_platform == 'darwin' and platform_machine == 'x86_64'",
+    "cryptography>=50",
     "ifaddr>=0.1.7",
     "uvicorn>=0.40",
     "zeroconf>=0.152.1",
