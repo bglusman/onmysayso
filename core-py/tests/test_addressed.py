@@ -29,7 +29,7 @@ if str(CORE_DIR) not in sys.path:
     sys.path.insert(0, str(CORE_DIR))
 
 from household.timers import PersistentTimerScheduler  # noqa: E402
-from household.brain import HouseholdBrain  # noqa: E402
+from household.brain import UNSURE_WAKE_QUESTION, HouseholdBrain  # noqa: E402
 from household.config import parse_config  # noqa: E402
 from household.policy import decide_turn  # noqa: E402
 from household.skill_router import SkillRouter, never_drop  # noqa: E402
@@ -1381,3 +1381,33 @@ def test_speech_not_meant_for_the_assistant_is_not_counted_as_a_turn(tmp_path: P
         assert len(keys) == 1
 
     asyncio.run(run())
+
+
+@pytest.mark.parametrize("mode", ["normal", "private", "off_the_record"])
+def test_a_yes_to_was_that_for_me_keeps_the_first_turns_privacy_mode(tmp_path: Path, mode: str) -> None:
+    sentence = "the parcel code is marigold"
+
+    async def run() -> None:
+        hh = parse_config(_base_cfg(tmp_path, decisions={"router": "gemini-decision-2", "routes": [], "addressed": "on",
+                                                         "addressed_wake_threshold": 0.5}))
+        unsure = _SyncDecisionClient(addr_score=0.4)
+        brain = HouseholdBrain(hh, decision_client=unsure, local_decision_client=_SyncDecisionClient(addr_score=0.4))
+        local, hosted = FakeLLM("Home reply."), FakeLLM("Hosted reply.")
+        brain._local_llm, brain._hosted_llm = local, hosted
+        dev, conn = hh.web_devices()["sat-1"], _FakeConn()
+        await brain.startup()
+        try:
+            await _identify(brain, dev, conn)
+            asked = await _say(brain, dev, conn, sentence, turn_id="y1", turn_source="wake", mode=mode)
+            assert asked == [UNSURE_WAKE_QUESTION]
+            await _say(brain, dev, conn, "yes", turn_id="y2", turn_source="followup")  # said with no phrase: "normal"
+            brain._memory_policy.flush()
+            stored = dict(brain._log_memory.db.execute("SELECT text, visibility FROM events").fetchall())
+        finally:
+            await brain.shutdown()
+        answered_by, other = (hosted, local) if mode == "normal" else (local, hosted)
+        assert sentence in str(answered_by.calls) and other.calls == []
+        assert stored.get(sentence) == {"normal": "household", "private": "person", "off_the_record": None}[mode]
+
+    asyncio.run(run())
+
