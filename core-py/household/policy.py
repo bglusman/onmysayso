@@ -49,8 +49,7 @@ class TurnDecision:
     assumed_high_harm: bool = False  # HIGH_HARM stripped because this turn's voice is only assumed
     dispatcher: PolicyDispatcher | None = field(default=None, compare=False, repr=False)
     kept_home: bool = False  # "keep this at home": no hosted model sees this turn's words, whatever a policy answers
-    after_off_record: bool = False  # an off-the-record turn is still in the conversation: this one may be about it
-    after_kept_home: bool = False  # ... and the same for a turn kept at home
+    after_kept_home: bool = False  # a turn kept at home is in this conversation: this one may be about it
 
     def __post_init__(self) -> None:
         if self.mode not in MODES:
@@ -104,9 +103,10 @@ class TurnDecision:
 
     @property
     def holds_private(self) -> bool:
-        """The prompt may carry private content, from this turn or an earlier one: nothing may leave the house, and what
-        is said or stored is this person's alone. Local tools are only withheld by ``private_turn``."""
-        return self.private_turn or self.context_private
+        """The prompt may carry private content, from this turn or an earlier one: no network tool gets it, and what
+        is said or stored is this person's alone. Local tools are only withheld by ``private_turn``. Which models may hear
+        it is ``hosted_allowed``."""
+        return self.private_turn or self.context_private or self.after_kept_home
 
     @property
     def no_store(self) -> bool:
@@ -128,14 +128,15 @@ class TurnDecision:
 
     @property
     def hosted_allowed(self) -> bool:
-        """A hosted model may see this turn: nothing private in it, not a guest, and the caps include hosted models."""
+        """A hosted model may see this turn: nothing in the prompt that stays home, not a guest, and the caps include hosted
+        models. "Just for me" and "off the record" are about the household and about saving, and do not stop it."""
         return not (self.kept_home or self.after_kept_home) and unwrap_decision(
             (self.dispatcher.decide if self.dispatcher is not None else decide)(
                 "hosted_allowed",
                 HostedAllowedFacts(
                     caps=self.access.caps.value,
                     guest=self.guest,
-                    holds_private=self.holds_private,
+                    holds_private=self.context_private,
                 ),
             )
         ).allowed
@@ -143,14 +144,9 @@ class TurnDecision:
     @property
     def decision_model_may_hear(self) -> bool:
         """This turn's own words, and nothing from before it, may go to a hosted decision model: to ask whether they were
-        meant for the assistant and which skill they are for. "Just for me" is private from the household only, so it does
-        not stop that; keeping at home and off the record do, also for what is said after them."""
-        if self.kept_home or self.after_kept_home:
-            return False
-        if self.hosted_allowed:
-            return True
-        # Asked of the same rule, a household's own included, as if nothing of the household's privacy were in the turn.
-        return not self.no_store and not self.after_off_record and replace(self, mode="normal", context_private=False).hosted_allowed
+        meant for the assistant and which skill they are for. Something private that the home models would read beside them
+        does not stop that; keeping at home does, also for what is said after it."""
+        return replace(self, context_private=False).hosted_allowed
 
     @property
     def decision_model_may_pick(self) -> bool:

@@ -50,8 +50,15 @@ test = "core-py/tests/test_promises.py::test_every_turn_records_whether_a_model_
 id = "private-stays-local"
 says = "With a local and a hosted model configured, a private turn stays on the local one."
 decisions = ["D26"]
+status = "superseded"
+note = "Owner, 2027-01-01 (issue #112): \"private\" means just for me, about the household. Replaced by kept-at-home-stays-local."
+
+[[promise]]
+id = "kept-at-home-stays-local"
+says = "A turn kept at home, and the rest of that conversation, are never given to a hosted model."
+decisions = ["D26"]
 status = "kept"
-test = "core-py/tests/test_household_turns.py::test_private_turn_stays_local_offers_no_network_tools_and_is_person_visible"
+test = "core-py/tests/test_privacy_split.py::test_no_hosted_model_ever_sees_a_turn_kept_at_home_or_what_follows_it"
 
 [[promise]]
 id = "private-without-local-model"

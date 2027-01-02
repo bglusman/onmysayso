@@ -64,6 +64,7 @@ class ConnectionHistory:
     def __init__(self, max_turns: int = MAX_HISTORY_TURNS) -> None:
         self._turns: deque[HistoryTurn] = deque(maxlen=max_turns)
         self._kept_home = False
+        self._said: set[str] = set()
 
     def __len__(self) -> int:
         return len(self._turns)
@@ -94,11 +95,14 @@ class ConnectionHistory:
             for turn in self._turns
         )
 
-    def has_off_record(self) -> bool:
-        return any(turn.no_store for turn in self._turns)
-
     def has_kept_home(self) -> bool:
         return self._kept_home
+
+    def first_time(self, what: str) -> bool:
+        """True once in a conversation for each ``what``: for a notice that is said only once."""
+        new = what not in self._said
+        self._said.add(what)
+        return new
 
     def keep_at_home(self) -> None:
         """Something in this conversation was to be kept at home. It stays so for the whole conversation: also when that turn
@@ -258,6 +262,7 @@ class TurnMemoryView:
         self._private = private
         self._allow_private_reads = True
         self._core_reads = False
+        self._keep_home = False
         self.allow_core_private_lookup = False
         self.prompt_endpoint: EndpointKey | None = None
         self._private_reader = private_reader
@@ -298,6 +303,14 @@ class TurnMemoryView:
     def mark_private(self) -> None:
         """This turn turned out to hold private context after the view was built."""
         self._private = True
+
+    def keep_home(self) -> None:
+        """Nothing of this turn goes to a memory kept outside the house."""
+        self._keep_home = True
+
+    @property
+    def _kept_from_here(self) -> bool:
+        return self._keep_home and _is_remote(self._policy)
 
     @property
     def is_private(self) -> bool:
@@ -344,12 +357,12 @@ class TurnMemoryView:
         return self._policy.search(query, self._viewer(viewer), scope="person" if self._own_only else scope, limit=limit, strict=strict)
 
     def can_store(self, event: Event) -> bool:
-        if self._no_store or self._guest or not self._access.allows(Cap.MEMORY_WRITE):
+        if self._no_store or self._guest or self._kept_from_here or not self._access.allows(Cap.MEMORY_WRITE):
             return False
         return self._policy.can_store(event)
 
     def append(self, event: Event) -> None:
-        if self._no_store or self._guest or not self._access.allows(Cap.MEMORY_WRITE):
+        if self._no_store or self._guest or self._kept_from_here or not self._access.allows(Cap.MEMORY_WRITE):
             return
         if event.no_store or event.guest or self.unsure_whose:
             return

@@ -54,7 +54,7 @@ DEFECTS = {
         "core-py/household/authority.py", "may_send_out=not decision.holds_private and decision.allows(Cap.WEB_EGRESS)",
         "may_send_out=not decision.holds_private", "td_2"),
     "a hosted model sees private context": Defect(
-        "core-py/household/policy.py", "                    holds_private=self.holds_private,",
+        "core-py/household/policy.py", "                    holds_private=self.context_private,",
         "                    holds_private=self.private_turn,", "td_c10"),
     "a restricted speaker keeps a teen's rights": Defect(
         "core-py/household/decisions.py", "caps &= PROFILES[ProfileName.UNKNOWN.value]", "caps &= PROFILES[ProfileName.TEEN.value]", "gr_x144"),

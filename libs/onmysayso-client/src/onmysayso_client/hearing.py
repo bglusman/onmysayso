@@ -137,6 +137,16 @@ class Recorder:
             self._begin(self.account)
             self._mic.write(pcm)
 
+    @property
+    def mark(self) -> int:
+        return self._log.reply.bytes_written
+
+    def forget(self, heard: bytes, reply_mark: int) -> None:
+        """Take a request said off the record, and what was played since, out again."""
+        self._mic.forget(heard)
+        self._log.reply.erase(reply_mark)
+        self._log.event("forgotten")
+
     def close(self) -> None:
         self._open = False
         self._mic.close()

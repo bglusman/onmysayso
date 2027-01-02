@@ -148,11 +148,11 @@ def test_an_earlier_private_reply_is_not_sent_with_the_next_words(tmp_path: Path
 # --------------------------------------------------------------------------------------------------- off the record
 
 
-def test_off_the_record_and_what_follows_it_stay_away_from_the_hosted_decision_model(tmp_path: Path) -> None:
+def test_off_the_record_is_about_saving_and_still_allows_the_hosted_decision_model(tmp_path: Path) -> None:
     house = House(tmp_path, room=True, decisions={"addressed": "on"})
     house.say(f"off the record, {SECRET}", "roll a die")
-    assert house.hosted_decider.states == [] and house.hosted_decider.calls == []
-    assert house.local_decider.states
+    assert "biopsy" in house.hosted_decider.sent() and "roll a die" in house.hosted_decider.sent()
+    assert not any("biopsy" in text for text in house.rows)
 
 
 # ------------------------------------------------------------------------------------------------- keep this at home
@@ -229,9 +229,11 @@ def test_no_rule_lets_a_kept_turn_out() -> None:
 def test_who_may_not_use_hosted_models_still_may_not() -> None:
     for ceiling, user, guest in (("child", "Sam", False), ("adult", "Alice", True), ("unknown", None, False)):
         turn = decide_turn(ceiling=ceiling, user=user, mode="private", guest_hint=guest)
-        assert not turn.decision_model_may_hear, ceiling
+        assert not turn.decision_model_may_hear and not turn.hosted_allowed, ceiling
     private = decide_turn(ceiling="adult", user="Alice", mode="private", guest_hint=False)
-    assert private.decision_model_may_hear and not private.decision_model_may_pick and not private.hosted_allowed
+    assert private.decision_model_may_hear and private.decision_model_may_pick and private.hosted_allowed
+    stays_home = replace(private, context_private=True)  # what was saved as private is in the prompt
+    assert stays_home.decision_model_may_hear and not stays_home.decision_model_may_pick and not stays_home.hosted_allowed
 
 
 def test_the_spoken_words() -> None:
@@ -248,7 +250,7 @@ def test_a_private_matter_named_on_a_hosted_turn_is_stored_for_the_speaker_alone
     house = House(tmp_path, hosted_chat=True)
     house.say(f"just for me, {SECRET}", NEW, "when is my biopsy", NEW, "tell me something nice")
     assert any("biopsy" in json.dumps(r["messages"][-1]) for r in house.hosted_llm.requests), "routed as before"
-    assert "Thursday" not in json.dumps(house.hosted_llm.requests)
+    assert "Thursday" not in json.dumps(house.hosted_llm.requests[1:]), "what was saved as private is not told later"
     assert house.rows["when is my biopsy"] == "person"
     assert house.rows["tell me something nice"] == "household"
 

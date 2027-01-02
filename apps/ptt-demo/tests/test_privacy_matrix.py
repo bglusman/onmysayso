@@ -128,7 +128,7 @@ def test_question_review_never_writes_private_queue_without_consent(monkeypatch,
     assert not queue.exists()
 
 
-def test_hosted_question_judge_is_adult_normal_only(monkeypatch):
+def test_hosted_question_judge_is_adult_only(monkeypatch):
     from pathlib import Path
     core = Path(__file__).resolve().parents[3] / "core-py"
     if not core.exists():
@@ -140,11 +140,12 @@ def test_hosted_question_judge_is_adult_normal_only(monkeypatch):
         ("adult", "child", "guest", "household"), MODES, (False, True)
     ):
         decision = decide_turn(ceiling=ceiling, user="Player", mode=mode, guest_hint=guest_hint)
-        assert decision.hosted_allowed == (ceiling == "adult" and mode == "normal" and not guest_hint)
+        assert decision.hosted_allowed == (ceiling == "adult" and not guest_hint)  # a mode alone is not "keep this at home"
+        assert not replace(decision, kept_home=True).hosted_allowed, f"kept at home ({mode})"
         assert not replace(decision, context_private=True).hosted_allowed, "earlier private content is in the prompt"
 
 
-def test_hosted_skill_router_hears_only_an_adults_words_and_never_off_the_record(monkeypatch):
+def test_hosted_skill_router_hears_only_an_adults_words_and_never_what_is_kept_at_home(monkeypatch):
     from pathlib import Path
     from types import SimpleNamespace
 
@@ -225,10 +226,11 @@ def test_hosted_skill_router_hears_only_an_adults_words_and_never_off_the_record
         ("adult", "child", "guest", "household", "teen"), MODES, (False, True)
     ):
         decision = decide_turn(ceiling=ceiling, user="Player", mode=mode, guest_hint=guest_hint)
-        expected = ceiling == "adult" and mode == "normal" and not guest_hint
-        assert decision.hosted_allowed == expected
-        # "Private" is from the household only: the words are still sent, to ask which skill they are for.
-        hears = ceiling == "adult" and mode != "off_the_record" and not guest_hint
+        hears = ceiling == "adult" and not guest_hint
+        assert decision.hosted_allowed == hears
+        kept_spy = SpyDecision()
+        SkillRouter(kept_spy).choose("run sample", (skill,), decision=replace(decision, kept_home=True))
+        assert not kept_spy.calls, (ceiling, mode, guest_hint, "kept at home")
 
         # Direct SkillRouter.choose gate
         spy = SpyDecision()
@@ -278,7 +280,7 @@ def test_hosted_skill_router_hears_only_an_adults_words_and_never_off_the_record
             turn_log=DummyLog(),
         )
         # The skill's own later question is asked only when nothing private is in the turn.
-        assert len(spy_choice.calls) == (2 if expected else 1 if hears else 0), (ceiling, mode, guest_hint, "choice")
+        assert len(spy_choice.calls) == (2 if hears else 0), (ceiling, mode, guest_hint, "choice")
 
         # Earlier private content in context: still the words only, and no later pick.
         priv_ctx = replace(decision, context_private=True)
