@@ -85,7 +85,7 @@ def build_spotter(cfg: Config) -> WakeSpotter | None:
         raise ConfigError(f"the wake word model is not at {model} (see the README, Models)") from e
     except ImportError as e:
         raise ConfigError(f"[listening] phrases {', '.join(cfg.phrases)}: a phrase other than \"librarian\" or \"hey librarian\" "
-                          "needs the sentencepiece package") from e
+                          "needs the sentencepiece package: run `uv sync --locked --extra wake`") from e
 
 
 def silero_model(cfg: Config) -> Path:

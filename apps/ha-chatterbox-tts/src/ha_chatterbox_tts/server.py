@@ -74,7 +74,7 @@ class Voices:
     def resolve(self, name: str | None) -> str:
         if name and name.lower() in self.voices:
             return name.lower()
-        if name:
+        if name and name.lower() != "sayso":  # the example configs' name for the household voice
             log.warning("unknown voice %r; using %s", name, HOUSEHOLD_VOICE)
         return HOUSEHOLD_VOICE if HOUSEHOLD_VOICE in self.voices else next(iter(self.voices))
 

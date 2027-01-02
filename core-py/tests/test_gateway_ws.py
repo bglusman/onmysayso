@@ -723,7 +723,7 @@ def test_an_ipv4_address_written_as_ipv6_is_still_one_address() -> None:
 def test_the_command_line_reaches_the_household_and_an_origin_is_written_as_a_browser_does(given: str, origin: str, monkeypatch: pytest.MonkeyPatch) -> None:
     import endpoint
     got: list[Any] = []
-    monkeypatch.setattr("household.config.load_config", lambda path: SimpleNamespace(web_devices=list, time_scale=1.0))
+    monkeypatch.setattr("household.config.load_config", lambda path: SimpleNamespace(web_devices=list, time_scale=1.0, stt=None, tts=None))
     monkeypatch.setattr("household.brain.HouseholdBrain", lambda cfg: None)
     monkeypatch.setattr(endpoint, "create_app", got.append)
     monkeypatch.setattr(endpoint.uvicorn, "run", lambda app, **kw: None)
@@ -741,7 +741,7 @@ def test_an_origin_that_no_browser_sends_is_refused(bad: str, capsys: pytest.Cap
 
 def test_the_web_page_is_let_in_over_https_and_by_its_other_name(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr("household.brain.HouseholdBrain", lambda cfg: None)
-    household: Any = SimpleNamespace(web_devices=list, time_scale=1.0)
+    household: Any = SimpleNamespace(web_devices=list, time_scale=1.0, stt=None, tts=None)
     origins = build_household_config(household, host="::1", port=1, tls=True, allow_origin=["https://core.example.org"]).allowed_origins
     assert origins == {"https://localhost:1", "https://127.0.0.1:1", "https://[::1]:1", "https://core.example.org"}
 
@@ -1087,12 +1087,13 @@ def test_11_hello_ok_features_only_for_gateway_and_spec_examples_parse(tmp_path:
             async with _WSSession(app) as s_gw:
                 ok_gw = await s_gw.hello("matrix-gw", "gw-secret-token")
                 assert isinstance(ok_gw, dict) and ok_gw["type"] == "hello.ok"
-                assert ok_gw.get("features") == ["speaker_attestation", "voice_session", "smoke_check"]
+                assert ok_gw.get("features") == ["speaker_attestation", "voice_session", "smoke_check", "voice_newcomers_adult"]
                 parsed_gw = m.parse_server(json.dumps(ok_gw))
                 assert isinstance(parsed_gw, m.HelloOk) and parsed_gw.features == [
                     "speaker_attestation",
                     "voice_session",
                     "smoke_check",
+                    "voice_newcomers_adult",
                 ]
 
             async with _WSSession(app) as s_plain:
@@ -1118,7 +1119,7 @@ def test_11_hello_ok_features_only_for_gateway_and_spec_examples_parse(tmp_path:
     assert {"speaker.identify", "speaker.check", "speaker.state"} <= seen_types
     assert any(isinstance(msg, m.TurnStart) and msg.speaker is not None for _, msg in parsed)
     assert any(
-        isinstance(msg, m.HelloOk) and msg.features == ["speaker_attestation", "voice_session", "smoke_check"]
+        isinstance(msg, m.HelloOk) and msg.features == ["speaker_attestation", "voice_session", "smoke_check", "voice_newcomers_adult"]
         for _, msg in parsed
     )
 

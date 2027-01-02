@@ -513,13 +513,16 @@ def test_never_mind_takes_back_what_was_waiting():
 def test_what_came_of_an_adults_request_is_not_told_to_a_lower_voice():
     core = VoiceCore(transcriber=StubTranscriber("hello"), synthesizer=(tts := StubSynthesizer()), brain=StubBrain("Hi."), guard_s=0)
     from onmysayso_voice.speakerid.access import Cap
-    core._untold[CHILD.identity] = [("The front door is unlocked.", Cap.WEB_EGRESS | Cap.LOCKS, core._clock() + 60)]
+    core._untold[CHILD.identity] = [("The front door is unlocked.", Cap.WEB_EGRESS | Cap.LOCKS, core._clock() + 60, True)]
     t = FakeTransport()
 
     async def script():
         t.add_speaker(CHILD)
         say(t, CHILD)
-        await asyncio.sleep(0.15)
+        while not tts.said:  # noqa: ASYNC110 - closing the call gives up a turn that has not answered yet; run() bounds the wait
+            await asyncio.sleep(0.01)
+        # still held for a voice that may hear it (looked at before the call ends, which drops it)
+        assert [entry[0] for entry in core._untold[CHILD.identity]] == ["The front door is unlocked."]
 
     run(drive(core, t, script))
     assert tts.said == ["Hi."]

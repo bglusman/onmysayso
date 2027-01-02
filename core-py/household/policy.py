@@ -180,6 +180,7 @@ def decide_turn(
             turn_source=turn_source,
             voice_recognized=voice_recognized,
             place=place,
+            others_listening=speaker.others_listening,
         )
     else:
         facts = TurnAccessFacts(
@@ -197,6 +198,7 @@ def decide_turn(
             turn_source=turn_source,
             voice_recognized=voice_recognized,
             place=place,
+            others_listening=False,
         )
     outcome = unwrap_decision(
         dispatcher.decide("turn_access", facts) if dispatcher is not None else decide("turn_access", facts)

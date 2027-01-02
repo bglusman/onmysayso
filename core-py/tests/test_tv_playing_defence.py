@@ -217,7 +217,7 @@ def test_builtin_turn_access_strips_all_changing_caps_when_playing_unrecognized(
         out = decide("turn_access", TurnAccessFacts(
             ceiling="unknown", device_user=None, is_gateway=True, mode="normal", guest_hint=False,
             limit=None, speaker_state="identified", speaker_person="Pat",
-            speaker_ceiling="adult", speaker_caps=PROFILES["adult"].value,
+            speaker_ceiling="adult", speaker_caps=PROFILES["adult"].value, others_listening=False,
             playing=True, turn_source=src, voice_recognized=False, place="home",
         )).value
         assert out is not None
@@ -242,7 +242,7 @@ def test_builtin_turn_access_strips_all_changing_caps_when_playing_unrecognized(
         out = decide("turn_access", TurnAccessFacts(
             ceiling="unknown", device_user=None, is_gateway=True, mode="normal", guest_hint=False,
             limit=None, speaker_state="identified", speaker_person="Pat",
-            speaker_ceiling="adult", speaker_caps=PROFILES["adult"].value,
+            speaker_ceiling="adult", speaker_caps=PROFILES["adult"].value, others_listening=False,
             playing=playing, turn_source=src, voice_recognized=recognized, place="home",
         )).value
         assert out is not None
@@ -267,7 +267,7 @@ def test_lua_turn_access_reads_three_facts_and_can_choose_otherwise() -> None:
     res = disp.decide("turn_access", TurnAccessFacts(
         ceiling="unknown", device_user=None, is_gateway=True, mode="normal", guest_hint=False,
         limit=None, speaker_state="identified", speaker_person="Pat",
-        speaker_ceiling="adult", speaker_caps=PROFILES["adult"].value,
+        speaker_ceiling="adult", speaker_caps=PROFILES["adult"].value, others_listening=False,
         playing=True, turn_source="wake", voice_recognized=False, place="home",
     )).value
     assert res is not None

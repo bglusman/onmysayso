@@ -251,3 +251,9 @@ def test_a_satellite_that_an_app_removed_comes_back_only_by_the_owner(home: Home
     made = phone.op("satellites.remove", {"satellite": "maya-phone"}, confirm=asked["question"]["number"])["result"]
     assert phone.refused("history.undo", {"id": made["id"]})["code"] == "not_allowed"
     page.do("history.undo", {"id": made["id"]})
+
+
+def test_the_speech_servers_of_the_web_page_are_among_the_ways_out() -> None:
+    there = destinations({"stt": {"host": "ears.invalid", "port": 10300}, "tts": {"host": "voice.invalid", "port": 10200}})
+    assert {(d.service, d.to) for d in there if d.service in ("hearing", "speaking")} == {
+        ("hearing", "tcp://ears.invalid:10300"), ("speaking", "tcp://voice.invalid:10200")}

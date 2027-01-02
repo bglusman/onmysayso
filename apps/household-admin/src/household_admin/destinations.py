@@ -100,6 +100,11 @@ def destinations(household: Mapping[str, Any], satellites: Mapping[str, dict[str
         if p_weather.get("source", "auto") in ("auto", "open_meteo") and isinstance(p_weather.get("place"), dict):
             add("weather" if pname == "home" else f"weather:{pname}", "Open-Meteo (weather)", "https://api.open-meteo.com",
                 "Coordinates rounded to one decimal (about 10 km), forecast days and units (never who asked or the words)")
+    for service, title, section, what in (("hearing", "speech to text, for the web page", "stt", "The sound of what is said to the web page"),
+                                          ("speaking", "the voice, for the web page", "tts", "What the web page is answered aloud")):
+        speech = _dict(household.get(section))
+        if speech.get("host"):
+            add(service, title, f"tcp://{speech['host']}:{speech.get('port') or 0}", what)
     shelf = _dict(household.get("books"))
     add("shelf", "the ebook server", shelf.get("url"), "Which book is read, and how far", _keys(shelf))
     servers = _dict(household.get("mcp")).get("servers")

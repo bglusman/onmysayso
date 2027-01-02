@@ -19,7 +19,8 @@ from typing import Any
 
 from onmysayso_client.people import PEOPLE_KEYS, People, people_section, unknown_ceiling_setting
 from onmysayso_client.settings import (
-    ConfigError, CoreConfig, Endpoint, core_section, endpoint, flag, number, on_house_network, secret, url_setting,
+    ConfigError, CoreConfig, Endpoint, core_section, flag, number, on_house_network, secret, url_setting,
+    stt_settings, tts_settings,
 )
 from onmysayso_voice.speakerid.livekit import ParticipantDirectory
 from onmysayso_voice.speakerid.policy import Role, Tier
@@ -164,7 +165,6 @@ def parse_config(raw: dict[str, Any], environ: Mapping[str, str] | None = None) 
     lk, rooms, e2ee = raw.get("livekit") or {}, raw.get("rooms") or {}, raw.get("e2ee") or {}
     llm, remote, agent = raw.get("llm") or {}, raw.get("remote") or {}, raw.get("agent") or {}
     brain = str(agent.get("brain") or "core").strip().lower()
-    tts = raw.get("tts") or {}
     url = url_setting(lk.get("url"), "[livekit] url", ("ws", "wss"), errors)
     names = tuple(str(r) for r in rooms.get("names") or [])
     if not names:
@@ -176,7 +176,7 @@ def parse_config(raw: dict[str, Any], environ: Mapping[str, str] | None = None) 
     e2ee_env = str(e2ee.get("key_env") or "LIVEKIT_E2EE_KEY")
     if any(e2ee_default and r not in plain for r in names) and not secret(e2ee_env, environ):
         errors.append(f"E2EE is on for at least one room but the environment variable {e2ee_env} (shared key) is not set")
-    stt, tts_ep = endpoint(raw, "stt", errors), endpoint(raw, "tts", errors)
+    hearing, speaking = stt_settings(raw, errors), tts_settings(raw, errors)
     base = (url_setting(llm.get("base_url"), "[llm] base_url", ("http", "https"), errors)
             if llm or brain == "shim" else "")
     allow_hosted = flag(llm, "allow_hosted_llm", "[llm] allow_hosted_llm", False, errors)
@@ -196,7 +196,6 @@ def parse_config(raw: dict[str, Any], environ: Mapping[str, str] | None = None) 
     ttl = number(lk, "token_ttl_seconds", "[livekit] token_ttl_seconds", 600, int, errors)
     if not 30 <= ttl <= 3600 and not any("token_ttl_seconds" in e for e in errors):
         errors.append(f"[livekit] token_ttl_seconds must be 30-3600, got {ttl}")
-    sample_rate = number(tts, "sample_rate", "[tts] sample_rate", 24000, int, errors, positive=True)
     playout = number(agent, "playout_timeout_s", "[agent] playout_timeout_s", 30.0, float, errors, positive=True)
     guard_ms = number(agent, "echo_guard_ms", "[agent] echo_guard_ms", 300, int, errors, minimum=0)
     interruption = number(agent, "min_interruption_duration", "[agent] min_interruption_duration", 0.5, float, errors,
@@ -274,8 +273,8 @@ def parse_config(raw: dict[str, Any], environ: Mapping[str, str] | None = None) 
         api_secret_env=str(lk.get("api_secret_env") or "LIVEKIT_API_SECRET"), rooms=names,
         e2ee_default=e2ee_default, plaintext_rooms=plain,
         plaintext_identities=frozenset(str(i) for i in e2ee.get("plaintext_identities") or []),
-        e2ee_key_env=e2ee_env, stt=stt, stt_language=str((raw.get("stt") or {}).get("language") or "en"),
-        tts=tts_ep, tts_voice=str(tts.get("voice") or "") or None, tts_sample_rate=sample_rate,
+        e2ee_key_env=e2ee_env, stt=hearing.endpoint, stt_language=hearing.language,
+        tts=speaking.endpoint, tts_voice=speaking.voice, tts_sample_rate=speaking.sample_rate,
         llm_base_url=base, allow_hosted_llm=allow_hosted, llm_model=str(llm.get("model") or ""),
         llm_api_key_env=str(llm.get("api_key_env") or "") or None,
         agent_name=str(agent.get("name") or "onmysayso-agent"),

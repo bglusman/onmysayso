@@ -259,7 +259,9 @@ class _CoreClient:
         self.knows_smoke_check = False  # the core honours hello.smoke and keeps household timers off this connection
         self.announce_ha_only = False  # the core announces timers only through Home Assistant (no websocket notify)
         self.voice_newcomers_can_manage = False  # household setting: voice-introduced people may introduce/change/forget others
+        self.voice_newcomer_most: str | None = None  # household setting: the most they count as; None: the core does not say
         self.router_features: tuple[str, ...] = ()
+        self.web_voice: str | None = None  # on smoke checks: on, text_only, off or down; None when the core does not say
         self.on_connected: Callable[[], None] | None = None
         self.last_verbatim = False  # the last completed turn's reply must be spoken whole (``reply.done.verbatim``)
         self._done_verbatim = False
@@ -376,11 +378,18 @@ class _CoreClient:
             self.knows_voice_sessions = "voice_session" in features
             self.knows_smoke_check = "smoke_check" in features
             self.announce_ha_only = "announce_ha_only" in features
-            self.voice_newcomers_can_manage = "voice_newcomers_can_manage" in features
+            # One feature says both. A core that does not name the kind lets nobody introduced by voice manage others.
+            self.voice_newcomer_most, self.voice_newcomers_can_manage = None, False
+            for kind in ("child", "teen", "adult"):  # most protective first
+                manages = f"voice_newcomers_{kind}_manage" in features
+                if manages or f"voice_newcomers_{kind}" in features:
+                    self.voice_newcomer_most, self.voice_newcomers_can_manage = kind, manages
+                    break
             self.router_features = tuple(
                 f for f in features
                 if f in ("router_hosted", "router_local", "router_timers", "router_off", "router_none")
             )
+            self.web_voice = next((f.removeprefix("web_voice_") for f in features if str(f).startswith("web_voice_")), None)
             self.english_replies = data.get("english_replies") is not False
             raw_names, raw_terms = data.get("stt_names"), data.get("stt_terms")
             self.stt_names = tuple(x for x in raw_names if isinstance(x, str)) if isinstance(raw_names, list) else ()
@@ -774,7 +783,7 @@ class _CoreClient:
     async def turn(self, text: str, check: TurnCheck | None, *, game_timeout: bool = False,
                    listening_mode: str | None = None, reply_max_words: int | None = None,
                    turn_source: str | None = None, spoken_question: str | None = None,
-                   known_by: KnownBy | None = None,
+                   known_by: KnownBy | None = None, others_listening: bool = False, company: str | None = None,
                    limit: str | None = "keep", on_delta: Callable[[str], None] | None = None,
                    on_interim: Callable[[str], None] | None = None) -> str:
         """``limit`` lowers the speaker's ceiling in the core (None: no limit); "keep" repeats the last spoken turn's."""
@@ -835,7 +844,9 @@ class _CoreClient:
             speaker_block = m.TurnSpeaker(account=self._account, check=m.InlineSpeakerCheck(
                 score=check.score, mixed=bool(check.mixed)) if check is not None else None,
                 voice=m.SpeakerVoice(how=known_by.how, why=known_by.why or None, nearest=known_by.nearest or None,
-                                     saved=known_by.saved, alike=known_by.alike) if known_by is not None else None)
+                                     saved=known_by.saved, alike=known_by.alike) if known_by is not None else None,
+                others_listening=True if others_listening else None,
+                company=company if others_listening else None)
             playing = bool(self._is_playing()) if self._is_playing is not None else None
             start_frame = m.TurnStart(turn_id=turn_id, input="game_timeout" if game_timeout else "text",
                                       text=None if game_timeout else text, speaker=speaker_block,
@@ -1032,6 +1043,8 @@ class CoreBrain:
 
     accepts_check = True
     accepts_voice_context = True  # reply() takes ``listening_mode`` and ``reply_max_words``
+    accepts_others_listening = True  # reply() takes ``others_listening``: somebody else in the call hears the reply, too
+    accepts_company = True  # reply() takes ``company``: which listeners those are
     accepts_known_by = True  # reply() takes ``known_by``: how a shared microphone knows whose turn this is
     accepts_turn_source = True  # reply() takes ``turn_source``: "wake" or "followup"
     accepts_spoken_question = True  # reply() takes ``spoken_question``: last question spoken to the end on a follow-up
@@ -1086,7 +1099,11 @@ class CoreBrain:
         self.knows_smoke_check = False  # by what the core said when a connection was last made
         self.announce_ha_only = False  # by what the core said when a connection was last made
         self.voice_newcomers_can_manage = False  # by what the core said when a connection was last made
+        # by what the core said when a connection was last made; until one was, nobody introduced by voice counts as more than a child
+        self.voice_newcomer_most: str | None = "child"
+        self._limit_heard = False
         self.router_features: tuple[str, ...] = ()
+        self.web_voice: str | None = None  # on smoke checks: on, text_only, off or down; None when the core does not say
         self.last_protocol_error: str | None = None
         self._notify_sink: NotifySink | None = None
         self._household_notify_sink: HouseholdNotifySink | None = None
@@ -1256,7 +1273,10 @@ class CoreBrain:
                 self.knows_smoke_check = client.knows_smoke_check
                 self.announce_ha_only = client.announce_ha_only
                 self.voice_newcomers_can_manage = client.voice_newcomers_can_manage
+                self.voice_newcomer_most = client.voice_newcomer_most
+                self._limit_heard = True
                 self.router_features = client.router_features
+                self.web_voice = client.web_voice
                 self.core_version = client.core_version
                 self.english_replies = client.english_replies
                 self.stt_names = client.stt_names
@@ -1337,6 +1357,8 @@ class CoreBrain:
         reply_max_words: int | None = None,
         turn_source: str | None = None, spoken_question: str | None = None,
         known_by: KnownBy | None = None,
+        others_listening: bool = False,
+        company: str | None = None,
         on_delta: Callable[[str], None] | None = None,
         on_interim: Callable[[str], None] | None = None,
     ) -> str:
@@ -1354,7 +1376,7 @@ class CoreBrain:
         try:
             out = await client.turn(text, check, listening_mode=listening_mode, reply_max_words=reply_max_words,
                                     turn_source=turn_source, spoken_question=spoken_question, known_by=known_by,
-                                    limit=_limit_for(access), on_delta=on_delta, on_interim=on_interim)
+                                    others_listening=others_listening, company=company, limit=_limit_for(access), on_delta=on_delta, on_interim=on_interim)
         except CoreProtocolError as exc:
             self.last_protocol_error = str(exc)
             log.error("core protocol error at %s: %s", self._cfg.url, exc)
@@ -1396,6 +1418,12 @@ class CoreBrain:
             await client.close()
             return "core_down"
         return None
+
+    async def learn_newcomer_limit(self, identity: str) -> None:
+        """Connect as ``identity`` unless the core has said already what newcomers count as, for a transport that does not
+        connect at startup. When it cannot be reached they stay children, and the next turn asks again."""
+        if not self._limit_heard:
+            await self.ensure_connected(identity)
 
     async def check_voice_name(self, name: str) -> str | None:
         """Ask the core whether a fresh voice-introduced account for ``name`` would be accepted."""

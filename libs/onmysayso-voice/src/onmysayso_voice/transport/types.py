@@ -71,6 +71,7 @@ class TransportCapabilities:
     """What a transport or device adapter can do; one shared place turns this into ``Hello.capabilities`` and wiring."""
 
     stream: StreamSinkAdapter | StreamUrlAdapter | None = None
+    knows_listeners: bool = False  # ``roster()`` names every account that hears a reply (a call; a room's microphone cannot tell)
 
 
 class Transport(ABC):

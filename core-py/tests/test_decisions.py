@@ -14,6 +14,11 @@ from household.decisions import (
     AskFirstFacts, DecisionResult, DecisionStatus, OpenQuestionFacts, OpenQuestionOutcome,
     TurnAccessFacts, decide, unwrap_decision,
 )
+from household.gateway import SlotState, SlotView
+from household.memory_view import ConnectionHistory, memory_for_turn
+from household.policy import TurnDecision, decide_turn
+from onmysayso_memory.memory import Viewer
+from onmysayso_voice.speakerid.access import PROFILES, Cap
 
 
 def test_a_result_holds_a_value_exactly_when_it_is_decided():
@@ -75,3 +80,43 @@ def test_open_question_decision_table(turn_source: str | None, within_window: bo
         asked_by_profile="adult", same_account=True, room="kitchen", within_window=within_window,
     )
     assert unwrap_decision(decide("open_question", facts)) == OpenQuestionOutcome(allow=expected)
+
+
+@pytest.mark.parametrize("ceiling", ["adult", "teen", "child"])
+def test_others_listening_takes_only_the_hearing_of_private_things(ceiling: str) -> None:
+    """Rights to do something, the person and the profile stay; a limit that lowered the turn stays the reason."""
+    def turn(others: bool, limit: str | None = None) -> TurnDecision:
+        slot = SlotView(account="a", state=SlotState.IDENTIFIED, person="Alice", ceiling=ceiling, caps=PROFILES[ceiling],
+                        others_listening=others)
+        return decide_turn(ceiling="unknown", user=None, mode="normal", guest_hint=False, speaker=slot, limit=limit).with_own_memory()
+
+    alone, group = turn(False), turn(True)
+    assert alone.own_private_reader or alone.allows(Cap.READ_PRIVATE_MEMORY)
+    assert not group.own_private_reader and not group.allows(Cap.READ_PRIVATE_MEMORY)
+    assert group.access.caps == alone.access.caps & ~Cap.READ_PRIVATE_MEMORY
+    assert (group.profile, group.person, group.keeps_to_self) == (alone.profile, alone.person, alone.keeps_to_self)
+    assert turn(True, "restricted").lowered == turn(False, "restricted").lowered
+
+
+@pytest.mark.parametrize(("ceiling", "takes", "compared"), [
+    ("adult", Cap.NONE, True), ("teen", Cap.NONE, True), ("adult", Cap.READ_PRIVATE_MEMORY, False)])
+def test_with_others_listening_private_records_are_compared_with_and_never_read(ceiling: str, takes: Cap, compared: bool) -> None:
+    """Only the core's own look finds them, and only for somebody who alone would hear them: as private as alone, no more."""
+    class Policy:
+        def search(self, query: str, viewer: Viewer, **_kw: object) -> list[bool]:
+            return [viewer.local]
+
+    def looks(others: bool) -> tuple[bool, bool, bool]:
+        slot = SlotView(account="a", state=SlotState.IDENTIFIED, person="Alice", ceiling=ceiling, caps=PROFILES[ceiling] & ~takes,
+                        others_listening=others)
+        turn = decide_turn(ceiling="unknown", user=None, mode="normal", guest_hint=False, speaker=slot)
+        view = memory_for_turn(Policy(), ConnectionHistory(), session_id="s", access=turn.access, no_store=False, guest=False,  # type: ignore[arg-type]
+                               private_reader="Alice" if turn.own_private_reader else None, unsure_whose=False)
+        me = Viewer("Alice", local=True)
+        before = view.search("clinic", me)[0]
+        with view.allow_core_private():  # type: ignore[union-attr]
+            inside = view.search("clinic", me)[0]
+        return before, inside, view.search("clinic", me)[0]  # type: ignore[return-value]
+
+    assert looks(others=True) == (False, compared, False)
+    assert looks(others=False) == (compared, compared, compared)

@@ -59,7 +59,7 @@ KNOWN_KEYS: dict[str, frozenset[str]] = {
         "version", "state_dir", "turn_deadline_s", "time_scale", "devices", "llm", "hosted", "ha", "places",
         "gateway", "memory", "announce", "programs", "language", "people", "questions_judge",
         "questions_stop", "questions_allow_children", "decisions", "policy", "debug", "gathering",
-        "media", "books", "recipes", "weather", "mcp", "wait_line_after_s", "timezone", "words", "stt_hints",
+        "media", "books", "recipes", "weather", "mcp", "wait_line_after_s", "timezone", "words", "stt_hints", "stt", "tts",
     }),
     "devices.*": frozenset({"device_id", "token_sha256", "user", "ceiling", "default_mode", "gateway", "attested_accounts", "place", "stt_host"}),
     "devices.*.attested_accounts.*": frozenset({"person", "ceiling", "caps"}),
@@ -75,6 +75,8 @@ KNOWN_KEYS: dict[str, frozenset[str]] = {
     "debug": frozenset({"save_requests", "keep_days", "save_everyone"}),
     "gathering": frozenset({"enabled"}),
     "stt_hints": frozenset({"max_count", "max_bytes"}),
+    "stt": frozenset({"host", "port", "language"}),
+    "tts": frozenset({"host", "port", "voice", "sample_rate"}),
     "decisions": frozenset({
         "router", "routes", "target_picker", "local", "addressed",
         "addressed_wake_threshold", "addressed_followup_threshold", "addressed_run",
