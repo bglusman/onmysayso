@@ -8,8 +8,8 @@
 //                                    the gateway half is Gateway.dfy)
 //   libs/onmysayso-tools/.../tools.py : TOOLS (names, network flag), offered(), dispatch() refusals
 //   libs/onmysayso-voice/.../access.py: TurnAccess.logs_text
-// Abstracted: ceiling strings are matched after trimming spaces and ASCII-lowercasing (Python strip()/lower() are
-// wider; the vectors only use ASCII and spaces). The tool bodies and their argument checks are out of scope: a
+// Abstracted: ceiling strings are matched after trimming ASCII white space and ASCII-lowercasing (Python's strip() and
+// lower() also know other alphabets' space and case, where the model answers Unknown). The tool bodies and their argument checks are out of scope: a
 // dispatch that passes the policy is reported as `Allowed`, never executed; what the policy tells a body it may do is
 // modeled (HomeLocks, HomePeople, Audiobooks, MediaSendOut, KeepsTimerLabel). `memory_zone` is not modeled here. Every
 // optional tool counts as configured. How the brain finds out that the context holds private content is not modeled.
@@ -20,7 +20,8 @@ module Policy {
   datatype Option<T> = None | Some(v: T)
 
   // ------------------------------------------------------------------------------------------- ceiling parsing
-  function IsSpace(c: char): bool { c == ' ' }
+  // The ASCII white space that Python's strip() takes off. Other white space is left on, so such a name is Unknown.
+  function IsSpace(c: char): bool { c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == 11 as char || c == 12 as char }
 
   function TrimLeft(s: string): string
     decreases |s|
@@ -48,7 +49,7 @@ module Policy {
   // A lower-case name with no spaces parses to itself: the form every literal in the witnesses has. Stated once, generically,
   // so no witness has to make the solver compute Lower/Trim over a string literal (that was Z3-version dependent).
   lemma ParseLiteral(name: string)
-    requires forall i :: 0 <= i < |name| ==> name[i] != ' ' && !('A' <= name[i] <= 'Z')
+    requires forall i :: 0 <= i < |name| ==> !IsSpace(name[i]) && !('A' <= name[i] <= 'Z')
     ensures Lower(TrimRight(TrimLeft(name))) == name
   {
     assert TrimLeft(name) == name;

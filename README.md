@@ -38,6 +38,7 @@ Verified by automated tests and live household use (as of 2026-12-28):
 - **Hardware**:
   - A Debian/Ubuntu host or container for `core-py` (and optional local CPU `llama-server` or Wyoming services).
   - A Mac (Apple silicon; the default install needs macOS 14 or later) or Linux (x86_64 or 64-bit ARM) machine to run `apps/local-satellite`, `apps/esphome-satellite`, and optionally `apps/mlx-stt-server` / `apps/ha-chatterbox-tts`.
+  - **Rust** (rustup) and a C linker, to build from source: the permission rules are compiled (`libs/onmysayso-policy`). The installer for the Debian/Ubuntu core host fetches its own; on a machine where you run `uv sync` yourself, install [rustup](https://rustup.rs) first.
   - **Intel Macs are not supported**: the current `cryptography` releases, which carry security fixes, do not publish for them. There `uv sync` stops with "The current Python platform is not compatible with the lockfile's supported environments". The hardware can still be a satellite if it runs Linux instead of macOS (not tried by us on Mac hardware).
   - Optionally, an ESPHome-class voice device (such as Home Assistant Voice Preview Edition) on your LAN.
 - **Accounts & services**:
@@ -58,11 +59,12 @@ No big computer is needed for the models if you rent them: about 10 dollars a mo
 
 ## Before anything else
 
-On a new Debian or Ubuntu (on a Mac only the last two lines, and `git` comes with the Xcode command line tools):
+On a new Debian or Ubuntu (on a Mac only the last three lines; `git` and the C linker come with the Xcode command line tools):
 
 ```sh
-sudo apt install git curl bzip2 libportaudio2                # libportaudio2 and bzip2 are for a satellite on this computer
+sudo apt install git curl gcc libc6-dev bzip2 libportaudio2  # gcc and libc6-dev build the permission rules; the last two are for a satellite here
 curl -LsSf https://astral.sh/uv/0.14.0/install.sh | sh       # uv, which also fetches Python 3.12; open a new terminal afterwards
+curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh   # Rust, for the permission rules; open a new terminal afterwards
 git clone https://github.com/bglusman/onmysayso && cd onmysayso
 ```
 

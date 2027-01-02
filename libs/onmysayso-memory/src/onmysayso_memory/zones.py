@@ -11,7 +11,6 @@ import importlib
 import datetime
 import logging
 import re
-import sys
 import threading
 import tomllib
 from collections.abc import Callable, Mapping
@@ -19,6 +18,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+
+from onmysayso_policy import allows_reader, select_zone
 
 from onmysayso_memory.memory import Event, LogMemory, MemoryStore, NoMemory, Viewer, _phrase_re
 from onmysayso_memory.people import (
@@ -114,14 +115,20 @@ class ZoneConfig:
         return self.location.kind == "azure_blob" or self.engine == "honcho"
 
     def allows_reader(self, person: PersonId | None, roster: Roster) -> bool:
-        """True iff ``person`` is a known roster person authorized to read/write this zone."""
-        if person is None or person == GUEST_PERSON:
+        """True iff ``person`` is a known roster person authorized to read/write this zone (``AllowsReader``,
+        ZoneIsolation.dfy)."""
+        if person is None or person == GUEST_PERSON:  # a guest is nobody, whatever the roster says
             return False
-        if roster.known(person) is None:
-            return False
-        if "*" in self.readers:
-            return True
-        return str(person) in self.readers
+        # The rules count people by number: everybody named here gets one.
+        ids: dict[str, int] = {}
+
+        def number(name: str) -> int:
+            return ids.setdefault(name, len(ids))
+
+        asking = number(str(person))
+        readers = [number(r) for r in self.readers if r != "*"]
+        roster_ids = [asking] if roster.known(person) is not None else []
+        return allows_reader("*" in self.readers, readers, asking, roster_ids)
 
 
 @dataclass(frozen=True)
@@ -333,7 +340,7 @@ class ZoneRouter:
         self._device_rooms = {k.strip(): v.strip() for k, v in (device_rooms or {}).items()}
         self._clock = clock or (lambda: datetime.datetime.now(datetime.UTC))
         self._lock = threading.Lock()
-        self._overrides: dict[str, tuple[str, float]] = {}  # session_key -> (zone_name, expires_ts)
+        self._overrides: dict[str, tuple[str, int]] = {}  # session_key -> (zone_name, expires, in microseconds)
 
     def _now_dt(self, override: datetime.datetime | float | None) -> datetime.datetime:
         val = self._clock() if override is None else override
@@ -343,14 +350,6 @@ class ZoneRouter:
             return val.replace(tzinfo=datetime.UTC)
         return val
 
-    def _reader_rank(self, zone_name: str) -> tuple[int, str]:
-        z = self.config.zones[zone_name]
-        count = sys.maxsize if "*" in z.readers else len(set(z.readers))
-        return (count, zone_name)
-
-    def _pick(self, candidates: list[str]) -> str:
-        return min(dict.fromkeys(candidates), key=self._reader_rank)
-
     def clear_override(self, session_id: str = "") -> None:
         skey = (session_id or "").strip()
         if not skey:
@@ -359,105 +358,54 @@ class ZoneRouter:
             self._overrides.pop(skey, None)
 
     def select(self, ctx: TurnContext) -> str:
-        """Select the zone name for ``ctx`` using precedence:
-        phrase override > matrix account > device > room(+time window) > time window alone > default_zone.
-        """
+        """Select the zone name for ``ctx``. Which rules this turn hits is found here; which zone that gives is
+        ``Select`` (ZoneIsolation.dfy): exit or default phrase > phrase override > matrix account > device >
+        room(+time window) > time window alone > default_zone, the fewest readers winning within a step."""
         now_dt = self._now_dt(ctx.now)
-        now_ts = now_dt.timestamp()
+        now_us = round(now_dt.timestamp() * 1_000_000)
         skey = (ctx.session_id or "").strip()
         utterance = ctx.utterance or ""
-
-        # Tier 1: exit phrases and phrase overrides (highest precedence)
-        if utterance:
-            for rule in self.config.rules:
-                rx_exit = _phrase_re(rule.exit_phrase)
-                if rx_exit is not None and rx_exit.search(utterance):
-                    if skey:
-                        with self._lock:
-                            self._overrides.pop(skey, None)
-                    return self.config.default_zone
-                if rule.zone == self.config.default_zone and rule.phrase:
-                    rx_def = _phrase_re(rule.phrase)
-                    if rx_def is not None and rx_def.search(utterance):
-                        if skey:
-                            with self._lock:
-                                self._overrides.pop(skey, None)
-                        return self.config.default_zone
-
-            phrase_hits: list[RoutingRule] = []
-            for rule in self.config.rules:
-                if rule.phrase and rule.zone != self.config.default_zone:
-                    rx = _phrase_re(rule.phrase)
-                    if rx is not None and rx.search(utterance):
-                        phrase_hits.append(rule)
-            if phrase_hits:
-                winner = self._pick([r.zone for r in phrase_hits])
-                if skey:
-                    ttl = max(r.ttl_minutes for r in phrase_hits if r.zone == winner)
-                    with self._lock:
-                        self._overrides[skey] = (winner, now_ts + ttl * 60.0)
-                return winner
-
-        if skey:
-            with self._lock:
-                active = self._overrides.get(skey)
-                if active is not None:
-                    if now_ts < active[1]:
-                        return active[0]
-                    self._overrides.pop(skey, None)
-
-        # Tier 2: matrix account
-        if ctx.matrix_account:
-            acct = ctx.matrix_account.strip().lower()
-            hits = [
-                r.zone
-                for r in self.config.rules
-                if r.matrix_accounts
-                and acct in {a.lower() for a in r.matrix_accounts}
-                and (r.time_window is None or r.time_window.matches(now_dt))
-            ]
-            if hits:
-                return self._pick(hits)
-
-        # Tier 3: device
+        acct = (ctx.matrix_account or "").strip().lower()
         dev = (ctx.device or "").strip()
-        if dev:
-            hits = [
-                r.zone
-                for r in self.config.rules
-                if r.devices
-                and dev in r.devices
-                and (r.time_window is None or r.time_window.matches(now_dt))
-            ]
-            if hits:
-                return self._pick(hits)
-
-        # Tier 4: room (+ optional time window)
         room = (ctx.room or self._device_rooms.get(dev, "")).strip().lower()
-        if room:
-            hits = [
-                r.zone
-                for r in self.config.rules
-                if r.rooms
-                and room in {rm.lower() for rm in r.rooms}
-                and (r.time_window is None or r.time_window.matches(now_dt))
-            ]
-            if hits:
-                return self._pick(hits)
 
-        # Tier 5: time window alone
-        hits = [
-            r.zone
+        def said(phrases: tuple[str, ...]) -> bool:
+            rx = _phrase_re(phrases)
+            return rx is not None and rx.search(utterance) is not None
+
+        def in_window(rule: RoutingRule) -> bool:
+            return rule.time_window is None or rule.time_window.matches(now_dt)
+
+        names = sorted(self.config.zones)  # the order that breaks a tie
+        number = {name: n for n, name in enumerate(names)}
+        zones = [("*" in self.config.zones[n].readers, len(set(self.config.zones[n].readers))) for n in names]
+        rules = [
+            (
+                number[r.zone],
+                max(1, round(r.ttl_minutes * 60_000_000)),
+                said(r.phrase),
+                said(r.exit_phrase),
+                bool(acct) and acct in {a.lower() for a in r.matrix_accounts} and in_window(r),
+                bool(dev) and dev in r.devices and in_window(r),
+                bool(room) and room in {rm.lower() for rm in r.rooms} and in_window(r),
+                r.time_window is not None
+                and not (r.phrase or r.exit_phrase or r.matrix_accounts or r.devices or r.rooms)
+                and r.time_window.matches(now_dt),
+            )
             for r in self.config.rules
-            if r.time_window is not None
-            and not (r.phrase or r.exit_phrase or r.matrix_accounts or r.devices or r.rooms)
-            and r.time_window.matches(now_dt)
         ]
-        if hits:
-            return self._pick(hits)
-
-        # Tier 6: default zone
-        return self.config.default_zone
+        with self._lock:
+            active = self._overrides.get(skey) if skey else None
+            held = None if active is None else (number[active[0]], active[1])
+            zone, held = select_zone(
+                number[self.config.default_zone], zones, rules, bool(skey), held, now_us, bool(utterance)
+            )
+            if skey:
+                if held is None:
+                    self._overrides.pop(skey, None)
+                else:
+                    self._overrides[skey] = (names[held[0]], held[1])
+        return names[zone]
 
 
 # --------------------------------------------------------------------------------------------- runtime & tool store

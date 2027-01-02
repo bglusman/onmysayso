@@ -1,0 +1,4 @@
+# The compiler that builds the permission rules. deploy/core/component.toml installs this same version.
+[toolchain]
+channel = "1.101.0"
+profile = "minimal"

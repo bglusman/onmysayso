@@ -78,7 +78,7 @@ def test_demotion_vectors_probe_every_threshold_at_t_minus_1_t_and_t_plus_1() ->
     probed: dict[str, dict[int, set[int]]] = {"demote_below": {}, "demote_hard_below": {}, "identify_min_score": {}}
     for vec in v.load("demotion"):
         c = vec["input"]["config"]
-        scores = {e["score"] for e in vec["input"]["events"] if e["score"] is not None}
+        scores = {e["score"] for e in vec["input"]["events"] if e.get("score") is not None}
         for key in probed:
             if c[key] is not None:
                 probed[key].setdefault(c[key], set()).update(scores)
