@@ -72,7 +72,7 @@ id = "off-the-record-not-stored"
 says = "An off-the-record turn is not stored."
 decisions = ["D26"]
 status = "kept"
-test = "core-py/tests/test_household_turns.py::test_off_the_record_turn_writes_nothing_and_stays_local"
+test = "core-py/tests/test_household_turns.py::test_off_the_record_turn_writes_nothing"
 
 [[promise]]
 id = "guest-marker"
