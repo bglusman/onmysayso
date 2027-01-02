@@ -69,7 +69,7 @@ from web_client.server import Config, InterimText
 
 from household.action_facts import CHOOSE, NO_ACTION, NO_ACTION_SCHEMA, READ_NOW, ASKS, CHOICE_TEXT_CHARS, TurnFacts, declines, says_any
 from household.authority import (
-    TOOL_CAP, cap_for_tool, dispatch_tool, has_forecast, has_home_control, may_change, may_set_listening,
+    TOOL_CAP, cap_for_tool, carried_confirm_assumed, dispatch_tool, has_forecast, has_home_control, may_change, may_set_listening,
     mcp_refusal, offered_tools, permitted_skills, ProfileName, select_turn_models, validate_skills,
 )
 from household.config import (
@@ -569,15 +569,6 @@ def _voice_recognized(slot: SlotView, voice: m.SpeakerVoice | None, *, guest_hin
     if guest_hint or slot.state is not SlotState.IDENTIFIED or voice is None or slot.ceiling == "unknown":
         return False
     return voice.how == "voice"
-
-
-def _carried_confirm_assumed(decision: TurnDecision, voice: m.SpeakerVoice | None) -> bool:
-    """True when a turn's voice must not answer yes to an open confirmation under ``carried_yes`` policy."""
-    if not m.voice_is_assumed(voice) or voice is None:
-        return False
-    facts = CarriedYesFacts(how=voice.how, alike=voice.alike is True, kind="confirm")
-    res = decision.dispatcher.decide("carried_yes", facts) if decision.dispatcher is not None else decide("carried_yes", facts)
-    return not unwrap_decision(res).allow
 
 
 def _policy_profile(decision: TurnDecision) -> str:
@@ -1131,7 +1122,7 @@ class HouseholdAgent(Agent):
                 and (forgetting._before.private or forgetting._before.local)
             )
             no_voice_for: str | None = getattr(self.assistant, "no_voice_for", None)
-            if forgetting is not None and "forget" in names and (reply := forgetting.answer(command, ctx, assumed=_carried_confirm_assumed(decision, voice), no_voice_for=no_voice_for)) is not None:
+            if forgetting is not None and "forget" in names and (reply := forgetting.answer(command, ctx, assumed=carried_confirm_assumed(decision, voice), no_voice_for=no_voice_for)) is not None:
                 if was_private_before:
                     turn_log.private_context = True
                     turn_log.core_private_reply = True
@@ -1143,7 +1134,7 @@ class HouseholdAgent(Agent):
                 asked_in = replace(decision, context_private=False)
                 on_tool(True)
                 try:
-                    reply = mcp.answer(command, person=decision.person, assumed=_carried_confirm_assumed(decision, voice),
+                    reply = mcp.answer(command, person=decision.person, assumed=carried_confirm_assumed(decision, voice),
                                        no_voice_for=no_voice_for,
                                        may=lambda server, tool: still_valid() and mcp_refusal(server, tool, decision=asked_in, place=mcp.place) is None)
                 finally:

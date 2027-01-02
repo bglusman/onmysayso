@@ -46,8 +46,8 @@ _CORE = str(Path(__file__).resolve().parents[1] / "core-py")
 if _CORE not in sys.path:
     sys.path.append(_CORE)
 
-from household.authority import dispatch_tool  # noqa: E402
-from household.brain import HouseholdBrain, _carried_confirm_assumed  # noqa: E402
+from household.authority import carried_confirm_assumed, dispatch_tool  # noqa: E402
+from household.brain import HouseholdBrain  # noqa: E402
 from household.config import parse_config  # noqa: E402
 from household.confirm import ASSUMED_GAVE_UP, ASSUMED_REFUSAL, ConfirmOffer, ConfirmKey, read_answer  # noqa: E402
 from household.decisions import CarriedYesFacts, CarriedYesOutcome, decide, unwrap_decision  # noqa: E402
@@ -452,14 +452,14 @@ def test_carried_yes_policy_default_loosen_and_fail_closed() -> None:
         policies={"carried_yes": PolicySpec(engine="lua", source="function decide(f) return { allow = true } end")},
     )
     assert unwrap_decision(loosen.decide("carried_yes", CarriedYesFacts("session", False, "confirm"))).allow is True
-    assert _carried_confirm_assumed(_adult_decision(dispatcher=loosen), m.SpeakerVoice("session", nearest=None, alike=False)) is False
+    assert carried_confirm_assumed(_adult_decision(dispatcher=loosen), m.SpeakerVoice("session", nearest=None, alike=False)) is False
 
     broken = PolicyDispatcher(
         engines=default_policy_engines(),
         policies={"carried_yes": PolicySpec(engine="lua", source='function decide(f) error("boom") end')},
     )
     assert unwrap_decision(broken.decide("carried_yes", CarriedYesFacts("session", False, "high_harm"))).allow is False
-    assert _carried_confirm_assumed(_adult_decision(dispatcher=broken), m.SpeakerVoice("session", nearest=None, alike=False)) is True
+    assert carried_confirm_assumed(_adult_decision(dispatcher=broken), m.SpeakerVoice("session", nearest=None, alike=False)) is True
 
 
 def test_assumed_refusal_names_working_words_and_reads_repeated_action() -> None:
