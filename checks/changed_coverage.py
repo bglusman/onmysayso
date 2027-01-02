@@ -109,7 +109,25 @@ def report(changed: Mapping[str, Collection[int]], measured: Mapping[str, Any]) 
     return "\n".join(lines)
 
 
-def _coverage_json(base: str, budget: float, jobs: str, root: Path, tmp: Path) -> tuple[int, dict[str, Any]]:
+def _measured(changed: Collection[str], rc_file: Path, out: Path, root: Path) -> dict[str, Any]:
+    """The ``files`` object of ``coverage json``, for the changed files alone. Only they are read, and an unrestricted report
+    fails on code whose source is not there: PyAV's compiled modules name ``generated/...`` relative to the working folder."""
+    include = ",".join(str(root / name) for name in sorted(changed))
+    made = subprocess.run(
+        [sys.executable, "-m", "coverage", "json", f"--rcfile={rc_file}", f"--include={include}", "-o", str(out)],
+        cwd=root, check=False, capture_output=True, text=True,
+    )
+    if made.returncode:
+        if "No data to report." in made.stdout + made.stderr:  # none of them was measured: the report says so by name
+            return {}
+        sys.stderr.write(made.stdout + made.stderr)
+        made.check_returncode()
+    return json.loads(out.read_text(encoding="utf-8"))["files"]
+
+
+def _coverage_json(
+    changed: Collection[str], base: str, budget: float, jobs: str, root: Path, tmp: Path
+) -> tuple[int, dict[str, Any]]:
     data, out, rc_file = tmp / "data", tmp / "coverage.json", tmp / "coveragerc"
     rc_file.write_text(
         f"[run]\nsource = {root}\nomit = */.venv/*\npatch = subprocess\nparallel = true\ndata_file = {data}\n",
@@ -122,8 +140,7 @@ def _coverage_json(base: str, budget: float, jobs: str, root: Path, tmp: Path) -
         cwd=root, check=False,
     ).returncode
     subprocess.run([*coverage, "combine", f"--rcfile={rc_file}"], cwd=root, check=True)
-    subprocess.run([*coverage, "json", f"--rcfile={rc_file}", "-o", str(out)], cwd=root, check=True)
-    return tests, json.loads(out.read_text(encoding="utf-8"))["files"]
+    return tests, _measured(changed, rc_file, out, root)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -138,7 +155,7 @@ def main(argv: list[str] | None = None) -> int:
     tests, measured = 0, {}
     if changed:
         with tempfile.TemporaryDirectory(prefix="changed-coverage-") as tmp:
-            tests, measured = _coverage_json(args.base, args.budget, args.jobs, root, Path(tmp))
+            tests, measured = _coverage_json(changed, args.base, args.budget, args.jobs, root, Path(tmp))
     text = report(changed, measured)
     if tests:
         text += f"\n\n**The tests run for this report did not pass (exit {tests}); the numbers may be low.**"
