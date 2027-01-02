@@ -65,7 +65,7 @@ NO_LEGACY_NAME_PATHS: tuple[str, ...] = (
     "core-py/household/listening.py",
     "core-py/household/media_route.py",
     "core-py/household/programs.py",
-    "core-py/household/recipe_route.py",
+    "libs/onmysayso-tools/src/onmysayso_tools/recipe_steps.py",
 )
 
 

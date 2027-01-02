@@ -44,7 +44,6 @@ CEILING: dict[str, int] = {
     "programs.py": 71,
     "questions.py": 890,
     "questions_judge.py": 10,
-    "recipe_route.py": 39,
     "request_log.py": 1,
     "reviews.py": 1,
     "skills.py": 31,
