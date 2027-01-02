@@ -642,6 +642,7 @@ class VoiceCore:
         self._prune_recordings()
         self._audio_log: CallAudioLog | None = None
         self._recording_stopped = False
+        self._recording_failed = False  # a microphone track of the open recording is not being written
         self._child_training: ChildTraining | None = None
         self._floor = asyncio.Lock()  # one reply voice
         self._playing = False
@@ -843,8 +844,8 @@ class VoiceCore:
 
     @property
     def recording_stopped(self) -> bool:
-        """Asked to record, but it could not start, or somebody joined who has not agreed."""
-        return self._recording_stopped
+        """Asked to record, but it could not start, writing it failed, or somebody joined who has not agreed."""
+        return self._recording_stopped or self._recording_failed
 
     @property
     def playing(self) -> bool:
@@ -860,7 +861,7 @@ class VoiceCore:
             if callable(unwire := getattr(self._brain, "unwire_transport", None)):
                 unwire()
             raise
-        self._recording_stopped = False
+        self._recording_stopped = self._recording_failed = False
         tasks: set[asyncio.Task[None]] = set()
         self._transport = transport
         if callable(set_sink := getattr(self._brain, "set_notify_sink", None)):
@@ -911,6 +912,7 @@ class VoiceCore:
         try:
             self._audio_log = CallAudioLog(directory, self._tts.sample_rate)
             self._child_training = ChildTraining(self._audio_log)
+            self._recording_failed = False
             log.warning("full call audio capture started path=%s", self._audio_log.path)
         except OSError as exc:
             self._recording_stopped = True
@@ -923,6 +925,7 @@ class VoiceCore:
         try:
             capture = RawAudioCapture(str(self._audio_log.path), who.identity)
         except OSError as exc:
+            self._recording_failed = True
             log.warning("raw microphone capture unavailable: %s", exc)
             return None
         self._audio_log.event("microphone_start", identity=who.identity, file=capture.path.name, rate=16000)
@@ -1139,6 +1142,8 @@ class VoiceCore:
                         capture, capture_log = self._capture(who), self._audio_log
                 if capture is not None and not self._recording_stopped:
                     capture.write(frame)  # best effort: a write failure stops the capture, not the call
+                    if capture.failed:
+                        self._recording_failed = True
                 loop_now = asyncio.get_running_loop().time()
                 if not self._policy.listen(who, playing=self._playing or loop_now < self._muted_until):
                     seg.reset()
