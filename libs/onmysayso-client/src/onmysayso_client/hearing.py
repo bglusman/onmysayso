@@ -6,12 +6,12 @@ import asyncio
 import enum
 import logging
 import math
-import sys
 import time
-from array import array
 from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import replace
 from typing import Any
+
+import numpy as np
 
 from onmysayso_client.people import People, voice_ceiling
 from onmysayso_client.recording import check_recording_env, ready_recording_dir
@@ -615,16 +615,14 @@ class MicLevelLog:
         n = len(pcm) - (len(pcm) % 2)
         if n == 0:
             return None
-        samples = array("h")
-        samples.frombytes(pcm[:n])
-        if sys.byteorder != "little":
-            samples.byteswap()
-        lo, hi = min(samples), max(samples)
+        samples = np.frombuffer(pcm, dtype="<i2", count=n // 2)
+        lo, hi = int(samples.min()), int(samples.max())
         if lo == 0 and hi == 0:
             self.zero_samples += len(samples)
         else:
             self.zero_samples = 0
-        self._sum_sq += sum(x * x for x in samples)
+        wide = samples.astype(np.int64)  # int16 squares overflow anything narrower
+        self._sum_sq += int(wide @ wide)
         self._count += len(samples)
         self._min = lo if self._min is None else min(self._min, lo)
         self._max = hi if self._max is None else max(self._max, hi)
