@@ -79,6 +79,7 @@ class Config:
     unknown_ceiling: Tier = Tier.RESTRICTED
     extras: dict[str, Any] = field(default_factory=dict)
     hosted_voice: HostedVoiceConfig | None = None  # core engine: a hosted voice, for what need not stay home
+    announce_wait_s: float = 30.0   # core engine: an announcement waits this long at most while something is said to the assistant
 
     def wake_mode_for(self, room: str) -> str:
         """The listening mode a call in ``room`` starts in: ``always`` or ``wake_word`` (a voice can switch it later)."""
@@ -200,6 +201,7 @@ def parse_config(raw: dict[str, Any], environ: Mapping[str, str] | None = None) 
     if not 30 <= ttl <= 3600 and not any("token_ttl_seconds" in e for e in errors):
         errors.append(f"[livekit] token_ttl_seconds must be 30-3600, got {ttl}")
     playout = number(agent, "playout_timeout_s", "[agent] playout_timeout_s", 30.0, float, errors, positive=True)
+    announce_wait = number(agent, "announce_wait_s", "[agent] announce_wait_s", 30.0, float, errors, minimum=0)
     guard_ms = number(agent, "echo_guard_ms", "[agent] echo_guard_ms", 300, int, errors, minimum=0)
     interruption = number(agent, "min_interruption_duration", "[agent] min_interruption_duration", 0.5, float, errors,
                            minimum=0)
@@ -284,7 +286,7 @@ def parse_config(raw: dict[str, Any], environ: Mapping[str, str] | None = None) 
         llm_api_key_env=str(llm.get("api_key_env") or "") or None,
         agent_name=str(agent.get("name") or "onmysayso-agent"),
         remote_enabled=remote_on, remote_public_url=public, token_ttl_seconds=ttl,
-        min_interruption_duration=interruption, echo_guard_s=guard_ms / 1000, playout_timeout_s=playout,
+        min_interruption_duration=interruption, echo_guard_s=guard_ms / 1000, playout_timeout_s=playout, announce_wait_s=announce_wait,
         engine=engine, participants=directory, brain=brain, core=core_cfg,
         barge_in=barge, barge_in_ms=barge_ms, barge_in_min_words=barge_words,
         barge_in_verify_ms=barge_verify, barge_in_voice_ms=barge_voice, barge_in_pause=barge_pause, wake_word=wake, wake_phrases=phrases, wake_idle_s=wake_idle,

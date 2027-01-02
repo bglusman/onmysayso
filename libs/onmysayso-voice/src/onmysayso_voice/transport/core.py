@@ -36,7 +36,7 @@ from onmysayso_voice.transport.reply_budget import (DEFAULT_DETAIL_WORDS, OFFER,
                                                      early_sentence, is_continue, last_question, wants_detail)
 from onmysayso_voice.transport.segment import FRAME_MS, EnergyVad, Segmenter, VoiceActivity
 from onmysayso_voice.transport.types import SAMPLE_RATE, KeptHomeLine, Speaker, SpeakerStream, Transport, TurnCheck, VoicePermit
-from onmysayso_voice.transport.wake_gate import (LISTENING_MODES, WakeGate, asks_stop_or_pause, is_closer,
+from onmysayso_voice.transport.wake_gate import (ALWAYS, LISTENING_MODES, WakeGate, asks_stop_or_pause, is_closer,
                                                  plain_words, says_stop)
 
 log = logging.getLogger("onmysayso_voice.transport")
@@ -45,6 +45,12 @@ HISTORY_TURNS = 3  # turns (question and answer) kept per ACCOUNT for the life o
 REST_TTL_S = 90.0  # the part of a long reply held back for "go on" is forgotten after this long
 NOTIFY_FOLLOWUP_S = 10.0  # after the assistant speaks first (a timer is due), a short window needs no wake phrase
 # What is said instead when somebody who is not an adult would hear it too: no label, and nothing about an errand.
+# An announcement (and a reminder) waits while somebody is saying something to the assistant, this long at most, and is then said
+# anyway. A timer or an alarm does not wait: how those ring is not settled (issue #186).
+ANNOUNCE_WAIT_S = 30.0
+WAITING_KINDS = frozenset({"announcement", "reminder"})
+ANSWER_WAIT_S = 10.0  # how long after a question an announcement leaves room for the answer to begin
+COMMAND_CHECK_MS = 1200  # speech with no wake word heard yet is transcribed once at this length, to see whether it opens with one
 NOTIFY_LEAST = {"timer": "A timer is done.", "alarm": "An alarm is ringing.", "reminder": "You have a reminder."}
 # A due timer is announced once by the core, so a speaker that fails just then is tried again, for about ten minutes.
 ANNOUNCE_RETRY_S = (5.0, 10.0, 20.0, 40.0, 80.0, 160.0, 300.0)
@@ -617,6 +623,7 @@ class VoiceCore:
                  voice_gate: Callable[[], VoiceActivity] | None = None, barge_voice_ms: int = BARGE_VOICE_MS,
                  barge_pause: bool = True, open_room: bool = False,
                  on_event: Callable[[str, str], None] | None = None,
+                 announce_wait_s: float = ANNOUNCE_WAIT_S,
                  stale_turn_s: float = STALE_TURN_S, wait_sign_s: float = WAIT_SIGN_S,
                  clock: Callable[[], float] = lambda: time.perf_counter(),  # looked up at each use: tests make up time
                  sleep: Callable[[float], Awaitable[None]] = asyncio.sleep) -> None:
@@ -628,6 +635,12 @@ class VoiceCore:
         # ("overlap", why) when it is decided whether speech over a reply stops it. Never any text.
         self._on_event = on_event
         self._stale_turn_s = stale_turn_s
+        self._announce_wait_s = announce_wait_s  # 0: an announcement does not wait for anybody
+        self._answer_until = 0.0  # a question was asked, and no answer has been heard yet
+        # identity -> (milliseconds of speech so far, the sound so far), only while that microphone is hearing speech
+        self._speaking_now: dict[str, Callable[[], tuple[int, bytes] | None]] = {}
+        self._holding: set[str] = set()  # identities whose sentence is being read, or waits for its rest
+        self._for_us: dict[str, bool] = {}  # identity -> whether the speech under way opened with the wake word
         self._wait_sign_s = wait_sign_s
         self._clock = clock
         self._sleep = sleep
@@ -1149,6 +1162,11 @@ class VoiceCore:
         log.info("speaker %s joined (ceiling %s)", who.identity, who.ceiling.name.lower())
         self._speakers[who.identity.lower()] = who
         self._speaker_streams[who.identity.lower()] = stream
+
+        def speech_so_far() -> tuple[int, bytes] | None:
+            return (seg.speech_ms, seg.snapshot()) if hears and seg.speaking else None
+
+        self._speaking_now[who.identity] = speech_so_far
         self._more_to_hear[who.identity.lower()] = lambda: seg.speaking or bool(state.pending) or state.inflight_stt > 0 or bool(checks)
         try:
             async for frame in stream.frames:
@@ -1261,6 +1279,9 @@ class VoiceCore:
                 self._speakers.pop(who.identity.lower(), None)
                 self._speaker_streams.pop(who.identity.lower(), None)
                 self._more_to_hear.pop(who.identity.lower(), None)
+                self._speaking_now.pop(who.identity, None)
+                self._holding.discard(who.identity)
+                self._for_us.pop(who.identity, None)
             self._rest.pop(who.identity, None)
             self._untold.pop(who.identity, None)
             self._ack_owed.pop(who.identity, None)
@@ -1551,6 +1572,7 @@ class VoiceCore:
         dropped, closed, noises = self._abandoned, self._mic_closed, 0
         first_person: MatchedAccount | None = None
         state.holding = state.hold_untold = True
+        self._holding.add(who.identity)
         self._tell("holding", "start")
         try:
             while True:
@@ -1615,6 +1637,7 @@ class VoiceCore:
                               check=merged_check, checked=item.checked and rest.checked)
         finally:
             state.holding = False  # told by _tell_hold_over, once what follows has been told
+            self._holding.discard(who.identity)
 
     def _tell_hold_over(self, state: _SpeakerState) -> None:
         """Not when ``_whole`` returns: the turn begins a step of the event loop later, and a microphone gate that saw neither
@@ -1661,12 +1684,14 @@ class VoiceCore:
         """The person called off what they were saying (a button): a request that has not become a turn yet is dropped."""
         self._abandoned += 1
         self._spoken_question = None
+        self._answer_until = 0.0
         self._ack_owed.clear()
 
     def microphone_closed(self) -> None:
         """The rest of an unfinished sentence cannot come any more: it is dropped. What was said whole is still answered."""
         self._mic_closed += 1
         self._spoken_question = None
+        self._answer_until = 0.0
         self._ack_owed.clear()
 
     async def _pay_ack(self, transport: Transport, who: Speaker, state: _SpeakerState) -> None:
@@ -1855,6 +1880,7 @@ class VoiceCore:
         if self._is_echo(text, echo_of):
             return "echo"  # the room played our own reply back: not a person, not answered, not stored
         self._ack_owed.pop(who.identity, None)  # these words get their own answer
+        self._answer_until = 0.0  # an answer that was waited for has been heard
         room_who = who
         known: KnownBy | None = None
         picked = False
@@ -2351,15 +2377,48 @@ class VoiceCore:
             return least
         return text
 
+    async def _command_under_way(self, transport: Transport) -> bool:
+        """Somebody is saying something to the assistant, or is about to: after its wake word or button, or its own question.
+        Not other talk in the room. Where only the words can tell (no wake word heard yet), speech counts until it is long
+        enough to be read, and then if it opens with the wake word."""
+        if transport.awaiting_command() or self._holding or asyncio.get_running_loop().time() < self._answer_until:
+            return True
+        if any(self._gate.just_woke(i) and self._gate.window_open(i) for i in self._speaking_now):
+            return True
+        for identity, so_far in list(self._speaking_now.items()):
+            if (heard := so_far()) is None:
+                self._for_us.pop(identity, None)
+                continue
+            if self._gate.mode == ALWAYS or self._gate.window_open(identity) or self._engaged_for(identity):
+                return True
+            ms, pcm = heard
+            if ms < COMMAND_CHECK_MS:
+                return True
+            if identity not in self._for_us:
+                try:
+                    text = (await self._stt.transcribe(pcm)).strip()
+                except Exception as e:  # noqa: BLE001 - unknown is waited for, which is bounded
+                    log.warning("could not tell whether speech is for the assistant: %s", type(e).__name__)
+                    return True
+                self._for_us[identity] = self._gate.for_us(identity, text, pcm)
+            if self._for_us[identity]:
+                return True
+        return False
+
     async def _announce(self, transport: Transport, account: str, kind: str, text: str, *, household: bool = False,
                         until: float | None = None, became: Callable[[str], None] = lambda _state: None) -> None:
         """``until``: a time of the event loop after which it is not begun any more. A household announcement always has one."""
         now = asyncio.get_running_loop().time
         if household and until is None:
             until = now() + HOUSEHOLD_KEPT_S
+        # Waited for command speech until then, and no later than leaves a second to begin it before ``until``: never lost by waiting.
+        wait_until = now() + (self._announce_wait_s if kind in WAITING_KINDS else 0.0)
+        if until is not None:
+            wait_until = min(wait_until, until - 1.0)
         for wait in (*ANNOUNCE_RETRY_S, None):
             try:
-                await self._announce_once(transport, account, kind, text, household=household, until=until, became=became)
+                await self._announce_once(transport, account, kind, text, household=household, until=until, became=became,
+                                          wait_until=wait_until)
                 return
             except _TooLate:
                 log.warning("announcement dropped kind=%s: its time had passed", kind)
@@ -2373,8 +2432,9 @@ class VoiceCore:
                 log.warning("announcement failed kind=%s: %s; trying again in %g s", kind, type(e).__name__, wait)
             await asyncio.sleep(wait)  # without the floor: the call goes on meanwhile
 
-    async def _announce_once(self, transport: Transport, account: str, kind: str, text: str, *, household: bool = False,
-                             until: float | None = None, became: Callable[[str], None] = lambda _state: None) -> None:
+    async def _announce_once(self, transport: Transport, account: str, kind: str, text: str, *, wait_until: float = 0.0,
+                             household: bool = False, until: float | None = None,
+                             became: Callable[[str], None] = lambda _state: None) -> None:
         def in_time() -> None:
             if until is not None and asyncio.get_running_loop().time() >= until:
                 raise _TooLate
@@ -2395,14 +2455,21 @@ class VoiceCore:
         talk = _Talk()
         talk.announcement = True
         talk.household = household
-        async with self._floor:
-            in_time()  # the reply before it may have been long
-            # Re-decided under the lock: who is in the call can change while a reply plays and this waits.
-            owner = self._speakers.get(account.lower())
-            self._tell("announce", account)
-            spoken_text = await self._announcement_text(transport, account, kind, text, household=household)
-            heard = await self._speak(transport, spoken_text, stays_home=_anywhere, talk=talk, first_audio=in_time,
-                                      first_queued=on_queued)
+        now = asyncio.get_running_loop().time
+        while True:
+            while now() < wait_until and await self._command_under_way(transport):
+                await self._sleep(0.05)  # without the floor: what is said is answered meanwhile
+            async with self._floor:
+                # asked again: the reply just heard may have ended in a question, or somebody began while it played
+                if now() < wait_until and await self._command_under_way(transport):
+                    continue
+                in_time()  # the reply before it may have been long
+                # Re-decided under the lock: who is in the call can change while a reply plays and this waits.
+                owner = self._speakers.get(account.lower())
+                self._tell("announce", account)
+                spoken_text = await self._announcement_text(transport, account, kind, text, household=household)
+                heard = await self._speak(transport, spoken_text, stays_home=_anywhere, talk=talk, first_audio=in_time, first_queued=on_queued)
+                break
         if not queued:  # stopped before a sound of it was played
             became("dropped")
         if heard and owner is not None and not household:
@@ -2535,6 +2602,8 @@ class VoiceCore:
         self._playback = task = asyncio.create_task(say())
         try:
             await task
+            if spoken.asked and not spoken.talk.announcement:
+                self._answer_until = asyncio.get_running_loop().time() + ANSWER_WAIT_S
             return True
         except asyncio.CancelledError:
             if not task.cancelled() or (cur := asyncio.current_task()) is None or cur.cancelling():

@@ -233,7 +233,10 @@ function onJson(raw) {
       break;
     case 'notify':
       addBubble('system', m.kind === 'timer' ? `Timer: ${m.text}` : m.text);
-      beep();
+      // The words show at once. An announcement's or reminder's sound waits while the button is held (never longer than a turn
+      // may last); a timer or an alarm does not.
+      if ((m.kind === 'announcement' || m.kind === 'reminder') && st.mic && st.mic.active) st.beepOwed = true;
+      else beep();
       break;
     case 'stream.play': handleStreamPlay(m); break;
     case 'stream.control': handleStreamControl(m); break;
@@ -349,6 +352,7 @@ function endCapture(cancel) {
     if (st.mic.active) { st.mic.active = false; st.mic.node.port.postMessage('stop'); }
     st.mic.track.enabled = false;
   }
+  if (st.beepOwed) { st.beepOwed = false; beep(); }
   const t = st.turn;
   if (!t || t.input !== 'audio' || !t.capturing) return false;
   t.capturing = false;

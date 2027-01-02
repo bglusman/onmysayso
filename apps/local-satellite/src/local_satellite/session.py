@@ -204,10 +204,12 @@ class Session:
             raw_audio_account=env.get(ACCOUNT_ENV) if self.recording and cfg.people is None else None, wake_gate=self.wake_gate,
             person_picker=picker, open_room=True,
             reply_target_words=cfg.target_words, reply_detail_words=cfg.detail_words,
-            stream_first_sentence=cfg.stream_first_sentence, unfinished_wait_s=unfinished_wait_s, barge_words=cfg.barge_in_min_words,
+            stream_first_sentence=cfg.stream_first_sentence, unfinished_wait_s=unfinished_wait_s, announce_wait_s=cfg.announce_wait_s, barge_words=cfg.barge_in_min_words,
             barge_verify_ms=cfg.barge_in_verify_ms, barge_voice_ms=cfg.barge_in_voice_ms, barge_pause=cfg.barge_in_pause,
             voice_gate=vad_factory if checks_voice else None, on_event=self._event)
         self.transport.more_to_hear = self.core.has_more_to_hear
+        self._awaiting_until = 0.0  # the wake model or the talk key: what is said next is waited for until then
+        self.transport.awaiting = lambda: not (self.muted or self.in_call or self._turns) and time.monotonic() < self._awaiting_until
         self._recordings = recording_dirs(cfg.recording, env)  # turned off, what was recorded still expires
         self._ready = asyncio.Event()  # announcements can be spoken
         self.muted = False
@@ -277,6 +279,7 @@ class Session:
     def _woke(self) -> None:
         self.transport.reset_ear()
         self.transport.pressed = False
+        self._awaiting_until = time.monotonic() + self.cfg.idle_s
         self._send_listen_start("wake")
         if self.cfg.trust_wake:  # open the conversation now: the transcript need not repeat the phrase
             self._woken = time.monotonic()
@@ -298,6 +301,7 @@ class Session:
                 self.gate.turn_ended()
                 if detail not in ("empty", "echo"):  # a noise leaves it waiting for what the key was pressed for
                     self.transport.pressed = False
+                    self._awaiting_until = 0.0
                 if not self._turns:
                     self._answer_again()
                 if detail == "window_closed":
@@ -447,6 +451,7 @@ class Session:
         self._talking, self._woken = None, 0.0
         self.transport.reset_ear()
         self.transport.pressed = True
+        self._awaiting_until = time.monotonic() + self.cfg.idle_s
         self._send_listen_start("button")
         self.wake_gate.open_window(self.transport.speaker.identity, self.cfg.idle_s)  # which also opens the microphone gate
         if self._tone is not None:
@@ -472,6 +477,7 @@ class Session:
         for s in self.transport.speakers:
             self.wake_gate.close_window(s.identity)
         self.transport.pressed, self._talking = False, None
+        self._awaiting_until = 0.0
         self.transport.drop_heard()
         self.transport.reset_ear()
         self.core.abandon()  # also a request that has not become a turn yet

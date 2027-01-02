@@ -81,6 +81,7 @@ sample_rate = 24000
 listen_s = 7                          # after a wake or an answer, how long it waits for someone to speak
 conversation_max_s = 300              # after this long without a wake it is needed again, so a TV cannot keep a talk going
 unfinished_wait_s = 0.8               # a sentence that trails off ("turn on the ...") gets this much longer to go on (0: no wait; with [people], only when both halves clearly match the same voice)
+# announce_wait_s = 30                # an announcement or reminder waits while something is being said to the assistant, then is said after this many seconds at the latest (0: said at once). Timers and alarms do not wait
 vad_gain_db = 15                      # these microphones are quiet, and the speech detector misses quiet voices. Lower it if noise sets it off
 # barge_in = true                     # talking over an answer stops it. Only for a device that cancels its own echo: the Voice Preview
 #                                     # Edition does, an M5Stack Atom cannot (default: off; the README says what it costs)

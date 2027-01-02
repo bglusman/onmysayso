@@ -63,3 +63,28 @@ def test_a_reply_talked_over_stays_silent_and_the_next_one_is_heard():
     r = subprocess.run([node, "-e", BARGE_IN, str(STATIC / "app.js")], capture_output=True, text=True, timeout=30)
     assert r.returncode == 0, r.stderr[-800:]
     assert json.loads(r.stdout) == {"played": 1, "after": 0, "late": 0, "next": 1}
+
+
+NOTIFY_WHILE_HELD = BARGE_IN.split("vm.createContext(sandbox);")[0] + r"""
+audio.createOscillator = () => ({ frequency: {}, connect() {}, start() { started++; }, stop() {} });
+audio.createGain = () => ({ gain: {}, connect() {} });
+vm.createContext(sandbox);
+vm.runInContext(fs.readFileSync(process.argv[1], 'utf8') + `
+;st.ready = true; st.ws = { readyState: 1, send() {} }; st.mic = { track: {}, node: { port: { postMessage() {} } } };
+unlockAudio();
+const sounds = (kind) => { const b = count(); onJson(JSON.stringify({ type: 'notify', kind, notify_id: 'n', text: 'x' })); return count() - b; };
+const idle = sounds('announcement');
+pttStart();
+const held = { announcement: sounds('announcement'), reminder: sounds('reminder'), timer: sounds('timer'), alarm: sounds('alarm') };
+const b = count();
+pttStop(false);
+report({ idle, held, released: count() - b });
+`, sandbox);
+"""
+
+
+@pytest.mark.skipif(node is None, reason="node is not installed")
+def test_an_announcement_makes_no_sound_while_the_button_is_held():
+    r = subprocess.run([node, "-e", NOTIFY_WHILE_HELD, str(STATIC / "app.js")], capture_output=True, text=True, timeout=30)
+    assert r.returncode == 0, r.stderr[-800:]
+    assert json.loads(r.stdout) == {"idle": 1, "held": {"announcement": 0, "reminder": 0, "timer": 1, "alarm": 1}, "released": 1}

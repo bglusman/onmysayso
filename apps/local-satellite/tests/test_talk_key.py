@@ -221,3 +221,29 @@ async def test_pressing_while_a_timer_rings_silences_it():
         await until(r.toned)
         await r.s.press()
         await until(lambda: not r.s.state_line().startswith("SPEAKING"), 2)
+
+
+async def test_an_announcement_after_the_key_waits_for_what_the_key_was_pressed_for():
+    async with Running("what time is it?", cfg=config(room={"kind": "shared"})) as r:
+        await r.s.press()
+        r.s.core._on_notify(ACCOUNT, "announcement", "Dinner is ready.", None, None)
+        await asyncio.sleep(0.5)
+        assert r.tts.said == []
+        await r.say()
+        await until(lambda: len(r.tts.said) == 2 and not r.s.busy)
+        assert sorted(r.tts.said) == ["Dinner is ready.", "Here is the answer."] and len(r.brain.asked) == 1
+
+
+async def test_the_key_pressed_again_ends_the_wait_of_an_announcement():
+    async with Running(cfg=config(room={"kind": "shared"})) as r:
+        await r.s.press()
+        r.s.core._on_notify(ACCOUNT, "announcement", "Dinner is ready.", None, None)
+        await asyncio.sleep(0.3)
+        assert r.tts.said == []
+        await r.s.press()
+        await until(lambda: r.tts.said == ["Dinner is ready."])
+
+
+def test_how_long_an_announcement_waits_reaches_the_core():
+    assert Running(cfg=config()).s.core._announce_wait_s == 30.0
+    assert Running(cfg=config(listening={"announce_wait_s": 0})).s.core._announce_wait_s == 0

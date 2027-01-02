@@ -55,6 +55,7 @@ class LocalTransport(Transport):
                  retry_s: float = 2.0) -> None:
         self.speakers, self.gate, self._echo, self._routing = speakers, gate, echo, Ear(speakers, lambda _i: self._offer(_RESET))
         self.more_to_hear: Callable[[str], bool] = lambda _: False
+        self.awaiting: Callable[[], bool] = lambda: False  # told to listen, and nothing has answered yet
         self.recorder: Recorder | None = None
         self.mic_level = MicLevelLog(logger=log)
         self.audio = DuplexAudio(backend, input_name, output_name, on_mic=self._heard,
@@ -133,6 +134,9 @@ class LocalTransport(Transport):
         """What was being said is called off: close the gate and make the core forget a half-heard utterance."""
         self._offer(_RESET)  # to the stream that has it, so before the ear moves
         self.gate.interrupt()
+
+    def awaiting_command(self) -> bool:
+        return self.awaiting()
 
     async def roster(self) -> list[Speaker | None] | None:
         return None  # a microphone cannot tell who else is in the room

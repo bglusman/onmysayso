@@ -475,3 +475,15 @@ async def test_a_replay_with_the_setting_off_says_that_it_judged_nothing():
     run, lines = Run(ACCOUNT, 1.0, SPEECH + bytes(64000), (), ("it stops: 3 words",)), []
     assert await replay(config(), [run], stt=Stt("tell me"), tts=Tts(), say=lines.append, vad_factory=EnergyVad) == 0
     assert any("not judged" in line for line in lines)
+
+
+async def test_an_announcement_after_the_wake_word_waits_for_what_is_then_said():
+    dev, tts, stt = FakeDevice(), Tts(), Stt("what time is it")
+    async with running(dev, stt, tts, listening={**OPEN, "listen_s": 3}) as s:
+        await dev.wake()
+        s.core._on_notify(ACCOUNT, "announcement", "Dinner is ready.", None, None)
+        await asyncio.sleep(0.4)
+        assert dev.heard == [] and stt.heard == []
+        await dev.say(SPEECH)
+        await until(lambda: len(dev.urls) == 2)
+        assert len(stt.heard) == 1
