@@ -22,6 +22,8 @@ from onmysayso_voice.speakerid.policy import ProfileStore, Role, Tier, changing
 ALEX, KID, SOMEONE, ROBIN = "office-alex", "office-kid", "office-someone", "office-robin"
 PEOPLE = {"people": {"profiles": "/nowhere/voices.npz", "unknown": SOMEONE, "accounts": {"alex": ALEX, "kid": KID}}}
 
+SIMULATED_TIME = True  # the room and the satellite share a made-up clock: see satfakes
+
 
 class Picker:
     certain = True

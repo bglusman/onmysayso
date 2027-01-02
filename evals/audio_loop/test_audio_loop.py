@@ -1,6 +1,9 @@
-"""The benchmark's own correctness: its statistics, and a short real-time smoke run (idle level, no sockets)."""
+"""The benchmark's own correctness: its statistics, and a short smoke run (idle level, no sockets) on a made-up clock.
+How late frames really are is the benchmark's to measure, on a quiet machine; a test cannot ask it of a busy one."""
 
-import asyncio
+import time
+
+from onmysayso_voice.transport.fake import run_simulated
 
 from evals.audio_loop import run as bench
 
@@ -20,8 +23,12 @@ def test_frames_are_the_size_the_livekit_transport_delivers():
     assert bench.FRAME_MS == 10 and bench.FRAME_BYTES == 320
 
 
-def test_an_idle_run_measures_frames_a_barge_in_and_no_false_cut():
-    r = asyncio.run(bench.one_run("idle", 12.0, {}, stream_first_sentence=False, speech=None))
+def test_an_idle_run_measures_frames_a_barge_in_and_no_false_cut(monkeypatch):
+    monkeypatch.setattr(bench, "perf", lambda: time.perf_counter())  # looked up at each use, so that it is the made-up one
+    worked = time.process_time()
+    r = run_simulated(bench.one_run("idle", 12.0, {}, stream_first_sentence=False, speech=None))
+    # The core keeps up: 12 s of audio costs it well under 12 s of processor time, however long it had to wait for one.
+    assert time.process_time() - worked < 6.0
     assert r["frames"] >= 600  # 12 s at 100 per second, less the 2 s warm-up
     assert r["lateness_ms"]["p99"] < 50 and r["barge_in"]["false_cuts"] == 0
     assert r["barge_in"]["events"] >= 1 and r["barge_in"]["missed"] == 0

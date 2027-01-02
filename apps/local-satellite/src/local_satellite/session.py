@@ -129,7 +129,7 @@ class Session:
                  picker: PersonPicker | None = None, brain: Brain | None = None, vad_factory: Callable[[], VoiceActivity] | None = None,
                  on_change: Callable[[], None] = lambda: None, retry_s: float = 2.0,
                  mic_in_use: Callable[[], str | None] | None = None, call_poll_s: float = 1.0, call_tail_s: float = 5.0,
-                 clock: Callable[[], float] = time.monotonic) -> None:
+                 clock: Callable[[], float] = lambda: time.monotonic()) -> None:  # looked up at each use: tests make up time
         """``mic_in_use``: the name of another app that is using a microphone (a call); then this one is closed. None: do not look."""
         env = recording_env(cfg.recording, os.environ if environ is None else environ)
         self.recording = recording_check(cfg, env)
