@@ -78,6 +78,9 @@ uv run onmysayso site init          # four questions; Enter takes the answer in 
 uv run onmysayso setup plan         # changes nothing; its last line is the command that installs, with sudo
 ```
 
+- **Talking to the web page.** The installer points the core at the speech recognition and voice it installed, so the page's
+  microphone works too; `onmysayso-core`'s `endpoint.py --check` says so. What is said goes to those two servers (on this computer).
+  (Not tried by us in a browser with sound.)
 - **The model.** With no address given, a small model (`Qwen3.5-0.8B`) is installed. It is for a first try only: it says "I'll set a timer" and sets none. On
   a 64-bit ARM processor it needs Debian 13, Ubuntu 24.04 or newer; `site init` says so. There, or for something better, first install
   [Ollama](https://ollama.com/download), run `ollama pull qwen3.5:2b`, and answer the question with `http://127.0.0.1:11434` and then
@@ -203,7 +206,7 @@ The repository uses Python 3.12 (`>=3.12,<3.13`) and `uv` pinned to `0.14.0` (`s
    - Local Mac satellite check: `uv run local-satellite check`
    - ESPHome satellite check: `uv run esphome-satellite check`
    - Matrix voice/chat bridge check: `uv run livekit-agent-matrix check`
-   - Post-deploy satellite smoke test: `uv run onmysayso verify --satellite <satellite.toml>`
+   - Post-deploy satellite smoke test: `uv run onmysayso verify --satellite <satellite.toml>` (for a satellite's gateway device; its `web_voice` line says whether the web page's microphone is on and its speech servers answer. Without a satellite, use `endpoint.py --config <household.json> --check`)
 
 ## Privacy facts before you speak to it
 
