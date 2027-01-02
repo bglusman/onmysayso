@@ -54,6 +54,14 @@ class PhraseCase:
 NO_BOOK_PLAYER = "nothing_reads_books_aloud_yet"
 
 PHRASE_TABLE: tuple[PhraseCase, ...] = (
+    # conversions and sums (calculator)
+    PhraseCase("calculator", "calculator", "how many tablespoons in a cup"),
+    PhraseCase("calculator", "calculator", "what is 18 percent of 64"),
+    PhraseCase("calculator", "calculator", "what is 5 plus 7"),
+    PhraseCase("calculator", "calculator", "convert 10 miles to kilometers"),
+    PhraseCase("calculator", "calculator", "350 fahrenheit in celsius"),
+    PhraseCase("calculator", "calculator", "what is twenty five times four"),
+    PhraseCase("calculator", "calculator", "how many grams in a cup"),
     # weather (weather_query)
     PhraseCase("weather", "weather_query", "what's the weather like tomorrow"),
     PhraseCase("weather", "weather_query", "do I need an umbrella today"),
@@ -69,11 +77,14 @@ PHRASE_TABLE: tuple[PhraseCase, ...] = (
     PhraseCase("timers", "timer_set", "put ten minutes on the timer for tea"),
     PhraseCase("timers", "timer_set", "count down ten minutes"),
     PhraseCase("timers", "timer_set", "start a five minute countdown"),
+    # Not read whole by code: the decision model places the candidates code found.
+    PhraseCase("timers", "timer_set", "for the pasta I want a timer going for half an hour and 5 minutes"),
+    PhraseCase("weather", "weather_query", "tell me about Friday's rain"),
     PhraseCase("timers", "timer_query", "how long is left on the pasta timer"),
-    PhraseCase("timers", "timer_query", "how much time is left", xfail_reason="timer_query_requires_timer_noun"),
+    PhraseCase("timers", "timer_query", "how much time is left"),
     PhraseCase("timers", "timer_list", "what timers are running"),
     PhraseCase("timers", "timer_cancel", "cancel all timers"),
-    PhraseCase("timers", "timer_set", "time five minutes", xfail_reason="timer_set_terse_verb_time"),
+    PhraseCase("timers", "timer_set", "time five minutes"),
     # lights (lights)
     PhraseCase("lights", "lights", "turn on the kitchen light"),
     PhraseCase("lights", "lights", "dim the office lamp to 30 percent"),
@@ -224,6 +235,8 @@ class _RoutingFakeDecisionClient:
             if any(w in low for w in ("remind", "nudge", "forget")):
                 return "set" if "set" in opts else "none"
             return "none"
+        if key in ("seconds", "label", "place", "question") and all(re.fullmatch(r"c\d+", k) for k in opts if k != "none"):
+            return next(iter(opts))
         if key == "change_now":
             return "now" if "now" in opts else "none"
         if key == "only_lights":

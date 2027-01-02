@@ -116,7 +116,7 @@ HOUSEHOLD: dict[str, Kind] = {
                                       "A voice that does not fit at all goes on counting as the person for longer."),
     "gateway.identify_min_score": more(down, "A voice is taken for somebody with less certainty.", default=0.0),
     "gateway.allow_voice_newcomers": more(on, "New people introduced aloud may get an account of their own without sensitive rights.", default=True, told=True),
-    "gateway.voice_newcomer_default_kind": more(along("child", "teen", "adult"), "New people introduced aloud start with more rights.", default="adult", told=True),
+    "gateway.voice_newcomer_default_kind": more(along("child", "teen", "adult"), "People introduced aloud may count as more than before, with more rights.", default="adult", told=True),
     "gateway.voice_newcomers_can_manage": more(on, "People introduced by voice may introduce others, change kinds or forget voices.", default=False, told=True),
     "people.*": N,
     "people.*.style": more(set_to_something, "What you write about {where} is given to the chat model as an instruction."),

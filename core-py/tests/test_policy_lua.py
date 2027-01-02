@@ -4,9 +4,13 @@ from __future__ import annotations
 
 import gc
 import asyncio
+import dataclasses
 import hashlib
+import html
+import itertools
 import json
 import logging
+import re
 import shutil
 import subprocess
 import sys
@@ -24,6 +28,9 @@ CORE_PY = HERE.parent
 REPO_ROOT = CORE_PY.parent
 if str(CORE_PY) not in sys.path:
     sys.path.insert(0, str(CORE_PY))
+sys.path.insert(0, str(HERE))
+
+import call_rig  # noqa: E402
 
 import endpoint  # noqa: E402
 from household import policy_engine as pe  # noqa: E402
@@ -56,6 +63,7 @@ from household.decisions import (  # noqa: E402
 )
 from household.policy_engine import DECISION_NAMES, PolicyDispatcher, PolicyLimits, PolicySpec  # noqa: E402
 from household.policy_lua import LuaPolicyEngine, script_time  # noqa: E402
+from household.policy_trial import try_policy  # noqa: E402
 from onmysayso_programs.runner import run_program  # noqa: E402
 from onmysayso_voice.speakerid.access import Cap, DeviceProfile  # noqa: E402
 from household.authority import ProfileName  # noqa: E402
@@ -1143,3 +1151,93 @@ def test_timeout_warning_logged_once_per_decision_and_minute(
         assert d.decide("hosted_allowed", _guest_facts()).value == HostedAllowedOutcome(allowed=False)
         assert len(caplog.records) == 3
         assert "hosted_allowed" in caplog.records[2].message and "limit=cpu" in caplog.records[2].message
+
+
+def _rule(body: str) -> PolicySpec:
+    return PolicySpec(engine="lua", source=f"function decide(facts) {body} end", delegates=("builtin",))
+
+
+@pytest.mark.parametrize("body", [
+    "if facts.holds_privat then return { allowed = false } end return { allowed = true }",
+    "if facts['gest'] then return { allowed = false } end return { allowed = true }",
+    "if facts.guest == nil or facts.Guest then return { allowed = false } end return { allowed = true }",
+    "local r = delegate('builtin', facts) return { allowed = r.alowed == nil }",
+])
+def test_a_misspelled_name_gives_the_cautious_answer_and_says_which(body: str) -> None:
+    """Read as nil, it would be taken for "no": these rules then send a guest's private turn to a hosted model."""
+    facts = HostedAllowedFacts(caps=Cap.HOSTED_MODELS.value, guest=True, holds_private=True)
+    dispatcher = PolicyDispatcher(engines={"lua": LuaPolicyEngine()}, policies={"hosted_allowed": _rule(body)})
+    assert dispatcher.decide("hosted_allowed", facts).value == HostedAllowedOutcome(allowed=False)
+    trial = try_policy("hosted_allowed", {"caps": ["hosted_models"], "guest": True, "holds_private": True}, _rule(body))
+    assert "unknown fact '" in trial.error or "unknown answer field 'alowed'" in trial.error
+
+
+@pytest.mark.parametrize("read, error", [
+    ("r.status == 'needs_confirmation' and r.allowed == nil", ""),
+    ("r.staus == 'needs_confirmation'", "unknown answer field 'staus'"),
+    ("r.alowed", "unknown answer field 'alowed'"),
+])
+def test_a_misspelled_name_in_an_answer_that_needs_confirmation_is_an_error(read: str, error: str) -> None:
+    """Read as nil, "no confirmation needed" would be taken from a typo."""
+    source = f"""function decide(facts)
+        local r = delegate('hosted_allowed', {{ caps = {{}}, guest = true, holds_private = true }})
+        if {read} then return {{ visibility = 'person' }} end
+        return {{ visibility = 'household' }}
+    end"""
+    run = LuaPolicyEngine().compile(source, name="memory_visibility", limits=PolicyLimits())
+    asks = lambda target, override: {"status": "needs_confirmation"}
+    if error:
+        with pytest.raises(Exception, match=error):
+            run({}, asks)
+    else:
+        assert run({}, asks) == {"visibility": "person"}
+
+
+@pytest.mark.parametrize("fact, hosted_asked", [("guest", True), ("gest", False)])
+def test_a_misspelled_rule_keeps_a_turn_from_the_hosted_model(tmp_path: Path, fact: str, hosted_asked: bool) -> None:
+    """From the call to the model, with the rule read from the household's file."""
+    (tmp_path / "rule.lua").write_text(f"function decide(facts) return {{ allowed = not facts.{fact} }} end")
+    hosted = call_rig.Server(lambda method, path, body: [("text", "Hosted.")])
+
+    async def go() -> str:
+        async with call_rig.voice_call(
+                tmp_path, lambda body: [("text", "Local.")],
+                hosted={"url": f"{hosted.url}/v1", "model": "stub-hosted", "prefer": True},
+                policy={"dir": str(tmp_path), "decisions": {"hosted_allowed": {"engine": "lua", "file": "rule.lua"}}}) as (call, _, _):
+            return await call.say("Tell me about otters.", voice=True, how="voice")
+
+    try:
+        said = asyncio.run(go())
+    finally:
+        hosted.stop()
+    assert (said, bool(hosted.seen)) == (("Hosted.", True) if hosted_asked else ("Local.", False))
+
+
+def test_a_script_may_still_add_to_walk_and_hand_on_its_facts() -> None:
+    body = """
+        facts.mine = true
+        local n = 0
+        for _ in pairs(facts) do n = n + 1 end
+        if not facts.mine or n ~= 4 then return { allowed = false } end
+        facts.mine = nil
+        return delegate("builtin", facts)"""
+    trial = try_policy("hosted_allowed", {"caps": ["hosted_models"], "guest": False, "holds_private": False}, _rule(body))
+    assert (trial.answer, trial.error) == ({"allowed": True}, "")
+
+
+def test_every_fact_of_every_decision_can_be_read() -> None:
+    """Also one without a value: it is nil, not an error."""
+    for name, facts in _ROUND_TRIP_CASES:
+        reads = "\n".join(f"local _ = facts.{field.name}" for field in dataclasses.fields(facts))
+        dispatcher = PolicyDispatcher(engines={"lua": LuaPolicyEngine()},
+                                      policies={name: _rule(f"do {reads} end return delegate('builtin', facts)")})
+        assert dispatcher.decide(name, facts) == PolicyDispatcher().decide(name, facts), name
+
+
+def test_the_rule_on_the_website_is_the_example_and_runs() -> None:
+    shown = re.search(r"<pre[^>]*><code>(function decide.*?)</code></pre>", (REPO_ROOT / "site" / "rules.html").read_text(), re.S)
+    source = (REPO_ROOT / "docs" / "examples" / "hosted_allowed.lua").read_text()
+    assert shown is not None and source.rstrip().endswith(html.unescape(shown[1]).strip())
+    for caps, guest, private in itertools.product(([], ["hosted_models"]), (False, True), (False, True)):
+        trial = try_policy("hosted_allowed", {"caps": caps, "guest": guest, "holds_private": private}, PolicySpec("lua", source, ("builtin",)))
+        assert (trial.answer, trial.error) == ({"allowed": bool(caps) and not guest and not private}, "")

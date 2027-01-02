@@ -23,7 +23,7 @@ import os
 import subprocess
 import sys
 import tempfile
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Collection, Iterable, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -734,16 +734,18 @@ def verify_counts(full: Mapping[str, Any], parts: Sequence[Mapping[str, Any]], e
     return errors
 
 
-def verify_job_results(results: Mapping[str, str], expected: Iterable[str]) -> list[str]:
-    """Every required job must report exactly ``'success'`` (skipped, cancelled, failure or missing all fail)."""
+def verify_job_results(results: Mapping[str, str], expected: Iterable[str], skipped: Collection[str] = ()) -> list[str]:
+    """Every required job must report exactly ``'success'`` (skipped, cancelled, failure or missing all fail), except that a job
+    in ``skipped`` must report exactly ``'skipped'`` (checks/site_scope.py says which)."""
     errors: list[str] = []
     expected_list = list(expected)
     if not expected_list:
         return ["expected job list is empty"]
     for name in expected_list:
         state = results.get(name)
-        if state != "success":
-            errors.append(f"job {name}: expected 'success', got {state!r}")
+        want = "skipped" if name in skipped else "success"
+        if state != want:
+            errors.append(f"job {name}: expected {want!r}, got {state!r}")
     return errors
 
 
@@ -786,6 +788,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     p_needs = sub.add_parser("check-needs")
     p_needs.add_argument("--expected", required=True, help="comma-separated job ids")
     p_needs.add_argument("--results", required=True, help="JSON object mapping job id to result string")
+    p_needs.add_argument("--site-only", default="", help="'true' for a website-only pull request; anything else means a full run")
 
     args = parser.parse_args(head)
 
@@ -840,12 +843,15 @@ def main(argv: Sequence[str] | None = None) -> int:
         if not isinstance(results, dict):
             print("FAIL: --results must be a JSON object", file=sys.stderr)
             return 1
-        errors = verify_job_results(results, expected)
+        from checks.site_scope import skipped_jobs
+
+        skipped = skipped_jobs(expected, args.site_only == "true")
+        errors = verify_job_results(results, expected, skipped)
         if errors:
             for err in errors:
                 print(f"FAIL: {err}", file=sys.stderr)
             return 1
-        print(f"ok: all {len(expected)} required jobs succeeded")
+        print(f"ok: {len(expected) - len(skipped)} required jobs succeeded, {len(skipped)} left out on purpose")
         return 0
 
     return 2

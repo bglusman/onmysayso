@@ -703,6 +703,67 @@ def test_8_voice_windows_loads_local_profiles(raw: dict[str, Any], tmp_path: Pat
     assert check is not None and check.score == pytest.approx(1.0)
 
 
+def test_8a_a_missing_voice_model_of_the_window_check_is_named(raw: dict[str, Any], tmp_path: Path,
+                                                               monkeypatch: pytest.MonkeyPatch) -> None:
+    import numpy as np
+    from onmysayso_voice.speakerid.policy import ProfileStore, Role
+
+    store = ProfileStore()
+    store.enroll("alice", Role.ADULT, [np.array([1.0, 0.0])])
+    store.save(tmp_path / "profiles.npz")
+    monkeypatch.setenv("HA_VENDOR_DIR", str(tmp_path / "moved"))
+    config = json.loads(json.dumps(raw))
+    config["agent"] = {"engine": "core", "brain": "core"}
+    config["core"] = {"url": "ws://127.0.0.1:8765/ws", "device_id": "matrix-gw", "token_env": "TEST_TOKEN",
+                      "voice_check": "windows", "voice_model": "campplus", "voice_profiles": str(tmp_path / "profiles.npz")}
+    with pytest.raises(ConfigError, match=r"campplus_sv_en_voxceleb_16k\.onnx.*HA_VENDOR_DIR"):
+        build_core(parse_config(config, ENV), {**ENV, "TEST_TOKEN": "test-only"})
+
+
+def test_8aa_a_call_with_people_refuses_to_start_without_the_voice_model(raw: dict[str, Any], tmp_path: Path,
+                                                                       monkeypatch: pytest.MonkeyPatch) -> None:
+    import numpy as np
+    from onmysayso_voice.speakerid.policy import ProfileStore, Role, VoiceChannel
+
+    store = ProfileStore()
+    store.enroll("alice", Role.ADULT, [np.array([1.0, 0.0])], channel=VoiceChannel.CALL)
+    store.save(tmp_path / "profiles.npz")
+    monkeypatch.setenv("HA_VENDOR_DIR", str(tmp_path / "moved"))
+    config = json.loads(json.dumps(raw))
+    config["agent"] = {"engine": "core", "brain": "core"}
+    config["core"] = {"url": "ws://127.0.0.1:8765/ws", "device_id": "matrix-gw", "token_env": "TEST_TOKEN"}
+    config["people"] = {"profiles": str(tmp_path / "profiles.npz"), "unknown": "call-someone", "accounts": {"alice": "call-alice"}}
+    with pytest.raises(ConfigError, match=r"campplus_sv_en_voxceleb_16k\.onnx.*HA_VENDOR_DIR.*call agent does not start"):
+        build_core(parse_config(config, ENV), {**ENV, "TEST_TOKEN": "test-only"})
+
+
+def test_8ab_the_worker_refuses_to_start_without_the_voice_model(raw: dict[str, Any], tmp_path: Path,
+                                                               monkeypatch: pytest.MonkeyPatch) -> None:
+    import numpy as np
+    from livekit_agent import __main__ as entry
+    from onmysayso_voice.speakerid.policy import ProfileStore, Role, VoiceChannel
+
+    store = ProfileStore()
+    store.enroll("alice", Role.ADULT, [np.array([1.0, 0.0])], channel=VoiceChannel.CALL)
+    store.save(tmp_path / "profiles.npz")
+    monkeypatch.setenv("HA_VENDOR_DIR", str(tmp_path / "moved"))
+    monkeypatch.setenv("TEST_TOKEN", "test-only")
+    monkeypatch.delenv("ONMYSAYSO_RAW_AUDIO_DIR", raising=False)
+    monkeypatch.delenv("ONMYSAYSO_RAW_AUDIO_ACCOUNT", raising=False)
+    config = json.loads(json.dumps(raw))
+    config["agent"] = {"engine": "core", "brain": "core"}
+    config["core"] = {"url": "ws://127.0.0.1:8765/ws", "device_id": "matrix-gw", "token_env": "TEST_TOKEN"}
+    config["people"] = {"profiles": str(tmp_path / "profiles.npz"), "unknown": "call-someone", "accounts": {"alice": "call-alice"}}
+    started: list[bool] = []
+    monkeypatch.setattr(entry, "main_config", lambda: parse_config(config, ENV))
+    monkeypatch.setattr(entry, "export_worker_env", lambda _cfg: None)
+    monkeypatch.setattr(entry, "expire_at_startup", lambda _d: None)
+    monkeypatch.setattr(entry.cli, "run_app", lambda _server: started.append(True))
+    with pytest.raises(SystemExit, match=r"campplus_sv_en_voxceleb_16k\.onnx.*call agent does not start"):
+        entry.main()
+    assert started == []
+
+
 def test_8b_core_config_rejects_invalid_combinations_urls_and_literal_token(raw: dict[str, Any]) -> None:
     # brain = "core" without [core].
     bad1 = json.loads(json.dumps(raw))

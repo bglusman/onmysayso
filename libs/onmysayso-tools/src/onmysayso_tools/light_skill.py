@@ -367,6 +367,16 @@ class LightSkill:
         handons.record(LIGHT_FORM.name, reason)
         return LightResponse(kind="handon", handon_reason=reason)
 
+    def _recall(self, key: FormKey, store: FormStore) -> LightHistoryEntry | None:
+        entry = self.history.get(key)
+        if entry is not None and entry.undoable and store.changes(key) - entry.changes > 1:
+            self.history.amend(key, undoable=False)
+        return self.history.get(key)
+
+    def _stamp(self, key: FormKey, store: FormStore, before: LightHistoryEntry | None) -> None:
+        if self.history.get(key) is not before:
+            self.history.amend(key, changes=store.changes(key))
+
     def _recent(self, env: LightTurnEnv) -> LightHistoryEntry | None:
         hist = self.history.get(env.key)
         ids = {s.entity_id for s in hist.before} if hist is not None else set()
@@ -597,7 +607,7 @@ class LightSkill:
     ) -> list[_PlannedClause] | LightResponse:
         if env.decision_client is None or not screened.by_clean:
             return self._handon("not_a_light_request", handons)
-        allow_undo = bool(hist is not None and hist.before)
+        allow_undo = bool(hist is not None and hist.before and hist.undoable)
         questions, target_map = self._build_decision_questions(cleaned, screened, env.device_rooms, allow_undo=allow_undo)
         state: dict[str, Any] = {"utterance": text[:500], "form": LIGHT_FORM.name, **({"room": env.room} if env.room else {})}
         answers = env.decision_client.choose_many(questions, state)
@@ -784,7 +794,7 @@ class LightSkill:
         if hist is None:
             return self._handon("no_recent_light_turn", handons)
         if fu.kind == "undo":
-            return self._run_undo(env, screened.by_clean, hist)
+            return self._run_undo(env, screened.by_clean, hist) if hist.undoable else self._handon("no_recent_light_turn", handons)
         if fu.kind == "back":
             targets = tuple(t for t in hist.targets if t in screened.by_clean)
             return self._run_action(env, screened.by_clean, handons, action="on" if fu.turn_on else "off", target_names=targets) if targets else self._handon("no_recent_targets", handons)
@@ -818,7 +828,7 @@ class LightSkill:
                 self.history.put(env.key, LightHistoryEntry(
                     action=hist.action, targets=tuple(dict.fromkeys([*hist.targets, *latest.targets])),
                     percent=hist.percent, step=hist.step, colour=hist.colour,
-                    before=tuple({s.entity_id: s for s in (*hist.before, *latest.before)}.values()),
+                    before=tuple({s.entity_id: s for s in (*(hist.before if hist.undoable else ()), *latest.before)}.values()),
                 ))
             return resp
         return self._handon("missing_target" if fu.kind == "also" else "unknown_followup", handons)
@@ -880,10 +890,19 @@ class LightSkill:
         if existing.asked_field == "targets" and _is_full_light_request(text, cands):
             return None
         screened = safe_lights_for_turn(env.devices, env.screening_names, allowed_rooms=env.allowed_rooms, device_rooms=env.device_rooms)
-        return self._handle_open_answer(text, env, existing, screened.by_clean, active_store, active_handons)
+        before = self._recall(env.key, active_store)
+        reply = self._handle_open_answer(text, env, existing, screened.by_clean, active_store, active_handons)
+        self._stamp(env.key, active_store, before)
+        return reply
 
     def handle(self, text: str, env: LightTurnEnv, *, store: FormStore | None = None, handons: HandOnCounter | None = None) -> LightResponse:
         active_store, active_handons = store or self.form_store, handons or self.handons
+        before = self._recall(env.key, active_store)
+        resp = self._handle(text, env, active_store, active_handons)
+        self._stamp(env.key, active_store, before)
+        return resp
+
+    def _handle(self, text: str, env: LightTurnEnv, active_store: FormStore, active_handons: HandOnCounter) -> LightResponse:
         screened = safe_lights_for_turn(env.devices, env.screening_names, allowed_rooms=env.allowed_rooms, device_rooms=env.device_rooms)
         existing = active_store.get(env.key)
         cands = tuple(existing.options.get("targets", {}).keys()) if existing is not None else ()
@@ -895,6 +914,11 @@ class LightSkill:
         if refusal is not None:
             return self._handon(refusal.reason, active_handons)
         hist = self._recent(env)
+        if hist is None and active_store.turns(env.key) and (last := self.history.get(env.key)) is not None and last.undoable:
+            # The host counts turns and none since changed anything: talk moved off the lights, "undo that" still means them.
+            asked = parse_light_turn(text, has_history=True, known_names=tuple(screened.by_clean))
+            if isinstance(asked, ParsedLightTurn) and asked.follow_up is not None and asked.follow_up.kind == "undo":
+                hist = last
         parsed = parse_light_turn(text, has_history=(hist is not None), known_names=tuple(screened.by_clean))
         if isinstance(parsed, ParsedLightTurn):
             if parsed.follow_up is not None:

@@ -34,7 +34,7 @@ import urllib.parse
 import urllib.request
 from collections.abc import Callable, Mapping
 from concurrent.futures import Future, ThreadPoolExecutor
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from html.parser import HTMLParser
 from typing import Any
 
@@ -42,6 +42,7 @@ from onmysayso_tools.alarm_time import now_in_zone
 from onmysayso_tools.ha import AllowlistError, check_readable, safe_reason
 from onmysayso_tools.logic import MAX_TIMER_S, describe_duration, describe_timers
 from onmysayso_tools.outcome import Changed, Failed, Malformed, Unsure, Untried
+from onmysayso_tools.outside import NOTHING_REMEMBERED, TurnOutside
 from onmysayso_memory.memory import Event, MemoryPolicy, Viewer
 
 log = logging.getLogger(__name__)
@@ -77,6 +78,7 @@ class ToolContext:
     opener: Callable[..., Any] = urllib.request.urlopen  # web_search and the recipe tool (one fixed host each); injectable for tests
     resolve: Callable[[str, int], list[str]] = _resolve  # fetch_url: name -> addresses (injectable for tests)
     dial: Callable[[str, int, float], socket.socket] = _dial  # fetch_url: connect to a VALIDATED ip
+    outside: TurnOutside = field(default_factory=TurnOutside)  # what this turn has read from the web or from memory
 
 
 @dataclass
@@ -410,12 +412,15 @@ def _web_search(c: ToolContext, a: dict[str, Any]) -> str:
             d = json.load(r)
         hits = [{"title": h.get("title"), "url": h.get("url"), "snippet": _strip_tags(h.get("description", ""))}
                 for h in (d.get("web") or {}).get("results", [])[:5]]
+        c.outside.found(str(h["url"]) for h in hits)
         return json.dumps({"provider": "brave", "results": hits})
     url = "https://html.duckduckgo.com/html/?" + urllib.parse.urlencode({"q": q})
     req = urllib.request.Request(url, headers={"User-Agent": UA})
     with c.opener(req, timeout=8) as r:
         page = r.read(FETCH_MAX_BYTES).decode("utf-8", "replace")
-    return json.dumps({"provider": "duckduckgo-html", "results": parse_ddg(page)[:5]})
+    found = parse_ddg(page)[:5]
+    c.outside.found(h["url"] for h in found)
+    return json.dumps({"provider": "duckduckgo-html", "results": found})
 
 
 def parse_ddg(page: str) -> list[dict[str, str]]:
@@ -506,6 +511,11 @@ class FetchRefused(PermissionError):
     pass
 
 
+_NAT64 = ipaddress.ip_network("64:ff9b::/96")  # an IPv4 address behind a translator: judged as that address
+# Forms that Python may call global: the local-use translator prefix, the old IPv4-compatible addresses and the IPv4-translated ones.
+_NOT_PUBLIC_V6 = tuple(ipaddress.ip_network(n) for n in ("64:ff9b:1::/48", "::/96", "::ffff:0:0:0/96"))
+
+
 def check_target(host: str, port: int, resolve: Callable[[str, int], list[str]] = _resolve) -> str:
     """The one address fetch_url may connect to for ``host``, or FetchRefused. Every resolved address must be
     global: a name that resolves to any internal address is refused outright."""
@@ -521,7 +531,10 @@ def check_target(host: str, port: int, resolve: Callable[[str, int], list[str]] 
     for a in addrs:
         ip = ipaddress.ip_address(a.split("%", 1)[0])
         mapped = getattr(ip, "ipv4_mapped", None) or getattr(ip, "sixtofour", None)
-        if not ip.is_global or ip.is_multicast or (mapped is not None and not mapped.is_global):
+        if ip in _NAT64:
+            mapped = ipaddress.IPv4Address(int(ip) & 0xFFFFFFFF)
+        inside = getattr(ip, "is_site_local", False) or any(ip in net for net in _NOT_PUBLIC_V6)
+        if inside or not ip.is_global or ip.is_multicast or (mapped is not None and not mapped.is_global):
             raise FetchRefused(f"host {host!r} resolves to a non-public address")
     return addrs[0]
 
@@ -621,7 +634,7 @@ def _memory_search(c: ToolContext, a: dict[str, Any]) -> str:
         scope = "person"
     hits = c.memory.search(str(a["query"]), Viewer(c.user, local=c.private or c.person_visibility, guest=c.guest), scope=scope, limit=5)
     if not hits:
-        return "Nothing relevant found in memory."
+        return NOTHING_REMEMBERED
     tz_name = getattr(c.assistant, "timezone", None) or getattr(getattr(c.assistant, "timers", None), "tz_name", None)
     return json.dumps([{"kind": e.kind, "when": now_in_zone(tz_name, e.ts).strftime("%Y-%m-%d %H:%M"),
                         "text": e.text[:400]} for e in hits])
@@ -662,7 +675,8 @@ TOOLS: list[Tool] = [
          {"entity_id": {"type": "string"}}, _ha_state, ("entity_id",)),
     Tool("web_search", "Search the web. Returns titles, URLs and snippets.",
          {"query": {"type": "string"}}, _web_search, ("query",), network=True),
-    Tool("fetch_url", "Fetch a web page as text (recipes come back as ingredients and steps).",
+    Tool("fetch_url", "Fetch a web page as text (recipes come back as ingredients and steps). Only an address that the "
+         "person said, or one that web_search returned in this turn: search first when you have none.",
          {"url": {"type": "string"}}, _fetch_url, ("url",), network=True),
     Tool("remember", "Store a fact for later, when the user asks you to remember something.",
          {"fact": {"type": "string", "description": "self-contained, e.g. 'Grandma's birthday is March 3'"}},

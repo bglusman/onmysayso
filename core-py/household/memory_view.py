@@ -173,6 +173,16 @@ class NoMemoryView:
         self._history = history
         self._session = session_id
         self._open_items_fn = open_items_fn
+        self._core_reads = False
+
+    @contextmanager
+    def allow_core_private(self) -> Iterator[None]:
+        """As on ``TurnMemoryView``, for what the core itself needs to know from the recent turns."""
+        prev, self._core_reads = self._core_reads, True
+        try:
+            yield
+        finally:
+            self._core_reads = prev
 
     def profile(self, viewer: Viewer) -> str:  # noqa: ARG002 - keeps no memory: every reader and query gets nothing
         return ""
@@ -181,6 +191,8 @@ class NoMemoryView:
         return self._open_items_fn() if self._open_items_fn else []
 
     def recent(self, viewer: Viewer, n: int | None = None) -> list[Event]:
+        if self.unsure_whose and not self._core_reads:  # whatever a model_route rule answers, as in ``TurnMemoryView``
+            viewer = replace(viewer, local=False)
         events = [] if self._history is None else self._history.events(self._session, viewer)
         return events if n is None else (events[-n:] if n > 0 else [])
 
@@ -228,11 +240,12 @@ class TurnMemoryView:
         unsure_whose: bool,
         session_unsure: bool = False,
     ) -> None:
-        self.unsure_whose = unsure_whose  # the words may be somebody else's: they are not written down as this person's
+        self.unsure_whose = unsure_whose  # the voice is assumed: nothing is written down as this person's, and their private notes are not read
         self.session_unsure = session_unsure  # a session turn without alike: not certain whose turn this is
         self._own_only = own_only  # whatever is asked for, only what this person said is found
         self._private = private
         self._allow_private_reads = True
+        self._core_reads = False
         self.allow_core_private_lookup = False
         self.prompt_endpoint: EndpointKey | None = None
         self._private_reader = private_reader
@@ -246,8 +259,9 @@ class TurnMemoryView:
 
     def _viewer(self, viewer: Viewer) -> Viewer:
         # Tool implementations may request a local view on private turns. Both the capability and the model gate apply.
+        # Reading one's own notes needs one's own voice: an assumed one may be anybody's (an adult's capability is gone by then).
         return replace(viewer, local=viewer.local and self._allow_private_reads and (
-            self._access.allows(Cap.READ_PRIVATE_MEMORY) or viewer.profile == self._private_reader
+            self._access.allows(Cap.READ_PRIVATE_MEMORY) or (viewer.profile == self._private_reader and not self.unsure_whose)
         ))
 
     def disallow_private_reads(self) -> None:
@@ -257,12 +271,12 @@ class TurnMemoryView:
     @contextmanager
     def allow_core_private(self) -> Iterator[None]:
         """Temporarily lift the model read cap for core-internal actions."""
-        prev = self._allow_private_reads
-        self._allow_private_reads = True
+        prev = self._allow_private_reads, self._core_reads
+        self._allow_private_reads = self._core_reads = True
         try:
             yield
         finally:
-            self._allow_private_reads = prev
+            self._allow_private_reads, self._core_reads = prev
 
     def mark_private(self) -> None:
         """This turn turned out to hold private context after the view was built."""
@@ -287,11 +301,17 @@ class TurnMemoryView:
         return self._open_items_fn() if self._open_items_fn else []
 
     def repeats_private(self, viewer: Viewer, endpoint: EndpointKey | None) -> float | None:
-        return self._history.repeats_private(viewer, endpoint)
+        return self._history.repeats_private(viewer, self._replay_to(endpoint))
+
+    def _replay_to(self, endpoint: EndpointKey | None) -> EndpointKey | None:
+        """That a model has seen a turn is no reason to tell it to an assumed voice: the earlier reply may repeat a private note."""
+        return None if self.unsure_whose else endpoint
 
     def recent(self, viewer: Viewer, n: int | None = None) -> list[Event]:
-        if self.prompt_endpoint is not None:
-            events = self._history.events(self._session, self._viewer(viewer), endpoint=self.prompt_endpoint)
+        if self._core_reads:  # whether the core asked something last is for the core to know, whoever answers
+            events = self._history.events(self._session, viewer)
+        elif (endpoint := self._replay_to(self.prompt_endpoint)) is not None:
+            events = self._history.events(self._session, self._viewer(viewer), endpoint=endpoint)
         else:
             events = self._history.events(self._session, self._viewer(viewer))
         return events if n is None else (events[-n:] if n > 0 else [])

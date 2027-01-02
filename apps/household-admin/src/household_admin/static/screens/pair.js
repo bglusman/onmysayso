@@ -21,12 +21,13 @@ async function copy(text) {
 function given(app, got) {
   const line = (words, value, name) => h("div.field", {}, h("span.label", {}, words), h("div.copy", {}, h("code", {}, value), button("Copy", () => copy(value), { kind: "quiet", about: name })));
   const web = got.kind === "web";
-  app.replaceChildren(h("main.entrance", { id: "main" }, h("p.mark.big", {}, "On My ", h("span", {}, "Say-So")), h("div", {}, h("h1.big", {}, `${got.name} is in.`),
+  app.replaceChildren(h("main.entrance", { id: "main" }, h("p.mark.big", {}, "On My ", h("span", {}, "Say-So")), h("div", {}, h("h1.big", { tabindex: "-1" }, `${got.name} is in.`),
     h("p.lead", {}, "This is shown once. Keep it on this device and nowhere else."), line("Its key", got.key, "the key"), web ? [line("Its name", got.id, "the name"), line("The assistant’s address", got.core_address, "the address")] : null,
     web ? h("p", {}, "Type the name and the key into the page of the assistant, under Device.") : h("ol.steps", {}, h("li", {}, "Save the settings file as ", h("code", {}, got.kind === "voice" ? "~/.config/onmysayso/esphome-satellite.toml" : "~/.config/onmysayso/satellite.toml"), "."),
       h("li", {}, "Put the key into the variable ", h("code", {}, got.key_name), " on this computer."), h("li", {}, "Restart the assistant, then start the satellite: ", h("code", {}, got.kind === "voice" ? "esphome-satellite run" : "local-satellite run"), ".")),
     !web && h("div.actions", {}, button("Save the settings file", () => save(`${got.id}.toml`, got.settings))),
     web && h("p.small", {}, "It works after the next restart of the assistant."))));
+  app.querySelector("h1").focus(); // the button that was pressed is gone
 }
 
 export function enter(app) {

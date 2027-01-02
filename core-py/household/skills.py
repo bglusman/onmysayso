@@ -44,9 +44,7 @@ def skill_listing(text: str, available: Iterable[str], *, socratic_available: bo
                            "what skills do you have", "tell me your skills", "what can you help with",
                            "show your skills", "what are you able to do"):
         return None
-    descriptions = spoken_abilities(names)
-    if socratic_available and descriptions:
-        descriptions.append("teach you something if you say start learning mode")
+    descriptions = spoken_abilities(names, ("teach you something if you say start learning mode",) if socratic_available else ())
     descriptions += sorted({f"use {name.partition('__')[0].replace('_', ' ')}" for name in names if "__" in name})  # MCP servers
     if not descriptions and socratic_available:
         return "Socratic learning mode is available. Say start learning mode to try it."

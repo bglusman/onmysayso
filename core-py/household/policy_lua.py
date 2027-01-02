@@ -13,7 +13,7 @@ from typing import Any, cast
 from onmysayso_lua import LuaVM, create_vm, is_sequence_keys, load_lupa
 
 from household.policy_engine import (
-    CompiledPolicy, DelegateFn, PlainDict, PolicyEngine, PolicyLimits, PolicyTimeoutError, _BuiltinError,
+    _ALL_SCHEMAS, CompiledPolicy, DelegateFn, PlainDict, PolicyEngine, PolicyLimits, PolicyTimeoutError, _BuiltinError,
 )
 
 _MAX_DEPTH, _MAX_NODES, _MAX_BYTES = 8, 256, 16_384
@@ -248,7 +248,9 @@ class LuaPolicyEngine:
                     )
                     res = delegate(target, plain_override)
                     budget.check(name)
-                    return _to_lua(vm_lua, res, null=cur_vm.null)
+                    # A result that needs confirmation has no outcome fields: a script may still look for them (they read nil).
+                    fields = _ALL_SCHEMAS[name if target == "builtin" else target].out_fields
+                    return cur_vm.strict_table(_to_lua(vm_lua, res, null=cur_vm.null), (*fields, "status", "confirmation_reason"), "answer field")
 
                 vm = _create_policy_vm(
                     source, name=name, limits=limits, budget=budget, delegate_fn=_call_delegate,
@@ -257,7 +259,8 @@ class LuaPolicyEngine:
                 try:
                     vm.run_init(budget.remaining_steps)
                     with vm.lifted_memory():
-                        lua_facts = _to_lua(vm.lua, facts)
+                        # A misspelled fact would read nil, which is falsy, and could widen what the rule allows.
+                        lua_facts = vm.strict_table(_to_lua(vm.lua, facts), facts, "fact")
                     budget.consume(1, name)
                     return _from_lua(vm.run_decide(lua_facts, budget.remaining_steps), lua_type_fn=vm.lua_type, null=vm.null)
                 finally:

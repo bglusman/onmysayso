@@ -40,13 +40,17 @@
 --   facts.guest         boolean: true when profile is "guest" or person is nil (guest, child device with no user, or unattested/demoted/guest-hinted unknown; false for gateway-attested unknown with a named person, refused by missing "hosted_models" cap)
 --   facts.holds_private boolean: true if this turn or its context carries private content
 --
+-- Reading any other name from facts, such as a misspelled one, is an error:
+-- the decision then gets its cautious answer, { allowed = false }.
+--
 -- Output: table { allowed = true } or { allowed = false }.
 --
 -- "None" values (for decisions with optional fields). It is written two ways:
 --   * In the facts passed to decide(facts), a missing value is nil: test it
---     with `facts.person == nil`.
+--     with, for "turn_access", `facts.turn_source == nil`. (hosted_allowed has
+--     no such fact, and reading one that it does not have is an error.)
 --   * In a result, from delegate(...) or from your script, it is the value
---     `null`: test a delegate result with `r.person == null`. `null` is truthy,
+--     `null`: test a "turn_access" result with `r.person == null`. `null` is truthy,
 --     so `if r.person then` is not a presence test.
 --   A script's result must state every outcome field (use `null` for none); a
 --   field left out, or set to nil, triggers the fail-closed fallback.
