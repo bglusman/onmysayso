@@ -28,7 +28,7 @@ SOURCE = Path(core_config.__file__ or "").read_text()
 ENDPOINTS = ("llm", "hosted", "decisions.local")
 # Each function of the core's parser that reads a part of the file, and where that part is.
 PARSERS: dict[tuple[str, str], tuple[str, ...]] = {
-    ("parse_config", "raw"): ("",), ("parse_config", "ha_raw"): ("ha",), ("parse_config", "entry"): ("devices.*",), ("_parse_ha", "raw"): ("ha", "places.*.ha"), ("_parse_decisions", "raw"): ("decisions",), ("_parse_debug", "raw"): ("debug",),
+    ("parse_config", "raw"): ("",), ("parse_config", "ha_raw"): ("ha",), ("parse_config", "entry"): ("devices.*",), ("_parse_ha", "raw"): ("ha", "places.*.ha"), ("_parse_decisions", "raw"): ("decisions",), ("_parse_debug", "raw"): ("debug",), ("_parse_tool_shadow", "raw"): ("tool_shadow",),
     ("_parse_media", "raw"): ("media",), ("_parse_media", "music"): ("media.music",), ("_parse_media", "abs_raw"): ("media.audiobookshelf",), ("_parse_recipes", "raw"): ("recipes",), ("_parse_weather", "raw"): ("weather",), ("_parse_weather", "place_raw"): ("weather.place",), ("_load_config_json", "data"): ("",),
     ("_parse_policy", "raw"): ("policy",), ("_parse_policy", "entry"): ("policy.decisions.*",), ("_parse_endpoint", "raw"): ENDPOINTS, ("_parse_announce", "raw"): ("announce",), ("_parse_books", "raw"): ("books",), ("_parse_programs", "raw"): ("programs",), ("_parse_gathering", "raw"): ("gathering",), ("_parse_stt_hints", "raw"): ("stt_hints",),
     ("_parse_memory", "raw"): ("memory",), ("_parse_gateway", "raw"): ("gateway",), ("_parse_attested_accounts", "spec"): ("devices.*.attested_accounts.*",), ("_parse_mcp_server", "raw"): ("mcp.servers.*",),

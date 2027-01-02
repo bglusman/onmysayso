@@ -88,6 +88,7 @@ from household.llm import AbortableOpenAIToolChat, BrainError, CancelHandle, Err
 from household.media_route import audiobook_directive, is_about_books, run_audiobook_ask
 from household.memory_view import ConnectionHistory, EndpointKey, HistoryTurn, TurnMemoryView, memory_for_turn
 from household.request_log import DIR_NAME, Expiry, RequestLog, TurnTrace
+from household.tool_shadow import ShadowTurn, ToolShadow
 from household.people import memory_person, resolve_gateway_accounts
 from household.policy import TurnDecision, decide_turn
 from household.private_match import BESIDE_PRIVATE, touches
@@ -465,6 +466,7 @@ class _TurnLog:
     mark_turn: bool = False
     mark_skip_memory: bool = False
     mark_tainted: bool = False
+    shadow: ShadowTurn | None = None  # the small model's look at this turn, where one is set up and the turn may be shown to it
 
     @property
     def devices(self) -> tuple[str, ...] | None:
@@ -1766,6 +1768,8 @@ class HouseholdAgent(Agent):
             calls: list[dict[str, Any]] = []
             turn_log.note_model_call()
             turn_log.mark(f"llm_start_{attempt}")
+            if turn_log.shadow is not None and not step:  # nothing before the chat model answered
+                turn_log.shadow.shown(command, tools, before=len(turn_log.route.get("tools") or ()))
             try:
                 for kind, val in llm.chat(messages, tools, cancel=cancel, **choosing):
                     if cancel.is_set() or not still_valid():
@@ -2156,6 +2160,7 @@ class HouseholdBrain:
         request_dir = cfg.state_dir / DIR_NAME
         self._expiry = Expiry(request_dir, cfg.debug.keep_days)
         self._request_log = RequestLog(request_dir, keep_days=cfg.debug.keep_days) if cfg.debug.save_requests else None
+        self._tool_shadow = ToolShadow(cfg.tool_shadow) if cfg.tool_shadow is not None else None
         self._marked_moments = MarkedMoments(cfg.state_dir)
         self.saves_requests = self._request_log is not None  # told to voice devices, which then say when they do not save the sound
         self.announce_ha_only = ann_mode == AnnounceMode.HA_ONLY
@@ -2648,6 +2653,8 @@ class HouseholdBrain:
         if self._mcp is not None:
             await asyncio.to_thread(self._mcp.stop)
         self._expiry.stop()
+        if self._tool_shadow is not None:
+            await asyncio.to_thread(self._tool_shadow.close)
         self._marked_moments.stop()
         for place_name, stop in list(self._home_stops.items()):
             stop.set()
@@ -3718,6 +3725,9 @@ class HouseholdBrain:
         loop = asyncio.get_running_loop()
         q: asyncio.Queue[tuple[str, Any]] = asyncio.Queue()
         turn_log = _TurnLog(started=request_started)
+        # Never off the record, and not the household's own smoke test, which is nobody's request.
+        if self._tool_shadow is not None and not state.smoke and not no_store:
+            turn_log.shadow = self._tool_shadow.turn()
         turn_log.mark("policy_end")
 
         def _put(item: tuple[str, Any]) -> None:
@@ -3919,6 +3929,10 @@ class HouseholdBrain:
                       "timestamps_ms": {k: round(v, 3) for k, v in turn_log.timestamps.items()},
                       **({"addressed": addr_rec} if addr_rec is not None else {})}
             log.info("core_turn %s", json.dumps(record, separators=(",", ":"), sort_keys=True))
+            if turn_log.shadow is not None:
+                ran = (turn_log.route.get("tools") or [])[turn_log.shadow.before:]
+                turn_log.shadow.finish([turn_log.safe_tool_name(n) for n in ran]
+                                       if outcome == "complete" and still_valid() else None)
             if turn_programs is not None:  # first: the rollback cancels whatever still belongs to the turn
                 turn_programs.turn_over(reply="".join(chunks), failed=outcome != "complete",
                                         ended=WITHDRAWN.said if not still_valid() else INTERRUPTED if outcome == "cancelled" else "")

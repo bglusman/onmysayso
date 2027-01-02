@@ -19,7 +19,7 @@ from household_admin.files import put_aside, write_atomic
 
 ONLINE_DECISIONS = "https://opencode.ai"
 # What a key can be typed for. The part of ``Destination.service`` before the colon.
-SERVICES: dict[str, str] = {"chat": "the chat model", "second": "the second chat model", "decision": "the decision model", "home": "Home Assistant", "books": "the audiobook server",
+SERVICES: dict[str, str] = {"chat": "the chat model", "second": "the second chat model", "decision": "the decision model", "home": "Home Assistant", "books": "the audiobook server", "shadow": "the small model on trial",
                             "music": "the music service", "addon": "an add-on"}
 
 
@@ -79,6 +79,8 @@ def destinations(household: Mapping[str, Any], satellites: Mapping[str, dict[str
     add("second", "the second chat model", hosted.get("url"), "What known adults say, as text,", _keys(hosted, "api_key"))
     local = _dict(decisions.get("local"))
     add("decision", "the decision model at home", local.get("url"), "What everybody says, as text,", _keys(local, "api_key"))
+    shadow = _dict(household.get("tool_shadow"))
+    add("shadow", "the small model on trial", shadow.get("url"), "What the chat model is asked, as text,", _keys(shadow, "api_key"))
     if decisions.get("router", "auto") in ("gemini-decision-2", "auto") or household.get("questions_judge") == "gemini-decision-2":
         add("decision", "the online decision model", ONLINE_DECISIONS, "What known adults say, as text,", (decision_key,))
     raw_places = _dict(household.get("places"))
