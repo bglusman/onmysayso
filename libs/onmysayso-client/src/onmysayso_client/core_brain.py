@@ -255,6 +255,7 @@ class _CoreClient:
         self._reports: set[asyncio.Task[None]] = set()
         self._seen_notify: list[str] = []  # recent notify ids: a repeated delivery is spoken once
         self.core_saves_requests = False  # the core keeps a debug log of what is said
+        self.keeps_no_sound = False  # the core's setting for this device is off the record: none of its sound is recorded
         self.knows_voice_sessions = False  # the core knows a turn that is only taken for the person recognized a moment ago
         self.knows_smoke_check = False  # the core honours hello.smoke and keeps household timers off this connection
         self.announce_ha_only = False  # the core announces timers only through Home Assistant (no websocket notify)
@@ -376,6 +377,7 @@ class _CoreClient:
                             "a problem heard here cannot be replayed (%s and %s=%s turn it on)", DIR_ENV, ACCOUNT_ENV, EVERYONE)
             self.core_saves_requests = saves
             self.knows_voice_sessions = "voice_session" in features
+            self.keeps_no_sound = data.get("mode") == "off_the_record"
             self.knows_smoke_check = "smoke_check" in features
             self.announce_ha_only = "announce_ha_only" in features
             # One feature says both. A core that does not name the kind lets nobody introduced by voice manage others.
@@ -1095,6 +1097,7 @@ class CoreBrain:
         self._owns_session = session is None
         self._clients: dict[str, _CoreClient] = {}
         self._last_turns: dict[str, tuple[str, str]] = {}
+        self.keeps_no_sound = False  # this device is set off the record, by what the core said when a connection was last made
         self.knows_voice_sessions = False  # by what the core said when a connection was last made
         self.knows_smoke_check = False  # by what the core said when a connection was last made
         self.announce_ha_only = False  # by what the core said when a connection was last made
@@ -1270,6 +1273,7 @@ class CoreBrain:
 
             def connected(client: _CoreClient = client) -> None:
                 self.knows_voice_sessions = client.knows_voice_sessions
+                self.keeps_no_sound = client.keeps_no_sound
                 self.knows_smoke_check = client.knows_smoke_check
                 self.announce_ha_only = client.announce_ha_only
                 self.voice_newcomers_can_manage = client.voice_newcomers_can_manage

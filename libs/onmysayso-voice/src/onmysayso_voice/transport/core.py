@@ -646,6 +646,7 @@ class VoiceCore:
         self._child_training: ChildTraining | None = None
         self._captures: dict[str, RawAudioCapture | None] = {}  # each speaker's microphone track in the open recording
         self._off_record: dict[int, bool] = {}  # requests under way that were said off the record, by their sound
+        self._unrecorded: set[str] = set()  # what an off-the-record turn left to be said later: not recorded then either
         self._floor = asyncio.Lock()  # one reply voice
         self._playing = False
         self._guard_s, self._muted_until, self._drain_timeout_s = guard_s, 0.0, drain_timeout_s
@@ -1142,7 +1143,7 @@ class VoiceCore:
                         capture.close()
                         capture, capture_log = self._capture(who), self._audio_log
                         self._captures[who.identity] = capture
-                if capture is not None and not self._recording_stopped:
+                if capture is not None and not self._recording_stopped and not self._device_off_record:
                     capture.write(frame)  # best effort: a write failure stops the capture, not the call
                 loop_now = asyncio.get_running_loop().time()
                 if not self._policy.listen(who, playing=self._playing or loop_now < self._muted_until):
@@ -1684,16 +1685,28 @@ class VoiceCore:
         audio_log = self._audio_log
         reply_from = audio_log.reply.bytes_written if audio_log is not None else 0
         own_from = transport.recording_mark()
+        held = self._held_for_later()
         try:
             await self._answer_turn(transport, who, utt, *args, **kwargs)
         finally:
-            if self._off_record.pop(id(utt), False):
+            said_off = self._off_record.pop(id(utt), False)
+            if said_off:
+                self._unrecorded |= self._held_for_later() - held
+            if said_off or self._device_off_record:  # also the first turn, before which the setting was not known
                 if (capture := self._captures.get(who.identity)) is not None:
                     capture.forget(utt)
                 if audio_log is not None:
                     audio_log.reply.erase(reply_from)
                     audio_log.event("forgotten", identity=who.identity)
                 transport.forget_recording(utt, own_from)
+
+    def _held_for_later(self) -> set[str]:
+        return {r[0] for r in self._rest.values()} | {e[0] for entries in self._untold.values() for e in entries}
+
+    @property
+    def _device_off_record(self) -> bool:
+        """The brain says that this device is set off the record: a standing setting, not something said."""
+        return bool(getattr(self._brain, "keeps_no_sound", False))
 
     async def _answer_turn(self, transport: Transport, who: Speaker, utt: bytes,
                     bg_tasks: set[asyncio.Task[None]] | None = None, *, speech_end: float | None = None,
@@ -1811,7 +1824,7 @@ class VoiceCore:
             mark("stt_end")
         if OFF_THE_RECORD.search(text):
             self._off_record[id(utt)] = True  # read by ``_turn``, which holds ``utt`` until then
-        if self._child_training is not None and not self._recording_stopped:
+        if self._child_training is not None and not self._recording_stopped and not self._device_off_record:
             training_reply = self._child_training.handle(who.identity, who.ceiling, text, utt)
             if training_reply is not None:
                 async with self._floor:
@@ -1982,6 +1995,8 @@ class VoiceCore:
                 # rest is dropped, and the turn goes to the core with the check, which counts a failed check.
                 log.info("held reply not spoken: the voice check did not pass")
             elif not held[3] & ~access.caps:  # a lower voice on the account is not read the rest of a higher turn's reply
+                if held[0] in self._unrecorded:
+                    self._off_record[id(utt)] = True
                 return await self._speak_rest(transport, who, held[0], held[2], access.caps, alone=held[4])
             else:
                 log.info("held reply not spoken: this voice holds fewer capabilities than the turn it came from")
@@ -2046,6 +2061,8 @@ class VoiceCore:
                     self._untold.pop(who.identity, None)
                 if ready:
                     taken_untold.extend(ready)
+                    if any(e[0] in self._unrecorded for e in ready):
+                        self._off_record[id(utt)] = True
                     ordered = sorted(ready, key=lambda e: 0 if _is_action_failure(e[0]) else 1)
                     lines = [(UNTOLD_FAILED if _is_action_failure(e[0]) else UNTOLD_RESULT) if e[3] and others_listening else e[0]
                              for e in ordered]
@@ -2394,7 +2411,7 @@ class VoiceCore:
         async def say() -> None:
             try:
                 audio_bytes = 0
-                audio_log = self._audio_log if not self._recording_stopped else None
+                audio_log = self._audio_log if not (self._recording_stopped or self._device_off_record) else None
                 if audio_log is not None:
                     audio_log.event("reply_start", offset_bytes=audio_log.reply.bytes_written)
                 ask, free = joined, ungated

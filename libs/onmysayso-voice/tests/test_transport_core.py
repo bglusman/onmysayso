@@ -3333,6 +3333,65 @@ def test_the_sound_of_a_request_off_the_record_and_of_its_reply_is_not_kept(tmp_
     assert mic[300 * 32:900 * 32] == (bytes(len(speech)) if off else speech)
 
 
+def _reply_sound(log: CallAudioLog) -> bytes:
+    log.close()
+    events = [json.loads(line) for line in (log.path / "events.jsonl").read_text().splitlines()]
+    with wave.open(str(log.path / events[0]["reply_file"])) as recorded:
+        return recorded.readframes(recorded.getnframes())
+
+
+@pytest.mark.parametrize("off", [True, False])
+@pytest.mark.parametrize("held", ["rest", "untold"])
+def test_what_is_said_later_of_a_reply_off_the_record_is_not_kept(tmp_path, off, held):
+    words = "off the record, tell me" if off else "tell me"
+    brain = StubBrain("One two three four five. Six seven eight nine ten. " * 3 if held == "rest" else "The cellar is locked.")
+    t = FakeTransport()
+    voice = VoiceCore(transcriber=StubTranscriber(words, "go on"), synthesizer=StubSynthesizer(), brain=brain, reply_target_words=8,
+                      reply_absolute_words=12)
+    voice._audio_log = log_ = CallAudioLog(str(tmp_path), 24_000)
+
+    async def go():
+        if held == "rest":
+            await voice._turn(t, ADULT, LOUD(600))
+        else:  # talked over: what came of it is told with the next answer
+            state = _SpeakerState()
+            state.active_gen = 1
+            state.superseded.add(1)
+            await voice._turn(t, ADULT, LOUD(600), state=state, gen=1)
+        before = len(t.played)
+        await voice._turn(t, ADULT, LOUD(600))
+        assert len(t.played) > before, "positive control: more of it was said"
+
+    run(go())
+    reply = _reply_sound(log_)
+    assert b"".join(chunk for chunk, _ in t.played).strip(b"\0") and len(reply)
+    assert (not reply.strip(b"\0")) is off
+
+
+@pytest.mark.parametrize("off", [True, False])
+def test_a_device_set_off_the_record_keeps_no_sound(tmp_path, off):
+    brain = StubBrain("hello there")
+    brain.keeps_no_sound = off
+    t, _, _, _, core = make(brain=brain, raw_audio_dir=str(tmp_path), raw_audio_account=ADULT.identity)
+    incoming = QUIET(300) + LOUD(600) + QUIET(900)
+
+    async def script():
+        t.add_speaker(ADULT)
+        t.feed(ADULT.identity, incoming)
+        t.end_speaker(ADULT.identity)
+        await asyncio.sleep(0.1)
+
+    run(drive(core, t, script))
+    [call] = list(tmp_path.iterdir())
+    events = [json.loads(line) for line in (call / "events.jsonl").read_text().splitlines()]
+    with wave.open(str(call / next(e["file"] for e in events if e["event"] == "microphone_start"))) as recorded:
+        mic = recorded.readframes(recorded.getnframes())
+    with wave.open(str(call / events[0]["reply_file"])) as recorded:
+        reply = recorded.readframes(recorded.getnframes())
+    assert t.played, "positive control: it answered"
+    assert bool(mic.strip(b"\0")) is not off and bool(reply.strip(b"\0")) is not off
+
+
 # ---------------------------------------------------------------------------------------------- who hears a reply
 
 class _CallTransport(FakeTransport):

@@ -556,6 +556,7 @@ class _ConnState:
     session_id: str
     device_id: str
     histories: dict[_HistoryKey, ConnectionHistory] = field(default_factory=dict)
+    kept_home: set[str | None] = field(default_factory=set)  # whose conversation holds something kept at home (None: the device's)
     gateway: GatewayRegistry | None = None
     delivery_owner: str | None = None
     own_account: str | None = None  # the account identified on this connection
@@ -1983,9 +1984,12 @@ class HouseholdAgent(Agent):
                 note_devices(c["name"], c["args"], out)
                 turn_log.running = None
                 messages.append({"role": "tool", "tool_call_id": c["id"], "name": c["name"], "content": out})
-            if direct_outs and (len(direct_outs) == len(calls) or (turn_log.core_private_reply and not viewer.local)) and not dup_direct:
+            # What was read from a private list is said as it is: it never goes back to a company's model, however it was called for.
+            private_here = getattr(self.assistant, "core_private_reply", False) and not viewer.local
+            if private_here or (direct_outs and (len(direct_outs) == len(calls) or (turn_log.core_private_reply and not viewer.local))
+                                and not dup_direct):
                 spoken_parts: list[str] = []
-                for _dn, dout in direct_outs:
+                for _dn, dout in direct_outs or [(n, o) for n, _, o in turn_log.tool_results[-len(calls):]]:
                     if isinstance(dout, Failed):
                         turn_log.must_hear = True
                         line = dout.said or Failed.said
@@ -3548,12 +3552,20 @@ class HouseholdBrain:
                 unsure_declined = True
         can_keep_home = bool(self._models_at_home and self._local_llm is not None and self._llm_private_capable
                              and getattr(self._skill_router, "local_client", None) is not None)
+        talker = acct if rec is not None and rec.gateway else None
         if keeps_at_home(text):  # asked of the words that are answered, which a "yes" to "was that for me?" brings back
+            if not can_keep_home:  # refused before anything takes the words: no history, memory, moment or request log
+                conn.hold_speech = False
+                if mic_key is not None:
+                    self._open_question.pop(mic_key, None)
+                yield (GUEST_MARKER if guest else "") + CANNOT_KEEP_HOME
+                return
             decision = replace(decision, kept_home=True)
             if (mark_private := getattr(memory_view, "mark_private", None)) is not None:
                 mark_private()
-            if can_keep_home:
-                history.keep_at_home()  # before anything can fail or be cut short; where it is refused, nothing changes
+            state.kept_home.add(talker)  # before anything can fail or be cut short
+        if talker in state.kept_home:
+            history.keep_at_home()  # another access level or zone has its own history, but it is the same conversation
         decision = replace(decision, after_kept_home=history.has_kept_home())
         # A setting, not something said: a device or client already set to private or off the record was promised that.
         if ((rec is not None and rec.default_mode != "normal") or privacy_hint in MODES[1:]

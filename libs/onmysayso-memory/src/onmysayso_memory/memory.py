@@ -115,7 +115,7 @@ def mode_flags(mode: str) -> tuple[str, bool]:
 
 
 def _phrase_re(phrases: tuple[str, ...]) -> re.Pattern[str] | None:
-    alts = [r"\s+".join(map(re.escape, p.split())) for p in phrases if p.strip()]
+    alts = [r"[\s-]+".join(map(re.escape, p.split())) for p in phrases if p.strip()]  # "off-the-record", as a speech model may write it
     return re.compile(r"\b(" + "|".join(alts) + r")\b", re.IGNORECASE) if alts else None
 
 
