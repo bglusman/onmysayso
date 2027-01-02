@@ -397,6 +397,8 @@ class Introductions:
         self._touched = 0.0
         self._pcm = b""
         self._only_said = False  # this turn's person was believed, not recognized: no right to change whose voices are known
+        self._said_not_sure_from: tuple[str, ...] = ()  # then: ``KnownBy.not_sure_from`` of that person
+        self.before_cap: Callable[[], str] = lambda: ""  # the account this turn was picked for, when it was then capped (``sounds_alike``)
         self._pending_pick: tuple[bytes, bool, bool, bool, bool, str | None, bool, str | None] | None = None
         self._own_line = False
         self._saved_during_turn = False
@@ -460,7 +462,7 @@ class Introductions:
             if known.how == "none":
                 return replace(known, nearest="")
             return KnownBy("none", "not_alike", "", known.saved)
-        return KnownBy("name", saved=known.saved) if self._only_said else known
+        return KnownBy("name", saved=known.saved, not_sure_from=self._said_not_sure_from) if self._only_said else known
 
     # -- the picker ------------------------------------------------------------------------------------------------------
     @property
@@ -557,7 +559,8 @@ class Introductions:
             self._outcome_blocked = self.known_by.how in ("none", "name") or self._meeting_restricted
             return account
         self._only_said = name is not None and name != voice
-        if self._only_said:
+        if name is not None and self._only_said:
+            self._said_not_sure_from = self._voices.not_sure_from(name)
             self._voices.end_session()
         self._outcome_blocked = self.known_by.how in ("none", "name") or self._meeting_restricted
         return account if name is None else self._account_of(name)
@@ -898,7 +901,8 @@ class Introductions:
             unrecognized = self.known_by.how == "none"
             self._outcome_blocked = meeting_restricted or unrecognized or self._only_said
             unsure = meeting_restricted or unrecognized or (self.known_by.how == "session" and not self.known_by.nearest)
-            taken = None if (self._only_said or meeting_restricted or unrecognized) else self._voices.voice_of.get(access.person or "")
+            person = self.before_cap() or access.person or ""  # a cap is for the core alone: here the turn is whose it was picked for
+            taken = None if (self._only_said or meeting_restricted or unrecognized) else self._voices.voice_of.get(person)
             if forward:
                 self._maybe_retry_pending_clear(None if unsure else taken)
             line = await self._answer(text, None if unsure else taken, None if (meeting_restricted or unrecognized) else taken, samples_of(self._pcm),

@@ -1828,3 +1828,20 @@ def test_a_skill_that_only_asks_for_the_room_has_started_nothing(tmp_path: Path,
             await rig.close()
 
     _run(case())
+
+
+@pytest.mark.parametrize("why", ["between_two", None])
+def test_what_one_of_two_who_sound_alike_asked_is_not_done_on_a_later_lowered_yes(tmp_path: Path, why: str | None) -> None:
+    """Their turns are on the account of every unknown voice: a stranger's yes must not get the rights of who asked."""
+    async def case() -> None:
+        rig = _GatewayRig(tmp_path, _play_blue_llm)
+        try:
+            await rig.identify(ALICE, room="office")
+            asked = m.SpeakerVoice(how="none" if why else "voice", why=why)
+            assert "Shall I play" in await rig.say("play Blue Horizon", acct=ALICE, room="office", turn_source="wake", voice=asked)
+            await rig.say("yes", acct=ALICE, room="office", turn_source="followup", privacy_hint="restricted", voice=m.SpeakerVoice(how="none", why="not_alike"))
+            assert len(rig.ha.posts) == (0 if why else 1)  # the yes of a voice that was too short to know still counts for who was known
+        finally:
+            await rig.close()
+
+    _run(case())
