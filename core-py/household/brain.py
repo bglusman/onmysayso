@@ -293,7 +293,7 @@ class _BrainAnnounceHost:
 class _AssistantAdapter:
     """Minimal ``assistant`` surface expected by ``onmysayso_tools.tools``."""
 
-    later_kept: TurnKept | None = None  # a program that went on: what its own timers note
+    later_kept: TurnKept | None = None  # for work that went on after its turn: what it notes itself
 
     def __init__(
         self,
