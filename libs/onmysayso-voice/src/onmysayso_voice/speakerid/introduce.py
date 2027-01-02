@@ -291,6 +291,10 @@ def _snapshot_voice(store: ProfileStore, name: str) -> ProfileStore | None:
     snap = ProfileStore()
     snap.roles[name] = store.roles[name]
     snap._prints[name] = list(store._prints[name])
+    if name in store._aside:
+        snap._aside[name] = store._aside[name]
+    if name in store.made_with:
+        snap.made_with[name] = store.made_with[name]
     if name in store._clips:
         snap._clips[name] = list(store._clips[name])
     if name in store.introduced:
@@ -433,7 +437,7 @@ class Introductions:
         self._pair_asked_once: set[frozenset[str]] = set()
         self._pair_last_at: float = 0.0
         self._said_in_pair: tuple[str, frozenset[str]] | None = None
-        self._voices = SavedVoices(profiles, self._accounts | self._newcomers, unknown, picker)
+        self._voices = SavedVoices(profiles, self._accounts | self._newcomers, unknown, picker, reads=getattr(embed, "front_end", ""))
 
     def __getattr__(self, name: str) -> Any:  # what a brain can do besides answering is up to the brain
         if name == "_brain":
@@ -1435,7 +1439,7 @@ class Introductions:
                 f"{target.title()} as {with_article(self._roles()[target].value)}. That limit is set on the admin page.")
 
     def _apply_kind_change(self, target: str, new_role: Role) -> str:
-        with changing(self._profiles) as store:
+        with changing(self._profiles, reads=getattr(self._embed, "front_end", "")) as store:
             if target not in store.roles:
                 return f"I don't know {target.title()}'s voice yet."
             if target not in store.introduced or target in self._children:
@@ -1558,7 +1562,7 @@ class Introductions:
         if not entry.committed:
             return
         try:
-            with changing(self._profiles) as store:
+            with changing(self._profiles, reads=getattr(self._embed, "front_end", "")) as store:
                 if entry.had_before and entry.before is not None:
                     store.replace(name, entry.before)
                 elif name in store.roles:
@@ -2018,7 +2022,7 @@ class Introductions:
         local = state or _InFlightLearn(task=None, cancel=cancel or threading.Event())
         role = role_override if role_override is not None else (Role.CHILD if self._is_child(name) else None)
         try:
-            with changing(self._profiles) as store:
+            with changing(self._profiles, reads=getattr(self._embed, "front_end", "")) as store:
                 if cancel is not None and cancel.is_set():
                     raise _LearnRejected(_CANCELLED)
                 if practice and name not in store.roles:
@@ -2163,7 +2167,7 @@ class Introductions:
         )
 
     def _forget(self, name: str) -> str:
-        with changing(self._profiles) as store:
+        with changing(self._profiles, reads=getattr(self._embed, "front_end", "")) as store:
             if name in store.roles:
                 store.forget(name)
         self._practice.pop(name, None)

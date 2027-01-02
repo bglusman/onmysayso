@@ -5,7 +5,7 @@ from __future__ import annotations
 from typing import Any
 
 from onmysayso_tools.about import About, Proof, abouts
-from onmysayso_tools.builtin_routes import load_builtin_routes
+from onmysayso_tools.builtin_routes import load_builtin_routes, unconfigured_routes
 
 from household_admin.access import UNKNOWN, dispatcher, speakers, tools_for, turn, with_memory
 from household_admin.engine import Context
@@ -31,7 +31,8 @@ def _about(name: str) -> About:
 def _word_skills(ctx: Context) -> list[str]:
     """The skills a word of one's own can be tied to: those the core loads here, by the names it knows them by."""
     cfg = ctx.ws.config()
-    routes = [r for r in cfg.decisions.routes if r != "books" or cfg.books is not None]
+    not_set_up = unconfigured_routes(cfg.decisions.routes, cfg.skills)
+    routes = [r for r in cfg.decisions.routes if (r != "books" or cfg.books is not None) and r not in not_set_up]
     return list(dict.fromkeys(s.name for s in (*load_builtin_routes(routes), *ctx.live.more_skills())))
 
 
@@ -39,7 +40,7 @@ def _on(a: About, household: dict[str, Any], routes: tuple[str, ...], router: st
     if a.proof is Proof.PLANNED:
         return False
     if a.route:
-        return a.route in routes and router != "off"
+        return a.route in routes and router != "off" and not unconfigured_routes((a.route,), household.get("skills"))
     return a.switch is None or a.switch.is_on(household)
 
 

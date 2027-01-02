@@ -10,6 +10,7 @@ from pathlib import Path
 from evals.coverage.report import summarize
 from evals.coverage.table import BY_INTENT, COVERAGE, COVERAGE_DISCLAIMER, NOT_MEASURED
 from evals.massive_forms.schema import SCENARIO_TO_GROUP
+from onmysayso_tools.calendar_skill import CALENDAR_SKILL
 from onmysayso_tools.builtin_routes import BUILTIN_ROUTE_NAMES
 from onmysayso_tools.skill_index import ABILITY_BY_ID
 
@@ -49,12 +50,19 @@ def test_every_row_points_to_valid_class_target_and_one_line_reason() -> None:
     assert "weather_eval.py" in BY_INTENT["weather_query"].measured
 
 
+# What a built skill deliberately does not do, and may therefore still be "not built yet". Only while it changes nothing.
+_NOT_DONE_BY_A_READ_ONLY_SKILL = {"calendar_set": CALENDAR_SKILL, "calendar_remove": CALENDAR_SKILL}
+
+
 def test_the_table_does_not_say_of_a_skill_that_it_is_not_built() -> None:
     """A row was left saying "not built yet" in the change that built it."""
     built = {"alarm": "alarms", "weather": "weather", "datetime": "time"}
     for row in COVERAGE:
         if row.kind in built and row.target == built[row.kind]:
             assert row.status == "own_skill"
+        reader = _NOT_DONE_BY_A_READ_ONLY_SKILL.get(row.intent)
+        if reader is not None and not reader.changes:
+            continue
         assert not (row.status == "not_yet" and any(row.kind in name for name in BUILTIN_ROUTE_NAMES)), row.intent
 
 
@@ -65,7 +73,7 @@ def test_report_cli_prints_four_classes_apart_without_served_sum(tmp_path: Path)
         {"intent": "weather_query"},
         {"intent": "news_query"},
         {"intent": "general_greet"},
-        {"intent": "calendar_query"},
+        {"intent": "play_podcasts"},
         {"intent": "play_game"},
         {"intent": "social_post"},
     ]
