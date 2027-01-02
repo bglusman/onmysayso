@@ -404,7 +404,7 @@ def test_a_voice_in_stereo_is_said_to_have_failed(tmp_path: Path) -> None:
     ("localhost", None, True),
     ("localhost", "stt.example.com", True),
     ("stt.example.com", None, False),
-    ("stt.example.com", "192.168.1.20", False),  # the device's own recogniser says nothing about the core's
+    ("stt.example.com", "10.0.0.20", False),  # the device's own recogniser says nothing about the core's
 ])
 def test_hint_words_are_judged_by_where_the_core_sends_the_sound(
         tmp_path: Path, stt_host: str, device_host: str | None, sent: bool) -> None:
