@@ -58,7 +58,7 @@ SAMPLE_FACTS: dict[str, Any] = {
         speaker_state="identified",
         speaker_person="Maya",
         speaker_ceiling="adult",
-        speaker_caps=Cap.LOCAL_ANSWER.value | Cap.TIMERS.value,
+        speaker_caps=Cap.LOCAL_ANSWER.value | Cap.TIMERS.value, others_listening=False,
         playing=False,
         turn_source="wake",
         voice_recognized=True,

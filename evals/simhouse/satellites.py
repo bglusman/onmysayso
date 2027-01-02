@@ -26,6 +26,7 @@ from onmysayso_voice.speakerid.policy import Role, Tier
 from onmysayso_voice.transport import EnergyVad, Speaker, SpeakerStream
 from onmysayso_voice.transport.raw_audio import ACCOUNT_ENV, DIR_ENV, EVERYONE, recording_banner
 from onmysayso_voice.transport.segment import FRAME_BYTES
+from onmysayso_voice.transport.types import TransportCapabilities
 
 from evals.simhouse.clock import SimClock
 from evals.simhouse.schema import PersonSpec, Scene
@@ -303,6 +304,9 @@ class _InProcessCallTransport:
         self.played: list[tuple[bytes, int]] = []
         self.recorder: Any = None
         self.stops = 0
+
+    def capabilities(self) -> TransportCapabilities:
+        return TransportCapabilities(knows_listeners=True)  # as ``LiveKitTransport``
 
     async def join(self) -> None:
         for s in self.speakers:
@@ -791,6 +795,16 @@ async def run_on_matrix_call(
             await bridge.ensure_connected(p.acct)
     await bridge.ensure_connected(unknown_acct)
 
+    rings_said = 0
+    announce_once = core._announce_once
+
+    async def counted_announce(*args: Any, **kwargs: Any) -> None:
+        nonlocal rings_said
+        await announce_once(*args, **kwargs)
+        rings_said += 1
+
+    core._announce_once = counted_announce  # type: ignore[method-assign]
+
     task = asyncio.create_task(core.run(transport))  # type: ignore[arg-type]
     tv_replies: list[str] = []
     notes: list[str] = []
@@ -824,6 +838,7 @@ async def run_on_matrix_call(
             tv_toggle=lambda _on: None,
             wait_idle=lambda _s: asyncio.sleep(max(0.08, cfg.echo_guard_s + 0.2)),
             wait_listening=lambda _s: asyncio.sleep(max(0.08, cfg.echo_guard_s + 0.2)),
+            announced=lambda: rings_said,
             guard_s=cfg.echo_guard_s,
         )
         await asyncio.sleep(0.08)

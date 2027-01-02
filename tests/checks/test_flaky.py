@@ -517,6 +517,22 @@ def test_the_end_is_noticed():
     assert rc == 1 and "FLAKY TEST" in out and "kind=slow-loop" in out
 
 
+def test_stall_ends_in_a_test_that_makes_up_the_time(tmp_path: Path) -> None:
+    _init_repo(tmp_path)
+    tfile = _write(tmp_path, "tests/test_made_up.py", """import sys, time
+def test_on_a_stopped_clock(monkeypatch):
+    now = time.monotonic()
+    monkeypatch.setattr(time, "monotonic", lambda: now)
+    real = time.perf_counter
+    end = real() + 2.0  # the stall, at most 0.4 s, is long over by then
+    while real() < end:
+        pass
+    assert sys.getswitchinterval() < 0.1, "the stall is still holding the other threads back"
+""")
+    res = flaky.run_once("stall", [tfile.relative_to(tmp_path).as_posix()], root=tmp_path, seed=42, timeout=30)
+    assert res.returncode == 0, res.output
+
+
 def test_stall_breaks_fixed_short_wait_while_plain_slow_loop_and_busy_pass(tmp_path: Path) -> None:
     _init_repo(tmp_path)
     thread_wait = _write(

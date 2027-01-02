@@ -33,7 +33,7 @@ PARSERS: dict[tuple[str, str], tuple[str, ...]] = {
     ("_parse_policy", "raw"): ("policy",), ("_parse_policy", "entry"): ("policy.decisions.*",), ("_parse_endpoint", "raw"): ENDPOINTS, ("_parse_announce", "raw"): ("announce",), ("_parse_books", "raw"): ("books",), ("_parse_programs", "raw"): ("programs",), ("_parse_gathering", "raw"): ("gathering",), ("_parse_stt_hints", "raw"): ("stt_hints",),
     ("_parse_memory", "raw"): ("memory",), ("_parse_gateway", "raw"): ("gateway",), ("_parse_attested_accounts", "spec"): ("devices.*.attested_accounts.*",), ("_parse_mcp_server", "raw"): ("mcp.servers.*",),
     ("_parse_mcp_server", "settings"): ("mcp.servers.*.tools.*",), ("_parse_mcp", "raw"): ("mcp",), ("_parse_people", "spec"): ("people.*",), ("_parse_places", "spec"): ("places.*",)}
-SECTIONS = {"_GATEWAY_KEYS": "gateway", "_MEMORY_KEYS": "memory", "_ANNOUNCE_KEYS": "announce", "_PROGRAMS_KEYS": "programs", "_DEBUG_KEYS": "debug", "_DECISIONS_KEYS": "decisions", "_MEDIA_KEYS": "media", "_BOOKS_KEYS": "books", "_WEATHER_KEYS": "weather", "_PLACE_KEYS": "places.*", "_DEVICE_KEYS": "devices.*"}
+SECTIONS = {"_GATEWAY_KEYS": "gateway", "_MEMORY_KEYS": "memory", "_ANNOUNCE_KEYS": "announce", "_PROGRAMS_KEYS": "programs", "_DEBUG_KEYS": "debug", "_DECISIONS_KEYS": "decisions", "_MEDIA_KEYS": "media", "_BOOKS_KEYS": "books", "_WEATHER_KEYS": "weather", "_PLACE_KEYS": "places.*", "_DEVICE_KEYS": "devices.*", "STT_KEYS": "stt", "TTS_KEYS": "tts"}
 
 
 def read_keys(source: str) -> Iterator[tuple[str, str, str]]:

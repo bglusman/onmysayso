@@ -87,6 +87,7 @@ def main(argv: list[str] | None = None) -> int:
         try:
             if cfg.brain is not None:
                 print(f"time zone: {cfg.brain.time_zone or 'not known by name'}")
+                print(cfg.brain.web_voice_report()[1])
             problems = cfg.brain.check() if cfg.brain is not None else ["no brain is configured"]
             for problem in problems:
                 print(f"PROBLEM {problem}", file=sys.stderr)

@@ -52,6 +52,8 @@ class Partly(Failed):
 class Untried(Failed):
     """Nothing was attempted: the request was understood, but it cannot be done here or nothing matches it."""
 
+    nothing_by_name = False  # nothing has the name that was asked for: it may have been misheard
+
 
 class Closed(Untried):
     """Refused because of what the turn has read. Another try in this turn is refused too, so nobody is made to try."""
