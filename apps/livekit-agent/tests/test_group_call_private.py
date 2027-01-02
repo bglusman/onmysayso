@@ -145,6 +145,36 @@ async def test_what_was_said_alone_is_not_repeated_once_somebody_joins(core: Cor
         assert SECRET not in await call.says(asker, "forget about the clinic")
 
 
+async def test_what_was_said_aloud_to_this_company_stays_in_the_conversation_and_no_other(core: CoreProcess) -> None:
+    """A teen's words are kept for them alone, but those who heard them are no reason to forget them."""
+    async with group_call(core) as call:
+        call.joins(TEEN)
+        call.joins(BOB, microphone=False)
+        await call.says(TEEN, "my favourite fruit is mango")
+        core.llm.clear()
+        await call.says(TEEN, "what did I just tell you")
+        assert "mango" in json.dumps(core.llm.requests)
+        call.joins(TEEN_2, microphone=False)  # Kim did not hear it
+        core.llm.clear()
+        await call.says(TEEN, "what did I tell you before")
+        assert core.llm.requests and "mango" not in json.dumps(core.llm.requests)
+
+
+async def test_an_answer_is_not_read_out_to_somebody_who_joined_while_it_was_worked_on(
+        core: CoreProcess, monkeypatch: pytest.MonkeyPatch) -> None:
+    real = CoreBrain.reply
+    async with group_call(core) as call:
+        async def joins_meanwhile(brain: CoreBrain, *args: Any, **kwargs: Any) -> str:
+            answer = await real(brain, *args, **kwargs)
+            call.joins(STRANGER, microphone=False)
+            return answer
+
+        monkeypatch.setattr(CoreBrain, "reply", joins_meanwhile)
+        call.joins(ALICE)
+        said = await call.says(ALICE, "search memory for clinic")
+        assert SECRET not in said and "my answer is waiting" in said
+
+
 async def test_a_yes_after_somebody_joined_keeps_the_private_memory_and_says_so(core: CoreProcess) -> None:
     async with group_call(core) as call:
         call.joins(ALICE)

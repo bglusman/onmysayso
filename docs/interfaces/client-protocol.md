@@ -137,6 +137,9 @@ client                                   server
   nothing is forgotten before the person says a few more words, and what is said is not written to their memory. A client sends `session`
   only to a server with `voice_session` among its `features`: an older one leaves such a block out and takes the turn for the account's. A model
   outside the house and a guest get no names. A `voice` block that the server does not understand is left out; the turn goes on.
+  With it, `company` (optional, an opaque identifier) names who those listeners are: it is the same only while they are the
+  same, and left out when somebody there is not known. The words of a turn said in one company are repeated to the model in
+  later turns of that company, and in no other.
   `others_listening: true` says that somebody else in the call hears the reply, too. For that turn the `turn_access` policy decision
   by default takes away what is private to the speaker: their private memory is not read, `forget` does not read it out, and what was said
   while they were alone is not repeated to the model. What they say is still compared with their private memory, unseen: words about a

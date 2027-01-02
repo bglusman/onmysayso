@@ -3338,6 +3338,8 @@ class HouseholdBrain:
                     same_account=acct is not None and acct == oq.slot, room=mic_room, within_window=True,
                 ))).allow):
                 open_question = oq
+        # Who hears the reply besides the speaker: what is said aloud to them stays in this conversation for them.
+        company = speaker.company if speaker is not None and speaker.others_listening else None
         memory_view = memory_for_turn(
             active_policy,
             history,
@@ -3347,6 +3349,7 @@ class HouseholdBrain:
             guest=guest,
             private_reader=agent_user if decision.own_private_reader else None,
             own_only=decision.own_memory,
+            company=company,
             unsure_whose=m.voice_is_assumed(voice),
             session_unsure=voice is not None and voice.how == "session" and voice.alike is not True,
             private=decision.private_turn,  # run_turn calls mark_private if the context turns out to be private
@@ -3949,7 +3952,7 @@ class HouseholdBrain:
                         user_text=text, reply_text=kept(said, note), said_by=agent_user,
                         visibility=turn_visibility(), no_store=no_store, guest=guest, devices=turn_log.devices,
                         storable=mem_keep.may_log, refused=decide_keep(zone_can_store=zone_can_store).zone_refuses,
-                        private_turn=decision.private_turn, core_private_reply=turn_log.core_private_reply))
+                        private_turn=decision.private_turn, core_private_reply=turn_log.core_private_reply, company=company))
             elif (outcome == "cancelled" and still_valid() and not chunks and not acting and turn_source != "followup"
                   and rec is not None and rec.gateway and (listening_mode is not None or reply_max_words is not None)  # a voice call
                   and forgetting.asked is None and not forgetting.gone):
@@ -3958,7 +3961,7 @@ class HouseholdBrain:
                 history.add(HistoryTurn(
                     user_text=text, reply_text=kept("", WENT_ON), said_by=agent_user, visibility=turn_visibility(), no_store=no_store,
                     guest=guest, storable=mem_keep.may_log, refused=decide_keep(zone_can_store=zone_can_store).zone_refuses,
-                    private_turn=decision.private_turn, core_private_reply=turn_log.core_private_reply))
+                    private_turn=decision.private_turn, core_private_reply=turn_log.core_private_reply, company=company))
             if not finished and worker.is_alive() and not loop.is_closed():
                 await asyncio.to_thread(worker.join, 0.15)
 
@@ -4031,6 +4034,7 @@ class HouseholdBrain:
         if turn_log.route.get("via") == "unsure_wake" and reply_text == UNSURE_WAKE_QUESTION and history_key is not None:
             state.asked_if_for_me = (history_key, text, time.monotonic() + OPEN_FORM_TTL_S)
         completed = HistoryTurn(
+            company=company,
             user_text=text,
             reply_text=kept(reply_text),
             said_by=said_by,

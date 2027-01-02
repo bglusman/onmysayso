@@ -12,7 +12,7 @@ import wave
 
 import pytest
 
-from onmysayso_voice.speakerid.access import PROFILES, DeviceProfile
+from onmysayso_voice.speakerid.access import PROFILES, Cap, DeviceProfile
 from onmysayso_voice.speakerid.livekit import ParticipantDirectory
 from onmysayso_voice.speakerid.policy import Decision, Role, Tier
 from onmysayso_voice.transport import (
@@ -22,7 +22,7 @@ from onmysayso_voice.transport import (
 from onmysayso_voice.transport.fake import FakeTransport, StubBrain, StubSynthesizer, StubTranscriber
 from onmysayso_voice.transport import core as transport_core
 from onmysayso_voice.transport.child_training import ChildTraining
-from onmysayso_voice.transport.core import UNTOLD_FAILED, UNTOLD_RESULT, _SpeakerState, spoken_times
+from onmysayso_voice.transport.core import UNTOLD_FAILED, UNTOLD_RESULT, WAITING_TEXT, _company, _SpeakerState, spoken_times
 from onmysayso_voice.transport.raw_audio import CallAudioLog
 from onmysayso_voice.transport.segment import LEAD_MS
 from onmysayso_voice.transport.types import TransportCapabilities, TurnCheck
@@ -3379,8 +3379,9 @@ def test_the_rest_of_a_long_reply_is_not_read_out_to_somebody_who_joined():
     assert run(go(True))[1] == [False, True]  # with somebody else there the core is asked, and told so
 
 
-def test_a_rest_kept_after_somebody_joined_is_not_read_out_either():
-    """The long reply was asked for alone and came when a turn had already found somebody else there."""
+def test_a_long_reply_that_somebody_joined_before_is_held_whole():
+    """The long reply was asked for alone and came when a turn had already found somebody else there: none of it is read out,
+    and no rest of it is kept for "go on"."""
     class LongFirst(_ListenerBrain):
         def __init__(self):
             super().__init__()
@@ -3405,7 +3406,8 @@ def test_a_rest_kept_after_somebody_joined_is_not_read_out_either():
         await voice._turn(call, CHILD, LOUD(600))
         brain.go_on.set()
         await first
-        assert voice._rest
+        assert tts.said[-1] == WAITING_TEXT and not any("One two" in said for said in tts.said)
+        assert ADULT.identity not in voice._rest
         await voice._turn(call, ADULT, LOUD(600))
         assert brain.others == [False, True, True]  # asked anew, not read on
 
@@ -3441,3 +3443,129 @@ def test_what_came_of_a_request_made_alone_is_hinted_at_when_others_listen(came_
     for asked_alone, line in ((True, hint), (False, came_of_it)):
         assert run(go(asked_alone)) == [f"{line} Hi.", f"{line} Hi." if cut else "Hi."]
     assert "cellar" not in hint and "lock" not in hint
+
+
+# ---------------------------------------------------------------------------------------------- somebody joins before it is said
+
+class _Voiced:
+    """Audio that says what it is, so that what was played can be told from what was only synthesized."""
+
+    sample_rate = 16000
+
+    def __init__(self, meanwhile=lambda: None):
+        self.said: list[str] = []
+        self._meanwhile = meanwhile
+
+    async def synthesize_pcm(self, text):
+        self.said.append(text)
+        self._meanwhile()
+        yield text.encode()
+
+
+def _played(call) -> list[str]:
+    return [pcm.decode() for pcm, _rate in call.played]
+
+
+@pytest.mark.parametrize("before", [[ADULT], [ADULT, CHILD]])
+def test_an_answer_is_held_for_somebody_who_joined_while_it_was_worked_on(before):
+    async def go() -> None:
+        call, tts = _CallTransport(), _Voiced()
+        call.roster_of = before
+
+        class Joined(_ListenerBrain):
+            async def reply(self, text, history, access, *, others_listening=False):
+                call.roster_of = [*before, Speaker("acct-late", Tier.ADULT)]
+                return await super().reply(text, history, access, others_listening=others_listening)
+
+        voice = VoiceCore(transcriber=StubTranscriber("the plan", "and now", "and alone"), synthesizer=tts,
+                          brain=Joined("It is on Friday."), wait_sign_s=0)
+        await voice._turn(call, ADULT, LOUD(600))
+        assert tts.said == _played(call) == [WAITING_TEXT]
+        voice._brain = _ListenerBrain("Fine.")
+        await voice._turn(call, ADULT, LOUD(600))  # the newcomer is still there
+        assert _played(call)[-1] == f"{UNTOLD_RESULT} Fine."
+        voice._hold(ADULT.identity, "It is on Friday.", Cap.NONE)
+        call.roster_of = [ADULT]
+        await voice._turn(call, ADULT, LOUD(600))
+        assert _played(call)[-1] == "It is on Friday. Fine."
+
+    run(go())
+
+
+def test_somebody_who_joins_during_synthesis_does_not_hear_the_answer():
+    call = _CallTransport()
+    call.roster_of = [ADULT]
+    tts = _Voiced(meanwhile=lambda: setattr(call, "roster_of", [ADULT, CHILD]))
+    voice = VoiceCore(transcriber=StubTranscriber("the plan"), synthesizer=tts, brain=_ListenerBrain("It is on Friday."),
+                      wait_sign_s=0)
+    run(voice._turn(call, ADULT, LOUD(600)))
+    assert _played(call) == [WAITING_TEXT]
+
+
+@pytest.mark.parametrize("after", [[ADULT, CHILD], [ADULT]])
+def test_somebody_leaving_or_staying_holds_nothing(after):
+    async def go() -> None:
+        call = _CallTransport()
+        call.roster_of = [ADULT, CHILD]
+
+        class Left(_ListenerBrain):
+            async def reply(self, text, history, access, *, others_listening=False):
+                call.roster_of = after
+                return await super().reply(text, history, access, others_listening=others_listening)
+
+        voice = VoiceCore(transcriber=StubTranscriber("the plan"), synthesizer=_Voiced(), brain=Left("It is on Friday."), wait_sign_s=0)
+        await voice._turn(call, ADULT, LOUD(600))
+        assert _played(call) == ["It is on Friday."]
+
+    run(go())
+
+
+def test_the_early_first_sentence_is_held_for_somebody_who_just_joined():
+    async def go() -> None:
+        call, tts = _CallTransport(), _Voiced()
+        call.roster_of = [ADULT]
+
+        class Streams(StubBrain):
+            accepts_stream = True
+
+            async def reply(self, text, history, access, *, on_delta):
+                call.roster_of = [ADULT, CHILD]
+                on_delta("It is on Friday. ")
+                await asyncio.sleep(0)
+                on_delta("At noon.")
+                return "It is on Friday. At noon."
+
+        voice = VoiceCore(transcriber=StubTranscriber("the plan"), synthesizer=tts, brain=Streams(), wait_sign_s=0,
+                          stream_first_sentence=True)
+        await voice._turn(call, ADULT, LOUD(600))
+        assert tts.said == _played(call) == [WAITING_TEXT]
+        assert [e[0] for e in voice._untold[ADULT.identity]] == ["It is on Friday. At noon."]
+
+    run(go())
+
+
+def test_go_on_is_held_for_somebody_who_joins_as_it_is_about_to_be_read():
+    async def go() -> None:
+        call, tts = _CallTransport(), _Voiced()
+        call.roster_of = [ADULT]
+        voice = VoiceCore(transcriber=StubTranscriber("tell me", "go on"), synthesizer=tts,
+                          brain=_ListenerBrain("One two three four five. Six seven eight nine ten. " * 3), reply_target_words=8,
+                          reply_absolute_words=12, wait_sign_s=0)
+        await voice._turn(call, ADULT, LOUD(600))
+        rest = voice._rest[ADULT.identity][0]
+        rosters = iter([[ADULT]])  # alone when the turn is taken up, not when it is about to be spoken
+
+        async def roster():
+            return next(rosters, [ADULT, CHILD])
+
+        call.roster = roster
+        await voice._turn(call, ADULT, LOUD(600))
+        assert _played(call)[-1] == WAITING_TEXT and ADULT.identity not in voice._rest
+        assert [e[0] for e in voice._untold[ADULT.identity]] == [rest]
+
+    run(go())
+
+
+def test_listeners_have_a_name_only_while_everybody_there_is_known():
+    assert _company(("a", "b")) == _company(("a", "b")) != _company(("a",))
+    assert _company(()) is None and _company(None) is None and _company(("?", "a")) is None

@@ -230,6 +230,7 @@ class InMemoryCoreServer:
                 else None,
                 voice=m.parse_voice_wire(v_raw),
                 others_listening=sp_raw.get("others_listening"),
+                company=sp_raw.get("company"),
             )
             started = self._clock()
             await self.brain.on_turn_start(self.hh_dev, conn, turn_id, speaker)
@@ -316,6 +317,7 @@ class RealCoreBridge:
     accepts_voice_context = True
     accepts_known_by = True
     accepts_others_listening = True
+    accepts_company = True
     accepts_turn_source = True
     accepts_spoken_question = True
     knows_voice_sessions = True
@@ -410,6 +412,7 @@ class RealCoreBridge:
         spoken_question: str | None = None,
         known_by: KnownBy | None = None,
         others_listening: bool = False,
+        company: str | None = None,
         on_delta: Callable[[str], None] | None = None,
         on_interim: Callable[[str], None] | None = None,
     ) -> str:
@@ -432,6 +435,7 @@ class RealCoreBridge:
                 spoken_question=spoken_question,
                 known_by=known_by,
                 others_listening=others_listening,
+                company=company,
                 on_delta=on_delta,
                 on_interim=on_interim,
             )
