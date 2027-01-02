@@ -83,7 +83,7 @@ def _sample_facts() -> dict[str, Any]:
         "turn_access": TurnAccessFacts(
             ceiling="adult", device_user="secret_owner_alice", is_gateway=False, mode="normal",
             guest_hint=False, limit=None, speaker_state="none", speaker_person=None,
-            speaker_ceiling="unknown", speaker_caps=0,
+            speaker_ceiling="unknown", speaker_caps=0, others_listening=False,
             playing=False, turn_source=None, voice_recognized=False, place="home",
         ),
         "hosted_allowed": HostedAllowedFacts(
@@ -242,7 +242,7 @@ def test_fallbacks_are_most_restrictive_and_never_wider_than_builtin() -> None:
     # Failing turn_access on gateway speaker_caps=0 must return Cap.NONE, never PROFILES["unknown"].
     ta_zero = dispatcher.decide("turn_access", TurnAccessFacts(
         ceiling="unknown", device_user=None, is_gateway=True, mode="normal", guest_hint=False, limit=None,
-        speaker_state="identified", speaker_person="alice", speaker_ceiling="adult", speaker_caps=0,
+        speaker_state="identified", speaker_person="alice", speaker_ceiling="adult", speaker_caps=0, others_listening=False,
         playing=False, turn_source=None, voice_recognized=False, place="home",
     )).value
     assert ta_zero == TurnAccessOutcome(

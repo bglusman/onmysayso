@@ -776,7 +776,7 @@ class _CoreClient:
     async def turn(self, text: str, check: TurnCheck | None, *, game_timeout: bool = False,
                    listening_mode: str | None = None, reply_max_words: int | None = None,
                    turn_source: str | None = None, spoken_question: str | None = None,
-                   known_by: KnownBy | None = None,
+                   known_by: KnownBy | None = None, others_listening: bool = False, company: str | None = None,
                    limit: str | None = "keep", on_delta: Callable[[str], None] | None = None,
                    on_interim: Callable[[str], None] | None = None) -> str:
         """``limit`` lowers the speaker's ceiling in the core (None: no limit); "keep" repeats the last spoken turn's."""
@@ -837,7 +837,9 @@ class _CoreClient:
             speaker_block = m.TurnSpeaker(account=self._account, check=m.InlineSpeakerCheck(
                 score=check.score, mixed=bool(check.mixed)) if check is not None else None,
                 voice=m.SpeakerVoice(how=known_by.how, why=known_by.why or None, nearest=known_by.nearest or None,
-                                     saved=known_by.saved, alike=known_by.alike) if known_by is not None else None)
+                                     saved=known_by.saved, alike=known_by.alike) if known_by is not None else None,
+                others_listening=True if others_listening else None,
+                company=company if others_listening else None)
             playing = bool(self._is_playing()) if self._is_playing is not None else None
             start_frame = m.TurnStart(turn_id=turn_id, input="game_timeout" if game_timeout else "text",
                                       text=None if game_timeout else text, speaker=speaker_block,
@@ -1034,6 +1036,8 @@ class CoreBrain:
 
     accepts_check = True
     accepts_voice_context = True  # reply() takes ``listening_mode`` and ``reply_max_words``
+    accepts_others_listening = True  # reply() takes ``others_listening``: somebody else in the call hears the reply, too
+    accepts_company = True  # reply() takes ``company``: which listeners those are
     accepts_known_by = True  # reply() takes ``known_by``: how a shared microphone knows whose turn this is
     accepts_turn_source = True  # reply() takes ``turn_source``: "wake" or "followup"
     accepts_spoken_question = True  # reply() takes ``spoken_question``: last question spoken to the end on a follow-up
@@ -1341,6 +1345,8 @@ class CoreBrain:
         reply_max_words: int | None = None,
         turn_source: str | None = None, spoken_question: str | None = None,
         known_by: KnownBy | None = None,
+        others_listening: bool = False,
+        company: str | None = None,
         on_delta: Callable[[str], None] | None = None,
         on_interim: Callable[[str], None] | None = None,
     ) -> str:
@@ -1358,7 +1364,7 @@ class CoreBrain:
         try:
             out = await client.turn(text, check, listening_mode=listening_mode, reply_max_words=reply_max_words,
                                     turn_source=turn_source, spoken_question=spoken_question, known_by=known_by,
-                                    limit=_limit_for(access), on_delta=on_delta, on_interim=on_interim)
+                                    others_listening=others_listening, company=company, limit=_limit_for(access), on_delta=on_delta, on_interim=on_interim)
         except CoreProtocolError as exc:
             self.last_protocol_error = str(exc)
             log.error("core protocol error at %s: %s", self._cfg.url, exc)

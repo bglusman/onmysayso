@@ -16,3 +16,9 @@ def without_stutter(text: str) -> str:
 
 # A request taken back in its last words, after a pause. Without the pause the words may be its own ("tell Theo never mind").
 TAKEN_BACK_RE = re.compile(r"[.,;!?]\s*(?:(?:no|oh|actually)[,\s]+)*(?:never\s*mind|don'?t(?:\s+do\s+(?:that|it))?)[.!\s]*$", re.I)
+
+# Asked to wait in a sentence of its own after a request. As above, without the pause the words may be the request's own.
+HELD_BACK_RE = re.compile(r"[.,;!?]\s*(?:(?:no|oh|ok|okay|actually)[,\s]+)*(?:hold\s+on|hang\s+on|wait(?:\s+a\s+(?:second|sec|minute|moment))?"
+                          r"|(?:one|just\s+a)\s+(?:second|sec|minute|moment))[.!?\s]*$", re.I)
+# A question put to a request just made: "...? why would I do that". A question mark is what tells it from "ask why the bill went up".
+ASKED_AFTER_RE = re.compile(r"\?\s*(?:(?:but|and|or|actually)\s+)?(?:why|how|what|who|is\s+(?:that|this)|was\s+that|(?:should|would|do|did|am)\s+I|did\s+you)\b", re.I)
