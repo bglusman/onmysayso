@@ -131,12 +131,13 @@ def observe(d: TurnDecision, *, prefer_hosted: bool, monkeypatch: pytest.MonkeyP
     for tool in BY_NAME.values():
         monkeypatch.setattr(tool, "fn", body)
     assistant = SimpleNamespace(home=home, programs=programs, questions=game, listening=listening, media=media, recipes=recipes,
-                                forgetting=forgetting, skills=skills)
-    ctx = ToolContext(assistant, None, "Alice", "s1", private=d.holds_private, no_store=d.no_store,  # type: ignore[arg-type]
+                                forgetting=forgetting, skills=skills, said="open example.com")
+    turn = ToolContext(assistant, None, "Alice", "s1", private=d.holds_private, no_store=d.no_store,  # type: ignore[arg-type]
                       guest=d.guest, child=d.child)
     from dataclasses import replace
 
     from household.authority import dispatch_skill
+    from onmysayso_tools.outside import TurnOutside, plain
     from onmysayso_tools.skill_spec import SkillResult, SkillStatus
 
     tool_names = [*BY_NAME, "home_assistant", "run_program", "questions_game", "set_listening_mode", "media", "recipe"]
@@ -146,13 +147,16 @@ def observe(d: TurnDecision, *, prefer_hosted: bool, monkeypatch: pytest.MonkeyP
     names = [*tool_names, *skill_names, "no_such_tool"]
 
     def call(name: str, *, valid: bool) -> str:
+        ctx = replace(turn, outside=TurnOutside())  # each call in a turn that has read nothing: this is about rights
         if name in skill_map:
             res = dispatch_skill(skill_map[name], {}, ctx, decision=d, still_valid=lambda: valid)
             return "OK" if res.status is SkillStatus.OK else (res.reason or "refused")
         args = {k: "x" for k in BY_NAME[name].required} if name in BY_NAME else {"code": "x"}
         if name == "set_timer":
             args["label"] = "pasta"
-        return dispatch_tool(name, args, ctx, decision=d, still_valid=lambda: valid)
+        if name == "fetch_url":
+            args["url"] = "https://example.com"  # the person said it
+        return plain(dispatch_tool(name, args, ctx, decision=d, still_valid=lambda: valid))
 
     groups: dict[str, list[str]] = {k: [] for k in ("allowed", "refused_caps", "refused_private", "refused_child", "refused_game",
                                                    "refused_listening", "unknown_tool")}

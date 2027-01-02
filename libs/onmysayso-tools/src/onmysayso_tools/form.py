@@ -355,6 +355,24 @@ class FormStore:
         self._clock = clock
         self._lock = threading.Lock()
         self._entries: OrderedDict[FormKey, OpenForm] = OrderedDict()
+        self._turns: OrderedDict[FormKey, tuple[int, int]] = OrderedDict()
+
+    def end_turn(self, key: FormKey, *, changed: bool) -> None:
+        """Count one answered turn for ``key``, and whether it may have changed or set something, for "undo that"."""
+        with self._lock:
+            turns, changes = self._turns.get(key, (0, 0))
+            self._turns[key] = (turns + 1, changes + changed)
+            self._turns.move_to_end(key)
+            while len(self._turns) > self._max_entries:
+                self._turns.popitem(last=False)
+
+    def turns(self, key: FormKey) -> int:
+        with self._lock:
+            return self._turns.get(key, (0, 0))[0]
+
+    def changes(self, key: FormKey) -> int:
+        with self._lock:
+            return self._turns.get(key, (0, 0))[1]
 
     def peek(self, key: FormKey) -> OpenForm | None:
         now = self._clock()

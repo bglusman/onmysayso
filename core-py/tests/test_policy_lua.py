@@ -28,6 +28,9 @@ CORE_PY = HERE.parent
 REPO_ROOT = CORE_PY.parent
 if str(CORE_PY) not in sys.path:
     sys.path.insert(0, str(CORE_PY))
+sys.path.insert(0, str(HERE))
+
+import call_rig  # noqa: E402
 
 import endpoint  # noqa: E402
 from household import policy_engine as pe  # noqa: E402
@@ -1170,6 +1173,47 @@ def test_a_misspelled_name_gives_the_cautious_answer_and_says_which(body: str) -
     assert dispatcher.decide("hosted_allowed", facts).value == HostedAllowedOutcome(allowed=False)
     trial = try_policy("hosted_allowed", {"caps": ["hosted_models"], "guest": True, "holds_private": True}, _rule(body))
     assert "unknown fact '" in trial.error or "unknown answer field 'alowed'" in trial.error
+
+
+@pytest.mark.parametrize("read, error", [
+    ("r.status == 'needs_confirmation' and r.allowed == nil", ""),
+    ("r.staus == 'needs_confirmation'", "unknown answer field 'staus'"),
+    ("r.alowed", "unknown answer field 'alowed'"),
+])
+def test_a_misspelled_name_in_an_answer_that_needs_confirmation_is_an_error(read: str, error: str) -> None:
+    """Read as nil, "no confirmation needed" would be taken from a typo."""
+    source = f"""function decide(facts)
+        local r = delegate('hosted_allowed', {{ caps = {{}}, guest = true, holds_private = true }})
+        if {read} then return {{ visibility = 'person' }} end
+        return {{ visibility = 'household' }}
+    end"""
+    run = LuaPolicyEngine().compile(source, name="memory_visibility", limits=PolicyLimits())
+    asks = lambda target, override: {"status": "needs_confirmation"}
+    if error:
+        with pytest.raises(Exception, match=error):
+            run({}, asks)
+    else:
+        assert run({}, asks) == {"visibility": "person"}
+
+
+@pytest.mark.parametrize("fact, hosted_asked", [("guest", True), ("gest", False)])
+def test_a_misspelled_rule_keeps_a_turn_from_the_hosted_model(tmp_path: Path, fact: str, hosted_asked: bool) -> None:
+    """From the call to the model, with the rule read from the household's file."""
+    (tmp_path / "rule.lua").write_text(f"function decide(facts) return {{ allowed = not facts.{fact} }} end")
+    hosted = call_rig.Server(lambda method, path, body: [("text", "Hosted.")])
+
+    async def go() -> str:
+        async with call_rig.voice_call(
+                tmp_path, lambda body: [("text", "Local.")],
+                hosted={"url": f"{hosted.url}/v1", "model": "stub-hosted", "prefer": True},
+                policy={"dir": str(tmp_path), "decisions": {"hosted_allowed": {"engine": "lua", "file": "rule.lua"}}}) as (call, _, _):
+            return await call.say("Tell me about otters.", voice=True, how="voice")
+
+    try:
+        said = asyncio.run(go())
+    finally:
+        hosted.stop()
+    assert (said, bool(hosted.seen)) == (("Hosted.", True) if hosted_asked else ("Local.", False))
 
 
 def test_a_script_may_still_add_to_walk_and_hand_on_its_facts() -> None:

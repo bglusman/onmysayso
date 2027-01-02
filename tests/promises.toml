@@ -98,6 +98,13 @@ tracked = "docs/ROADMAP.md"
 note = "SSRF guard is tested in libs/onmysayso-tools/tests/test_tools.py and private/child withholding in core-py/tests/test_household_turns.py."
 
 [[promise]]
+id = "web-text-closes-tools"
+says = "Once text from the web was read, a turn can only tell, open a result of its search or read on in a found recipe; later turns do not hold that text."
+decisions = ["D31"]
+status = "kept"
+test = "core-py/tests/test_outside_text.py::test_a_model_that_does_what_a_page_says_gets_nowhere_and_the_next_turn_is_ordinary"
+
+[[promise]]
 id = "own-privacy-phrases"
 says = "A household, person or device can set its own words for asking for privacy."
 decisions = ["D26"]

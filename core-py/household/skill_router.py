@@ -726,6 +726,11 @@ def _dispatch_chosen(
         elif chosen.changes and result.status in (SkillStatus.OK, SkillStatus.FAILED):
             turn_log.facts.add(target_name, call_args, skill_result_outcome(chosen, result, spoken))
         turn_log.running = None
+        if log_lock is None:  # a form's own dispatch reports through its outcome instead
+            if chosen.changes and not isinstance(result.value, Looked):
+                turn_log.changed = True
+            else:
+                turn_log.only_looked = True
         return result, spoken
 
 
@@ -869,6 +874,7 @@ def _execute_form_skill(
             _note_handon_reason(turn_log, outcome.reason)
         return False, None
     if isinstance(outcome, Ask):
+        turn_log.only_looked = True
         ask_form = outcome.form.with_changes({}, private=True) if is_priv and not outcome.form.private else outcome.form
         if outcome.form.private or (existing_open is not None and existing_open.private):
             _mark_private_reply(turn_log, ctx)
@@ -884,6 +890,10 @@ def _execute_form_skill(
         turn_log.route.setdefault("tools", [])
         return True, question
     if isinstance(outcome, Executed):
+        if outcome.changed or outcome.failed:  # a failure may have done part of it
+            turn_log.changed = True
+        else:
+            turn_log.only_looked = True
         if outcome.private:
             _mark_private_reply(turn_log, ctx)
         if outcome.must_hear:

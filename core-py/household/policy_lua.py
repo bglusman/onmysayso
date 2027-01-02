@@ -13,7 +13,7 @@ from typing import Any, cast
 from onmysayso_lua import LuaVM, create_vm, is_sequence_keys, load_lupa
 
 from household.policy_engine import (
-    CompiledPolicy, DelegateFn, PlainDict, PolicyEngine, PolicyLimits, PolicyTimeoutError, _BuiltinError,
+    _ALL_SCHEMAS, CompiledPolicy, DelegateFn, PlainDict, PolicyEngine, PolicyLimits, PolicyTimeoutError, _BuiltinError,
 )
 
 _MAX_DEPTH, _MAX_NODES, _MAX_BYTES = 8, 256, 16_384
@@ -248,9 +248,9 @@ class LuaPolicyEngine:
                     )
                     res = delegate(target, plain_override)
                     budget.check(name)
-                    answer = _to_lua(vm_lua, res, null=cur_vm.null)
-                    # A result that needs confirmation has no outcome fields: a script may look for them and pass it on.
-                    return answer if "status" in res else cur_vm.strict_table(answer, (*res, "status", "confirmation_reason"), "answer field")
+                    # A result that needs confirmation has no outcome fields: a script may still look for them (they read nil).
+                    fields = _ALL_SCHEMAS[name if target == "builtin" else target].out_fields
+                    return cur_vm.strict_table(_to_lua(vm_lua, res, null=cur_vm.null), (*fields, "status", "confirmation_reason"), "answer field")
 
                 vm = _create_policy_vm(
                     source, name=name, limits=limits, budget=budget, delegate_fn=_call_delegate,
