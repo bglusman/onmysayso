@@ -555,3 +555,27 @@ def test_memory_keeps_no_calendar_title(tmp_path: Path) -> None:
     stored = b"".join(p.read_bytes() for p in (tmp_path / "state").rglob("*") if p.is_file())
     assert "Surprise" in replies[0]
     assert b"I answered that from a calendar" in stored and b"Surprise" not in stored and b"Dentist" not in stored
+
+
+def _day(day: int) -> dict[str, str]:
+    return {"date": f"2027-03-{day:02d}"}
+
+
+# Asked on Wednesday the 10th.
+@pytest.mark.parametrize("asked, start, end, said", [
+    ("today", _at(9, 22), _at(10, 6), "Today: Shift until 6 AM."),
+    ("tomorrow", _at(10, 23), _at(11, 1), "Tomorrow: Shift until 1 AM."),
+    ("today", _at(9, 22), _at(11, 0), "Today: Shift, all day."),
+    ("today", _at(9, 22), _at(12, 6), "Today: Shift, all day until Friday."),
+    ("today", _at(9, 22), _at(10, 23, 30), "Today: Shift until 11:30 PM."),
+    ("today", _day(10), _day(11), "Today: Shift, all day."),
+    ("today", _day(10), _day(12), "Today: Shift, all day until tomorrow."),
+    ("today", _day(8), _day(13), "Today: Shift, all day until Friday."),
+    ("today", _day(10), _day(20), "Today: Shift, all day until Friday March 19."),
+    ("tomorrow", _day(9), _day(12), "Tomorrow: Shift, all day."),
+    ("today", _at(10, 22), _at(11, 6), "Today: Shift at 10 PM."),
+])
+def test_how_long_an_event_is_on(tmp_path: Path, asked: str, start: dict[str, str], end: dict[str, str], said: str) -> None:
+    ha = FakeCalendarHa({"calendar.family": [_event("Shift", start, end)]})
+    replies, _llm, _ha, _p, _c = _converse(tmp_path, [_by("maya", f"what's on {asked}")], calendars=CALENDARS[:1], ha=ha)
+    assert replies == [said]

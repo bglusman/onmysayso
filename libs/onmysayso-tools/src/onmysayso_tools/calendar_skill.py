@@ -203,6 +203,7 @@ class _Event:
     timed: bool  # all-day ones come first
     start: dt.time
     title: str
+    when: str  # said after the title: " at 9 AM", ", all day", " until 6 AM"
 
 
 def _title(raw: Any) -> str:
@@ -223,18 +224,34 @@ def _moment(node: Any, zone: dt.tzinfo | None) -> tuple[dt.datetime, bool]:
     return dt.datetime.combine(dt.date.fromisoformat(str(node["date"])), dt.time(), zone), False
 
 
-def _events(raw: Sequence[Mapping[str, Any]], first: dt.datetime, after: dt.datetime) -> list[_Event]:
+def _events(raw: Sequence[Mapping[str, Any]], first: dt.datetime, after: dt.datetime, today: dt.date) -> list[_Event]:
     out: list[_Event] = []
     for item in raw:
         start, timed = _moment(item.get("start"), first.tzinfo)
-        end, _ = _moment(item.get("end"), first.tzinfo)
+        end, ends_timed = _moment(item.get("end"), first.tzinfo)
         if start >= after or not (end > first or start >= first):
             continue
-        began_before = start < first
         shown = max(start, first)
-        timed = timed and not began_before  # one that began before the days asked for is under way all day
-        out.append(_Event(shown.date(), timed, shown.time() if timed else dt.time(), _title(item.get("summary"))))
+        day = shown.date()
+        # The last day it is on: an end at midnight, as every all-day end is, belongs to the day before.
+        last = (end - dt.timedelta(days=1)).date() if not ends_timed else end.date() - dt.timedelta(days=end.time() == dt.time())
+        under_way = start < first  # began before the days asked for
+        if timed and not under_way:
+            when = f" at {_clock(shown.time())}"
+        elif timed and end < dt.datetime.combine(day + dt.timedelta(days=1), dt.time(), first.tzinfo):
+            when = f" until {_clock(end.time())}"
+        else:
+            when = f", all day until {_day_name(last, today)}" if last > day else ", all day"
+        timed = timed and not under_way
+        out.append(_Event(day, timed, shown.time() if timed else dt.time(), _title(item.get("summary")), when))
     return out
+
+
+def _day_name(day: dt.date, today: dt.date) -> str:
+    ahead = (day - today).days
+    if ahead == 1:
+        return "tomorrow"
+    return day.strftime("%A") if ahead < 7 else f"{day:%A %B} {day.day}"
 
 
 def _clock(at: dt.time) -> str:
@@ -258,7 +275,7 @@ def _said(events: Sequence[_Event], today: dt.date) -> str:
     shown, left = events[:MAX_SPOKEN_EVENTS], len(events) - MAX_SPOKEN_EVENTS
     days: dict[dt.date, list[str]] = {}
     for e in shown:
-        days.setdefault(e.day, []).append(f"{e.title} at {_clock(e.start)}" if e.timed else f"{e.title}, all day")
+        days.setdefault(e.day, []).append(e.title + e.when)
     names = {today: "Today", today + dt.timedelta(days=1): "Tomorrow"}
     text = " ".join(f"{names.get(day) or day.strftime('%A')}: {_joined(items)}." for day, items in days.items())
     return f"{text} And {left} more." if left > 0 else text
@@ -319,7 +336,7 @@ def read_calendars(args: Mapping[str, Any], ctx: Any) -> SkillResult:
         if seconds_left is not None and seconds_left() < MIN_READ_SECONDS:
             return None, "Home Assistant took too long to answer"
         try:
-            return _events(ha.calendar_events(source.entity_id, first.isoformat(), after.isoformat()), first, after), ""
+            return _events(ha.calendar_events(source.entity_id, first.isoformat(), after.isoformat()), first, after, now.date()), ""
         except HaError as exc:
             return None, exc.reason
         except (KeyError, TypeError, ValueError):
