@@ -13,6 +13,7 @@ from onmysayso_client.wyoming_client import WyomingSynthesizer
 
 from onmysayso_books.account import AccountShelf
 from onmysayso_books.booklore import BookloreClient
+from onmysayso_books.convert import Converter
 from onmysayso_books.koreader_places import KoreaderPlaces
 from onmysayso_books.opds import OpdsSource
 from onmysayso_books.place import KoreaderSync
@@ -46,7 +47,8 @@ def open_shelves(books: Any, state_dir: Path, settings: Mapping[str, Any], place
         shelf = configured.ebooks if configured is not None else None
         tool = place.quieter
         folder = [FolderSource(tool.ebooks)] if tool is not None and isinstance(tool.ebooks, EbookShelf) else []
-        out[name] = library = Library([*shared, *folder], koreader=koreader)
+        out[name] = library = Library([*shared, *folder], koreader=koreader, places=own,
+                                      converter=Converter(state_dir / "books-converted"))
         tts = books.tts or (shelf.tts if shelf is not None else None)
         if tool is None or tts is None:
             log.warning("books (%s): nothing is read aloud there; that takes a media section and books.tts or media.ebooks", name)

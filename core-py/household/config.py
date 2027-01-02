@@ -15,16 +15,18 @@ import logging
 import math
 import os
 import re
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field, replace
 from pathlib import Path
-from typing import Any
+from typing import Any, TypeVar
 from urllib.parse import urlsplit
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from onmysayso_books.settings import BooksConfig, parse_books
 from onmysayso_books.shelf import ShelfConfig, parse_shelf
-from onmysayso_client.settings import on_house_network
+from onmysayso_client.settings import (
+    STT_KEYS, TTS_KEYS, SttSettings, TtsSettings, on_house_network, stt_settings, tts_settings,
+)
 from onmysayso_memory.memory import MODES
 from onmysayso_programs.types import DEFAULT_LIMITS, ProgramLimits
 from onmysayso_tools.announce import AnnounceConfig
@@ -40,6 +42,8 @@ from household.policy_engine import DECISION_NAMES, PolicyEngine, PolicySpec, va
 from household.policy_lua import default_policy_engines
 from household.questions import BareStop
 from household.wait_line import DEFAULT_AFTER_S
+
+_S = TypeVar("_S")
 
 log = logging.getLogger(__name__)
 gw_log = logging.getLogger("core_py.gateway")
@@ -242,6 +246,18 @@ def _parse_stt_host(raw: Any, *, dev_id: str) -> str | None:
         except ValueError as exc:
             raise ValueError(f"device {dev_id!r}: stt_host must not include a port") from exc
     return raw
+
+
+def _parse_speech(raw: Any, name: str, keys: frozenset[str], parse: Callable[[dict[str, Any], list[str]], _S]) -> _S | None:
+    """The ``stt`` or ``tts`` section, written as in a satellite's file; None when it is not there."""
+    if raw is None:
+        return None
+    section = _keys(raw, set(keys), name=name)
+    errors: list[str] = []
+    settings = parse({name: section}, errors)
+    if errors:
+        raise ValueError("; ".join(errors))
+    return settings
 
 
 def _parse_stt_hints(raw: Any) -> SttHintsConfig:
@@ -1019,6 +1035,8 @@ class HouseholdConfig:
     people: Mapping[str, PersonStyle] = field(default_factory=dict)  # by person name, the same on every device
     words: tuple[str, ...] = ()  # household recognition-hint words (never read aloud, never authority)
     stt_hints: SttHintsConfig = field(default_factory=SttHintsConfig)
+    stt: SttSettings | None = None  # speech-to-text for what the core itself must hear (the web page's microphone)
+    tts: TtsSettings | None = None  # the voice it answers such a turn with; None = written only
     questions_judge: str = "local"
     questions_stop: BareStop = "pause"  # what "stop" or "that's all" does when active; "end" always ends it
     questions_allow_children: bool = False
@@ -1547,6 +1565,8 @@ def parse_config(
     books = parse_books(raw.get("books"), environ=env, known=everybody, here=speakers, places=places)
     words = _parse_words(raw.get("words"), name="words")
     stt_hints = _parse_stt_hints(raw.get("stt_hints"))
+    stt = _parse_speech(raw.get("stt"), "stt", STT_KEYS, stt_settings)
+    tts = _parse_speech(raw.get("tts"), "tts", TTS_KEYS, tts_settings)
     mcp = _parse_mcp(raw.get("mcp"), known=everybody, environ=env, places=places)
 
     llm = _parse_endpoint(raw.get("llm"), name="llm", environ=env)
@@ -1598,6 +1618,8 @@ def parse_config(
         people=people,
         words=words,
         stt_hints=stt_hints,
+        stt=stt,
+        tts=tts,
         questions_judge=questions_judge,
         questions_stop=questions_stop,
         questions_allow_children=questions_allow_children,

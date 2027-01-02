@@ -95,7 +95,12 @@ def test_a_book_is_found_by_search_or_by_walking_the_catalog_and_read(tmp_path: 
     library, source = _library(tmp_path, catalog)
     assert library.books() == []  # OPDS cannot say what is being read
     [book] = library.find("harbor bell")
-    assert book.title == "The Harbor Bell" and not book.started and library.find("paper moon") == []
+    assert book.title == "The Harbor Bell" and not book.started
+    if not search:  # a book with only a PDF is there, and that it cannot be read is said
+        [moon] = library.find("paper moon")
+        assert not moon.readable
+        with pytest.raises(UnreadableBook, match="no EPUB or MOBI"):
+            library.fetch(moon.book_id)
     path, read, mark = library.open(book.book_id)
     assert path.stat().st_mode & 0o077 == 0 and read.active_chapters and mark.start == (0, 0)
     mark.save((1, 3), final=True)
@@ -203,3 +208,14 @@ def test_each_login_is_its_own_and_plain_http_stays_at_home() -> None:
                 {"opds": {"url": ROOT, "password": "literal"}}):
         with pytest.raises(ValueError):
             _parse(raw)
+
+
+def test_the_section_with_every_book_is_walked_alone_and_the_walk_is_kept(tmp_path: Path) -> None:
+    catalog = Catalog(tmp_path, search=False)
+    sections = "".join(f'<entry><title>{s}</title><link type="application/atom+xml;profile=opds-catalog" href="/api/v1/opds/{s}"/></entry>'
+                       for s in ("recent", "authors", "catalog"))
+    catalog.pages["/api/v1/opds"] = _feed(sections)
+    catalog.pages["/api/v1/opds/catalog"] = _feed(_entry(1, "The Harbor Bell", "A. Lantern", "/api/v1/opds/1/download"))
+    library, _ = _library(tmp_path, catalog)
+    assert library.find("harbor bell") and library.find("harbor bell")
+    assert catalog.asked == [ROOT, ROOT + "/catalog", ROOT]

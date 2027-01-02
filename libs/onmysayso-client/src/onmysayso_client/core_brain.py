@@ -260,6 +260,7 @@ class _CoreClient:
         self.announce_ha_only = False  # the core announces timers only through Home Assistant (no websocket notify)
         self.voice_newcomers_can_manage = False  # household setting: voice-introduced people may introduce/change/forget others
         self.router_features: tuple[str, ...] = ()
+        self.web_voice: str | None = None  # on smoke checks: on, text_only, off or down; None when the core does not say
         self.on_connected: Callable[[], None] | None = None
         self.last_verbatim = False  # the last completed turn's reply must be spoken whole (``reply.done.verbatim``)
         self._done_verbatim = False
@@ -381,6 +382,7 @@ class _CoreClient:
                 f for f in features
                 if f in ("router_hosted", "router_local", "router_timers", "router_off", "router_none")
             )
+            self.web_voice = next((f.removeprefix("web_voice_") for f in features if str(f).startswith("web_voice_")), None)
             self.english_replies = data.get("english_replies") is not False
             raw_names, raw_terms = data.get("stt_names"), data.get("stt_terms")
             self.stt_names = tuple(x for x in raw_names if isinstance(x, str)) if isinstance(raw_names, list) else ()
@@ -1087,6 +1089,7 @@ class CoreBrain:
         self.announce_ha_only = False  # by what the core said when a connection was last made
         self.voice_newcomers_can_manage = False  # by what the core said when a connection was last made
         self.router_features: tuple[str, ...] = ()
+        self.web_voice: str | None = None  # on smoke checks: on, text_only, off or down; None when the core does not say
         self.last_protocol_error: str | None = None
         self._notify_sink: NotifySink | None = None
         self._household_notify_sink: HouseholdNotifySink | None = None
@@ -1257,6 +1260,7 @@ class CoreBrain:
                 self.announce_ha_only = client.announce_ha_only
                 self.voice_newcomers_can_manage = client.voice_newcomers_can_manage
                 self.router_features = client.router_features
+                self.web_voice = client.web_voice
                 self.core_version = client.core_version
                 self.english_replies = client.english_replies
                 self.stt_names = client.stt_names

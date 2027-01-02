@@ -7,10 +7,12 @@ from __future__ import annotations
 import base64
 import hashlib
 import json
+import re
 import time
 import urllib.parse
 import xml.etree.ElementTree as ET
 from collections.abc import Iterator
+from dataclasses import replace
 from pathlib import Path
 
 from onmysayso_books.booklore import parse_book_query
@@ -30,6 +32,9 @@ BOOK_TIMEOUT = 30.0
 _ATOM = "{http://www.w3.org/2005/Atom}"
 _ACQUIRE = "http://opds-spec.org/acquisition"
 _EPUB = "application/epub+zip"
+# What can be read, best first, and the file it is kept as. MOBI and AZW3 are read here, or converted (``convert``).
+_FORMATS = {_EPUB: ".epub", "application/x-mobipocket-ebook": ".mobi", "application/vnd.amazon.ebook": ".azw3"}
+LISTING_KEPT_S = 600.0
 
 
 class OpdsSource(OwnPlaces):
@@ -42,7 +47,8 @@ class OpdsSource(OwnPlaces):
         self._headers = {"Authorization": "Basic " + base64.b64encode(f"{user}:{password}".encode()).decode()} if user else {}
         self.cache, self.known = cache, known
         self._transport = transport
-        self._seen: dict[str, tuple[str, str, str]] = {}  # book id -> (file link, title, author)
+        self._seen: dict[str, tuple[str, ...]] = {}  # book id -> (file link, title, author, file kind)
+        self._listing: tuple[float, dict[str, tuple[str, ...]]] | None = None  # the walked catalog, without search
 
     def owns(self, book_id: str) -> bool:
         return book_id.startswith("opds-")
@@ -80,17 +86,20 @@ class OpdsSource(OwnPlaces):
         except (UnicodeDecodeError, ET.ParseError) as exc:
             raise PlaceResponseError("the OPDS catalog's answer is not a feed") from exc
 
-    def _books_in(self, feed: ET.Element, base: str) -> Iterator[tuple[str, str, str, str]]:
+    def _books_in(self, feed: ET.Element, base: str) -> Iterator[tuple[str, tuple[str, ...]]]:
         for entry in feed.findall(f"{_ATOM}entry"):
             title = " ".join((entry.findtext(f"{_ATOM}title") or "").split())[:300]
-            for link in entry.findall(f"{_ATOM}link"):
-                if link.get("rel", "").startswith(_ACQUIRE) and link.get("type", "").split(";")[0] == _EPUB:
-                    url = self._ours(base, link.get("href", ""))
-                    if url and title:
-                        identity = entry.findtext(f"{_ATOM}id") or url
-                        authors = ", ".join(" ".join((a.findtext(f"{_ATOM}name") or "").split()) for a in entry.findall(f"{_ATOM}author"))
-                        yield "opds-" + hashlib.sha256(identity.encode()).hexdigest()[:12], url, title, authors[:300]
-                    break
+            links = [link for link in entry.findall(f"{_ATOM}link") if link.get("rel", "").startswith(_ACQUIRE)]
+            if not title or not links:
+                continue
+            kinds = {link.get("type", "").split(";")[0]: self._ours(base, link.get("href", "")) for link in links}
+            # "" and "": the book is there, in no form that can be read, which is said when it is asked for
+            url, kind = next(((u, suffix) for k, suffix in _FORMATS.items() if (u := kinds.get(k))), ("", ""))
+            if not url and set(kinds) & set(_FORMATS):
+                continue  # its file is said to be on another server: not a book of this catalog
+            identity = entry.findtext(f"{_ATOM}id") or url or title
+            authors = ", ".join(" ".join((a.findtext(f"{_ATOM}name") or "").split()) for a in entry.findall(f"{_ATOM}author"))
+            yield "opds-" + hashlib.sha256(identity.encode()).hexdigest()[:12], (url, title, authors[:300], kind)
 
     def _search_template(self, root: ET.Element) -> str | None:
         for link in root.findall(f"{_ATOM}link"):
@@ -124,30 +133,44 @@ class OpdsSource(OwnPlaces):
 
     # -- the source ----------------------------------------------------
 
+    def _collect(self, start: str, *, into_sections: bool) -> dict[str, tuple[str, ...]]:
+        found: dict[str, tuple[str, ...]] = {}
+        for feed, base in self._pages(start, into_sections=into_sections):
+            found.update(self._books_in(feed, base))
+            if len(found) >= MAX_ENTRIES:
+                break
+        return found
+
+    def _whole_catalog(self, root: ET.Element) -> dict[str, tuple[str, ...]]:
+        """For a catalog without search. The section that holds every book is walked alone when there is one; the walk is
+        kept for some minutes."""
+        if self._listing is not None and time.monotonic() - self._listing[0] < LISTING_KEPT_S:
+            return self._listing[1]
+        every = next((url for entry in root.findall(f"{_ATOM}entry") for link in entry.findall(f"{_ATOM}link")
+                      if (url := self._ours(self.url, link.get("href", "")))
+                      and urllib.parse.urlsplit(url).path.rstrip("/").endswith("/catalog")), None)
+        found = self._collect(every or self.url, into_sections=every is None)
+        self._listing = time.monotonic(), found
+        return found
+
     def candidates(self, query: str) -> list[ShelfBook]:
-        template = self._search_template(self._feed(self.url))
-        found: dict[str, tuple[str, str, str]] = {}
-        if template is not None:
+        root = self._feed(self.url)
+        template = self._search_template(root)
+        found: dict[str, tuple[str, ...]] = {}
+        if template is None:
+            found = self._whole_catalog(root)
+        else:
             title, author = parse_book_query(query)
+            template = re.sub(r"\{[^{}]*\?\}", "", template)  # the parameters that may be left out
             for terms in dict.fromkeys((title or author, query)):
                 url = self._ours(self.url, template.replace("{searchTerms}", urllib.parse.quote(terms, safe="")))
-                if url is None:
-                    break
-                for feed, base in self._pages(url, into_sections=False):
-                    for book_id, link, name, by in self._books_in(feed, base):
-                        found[book_id] = link, name, by
-                    if len(found) >= MAX_ENTRIES:
-                        break
-                if found:
-                    break
-        else:  # no search: the whole catalog is walked, as far as the bounds allow
-            for feed, base in self._pages(self.url, into_sections=True):
-                for book_id, link, name, by in self._books_in(feed, base):
-                    found[book_id] = link, name, by
-                if len(found) >= MAX_ENTRIES:
+                if url is not None and (found := self._collect(url, into_sections=False)):
                     break
         self._seen.update(found)
-        return [self._described(book_id, name, by) for book_id, (_, name, by) in found.items()]
+        return [self._listed(book_id, entry) for book_id, entry in found.items()]
+
+    def _listed(self, book_id: str, entry: tuple[str, ...]) -> ShelfBook:
+        return replace(self._described(book_id, entry[1], entry[2]), readable=bool(entry[3]))
 
     def _remembered(self) -> dict[str, list[str]]:
         try:
@@ -168,23 +191,26 @@ class OpdsSource(OwnPlaces):
         """The books of the catalog that have been opened or have a known place: OPDS itself cannot say what is being read."""
         self._feed(self.url)  # a catalog that does not answer is said to be away
         out = []
-        for book_id, (link, title, author) in self._remembered().items():
+        for book_id, (link, title, author, kind) in self._remembered().items():
             if self._ours(self.url, link):
-                self._seen.setdefault(book_id, (link, title, author))
+                self._seen.setdefault(book_id, (link, title, author, kind))
                 out.append(self._described(book_id, title, author))
         return out
 
     def fetch(self, book_id: str) -> Path:
         entry = self._seen.get(book_id) or tuple(self._remembered().get(book_id) or ())
+        if entry and not entry[3]:
+            raise UnreadableBook(f"{entry[1]} has no EPUB or MOBI copy in the catalog, so I can't read it aloud")
         url = self._ours(self.url, entry[0]) if entry else None
         if url is None:
             raise UnreadableBook("that book is no longer in the catalog")
-        path = self.cache / f"{book_id}.epub"
+        suffix = entry[3] if entry[3] in _FORMATS.values() else ".epub"
+        path = self.cache / f"{book_id}{suffix}"
         # A copy from the last hour is used again: a changed file on the server is picked up after that.
         if not (path.is_file() and time.time() - path.stat().st_mtime < 3600):
             data = self._get(url, MAX_BOOK_BYTES, BOOK_TIMEOUT)
-            if not data.startswith(b"PK\x03\x04"):
-                raise PlaceError("the OPDS catalog did not send an EPUB file")
+            if not (data.startswith(b"PK\x03\x04") if suffix == ".epub" else data[60:68] in (b"BOOKMOBI", b"TEXtREAd")):
+                raise PlaceError(f"the OPDS catalog did not send an {suffix[1:].upper()} file")
             write_private_bytes(path, data)
         keep_last(self.cache, path, MAX_CACHED_BOOKS)
         return path

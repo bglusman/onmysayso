@@ -2,11 +2,17 @@
 
 from __future__ import annotations
 
+import ipaddress
+import re
 from collections.abc import Iterable, Mapping
 from typing import Any
 
 from onmysayso_infra.manifest import Manifest
-from onmysayso_infra.site import Site
+from onmysayso_infra.site import Site, SiteError
+
+# The speech servers a site can place, the installed one first: the core's `auto` takes the first that is there.
+SPEECH = {"stt_server": ("wyoming-faster-whisper", "wyoming-stt"), "tts_server": ("wyoming-piper", "wyoming-tts")}
+_SERVER = re.compile(r"(\[[0-9a-fA-F:.]+\]|[A-Za-z0-9._-]+):([0-9]{1,5})")
 
 
 def order(manifests: Mapping[str, Manifest], ids: Iterable[str]) -> list[str]:
@@ -32,7 +38,46 @@ def effective_config(site: Site, manifests: Mapping[str, Manifest], cid: str) ->
                                           for i, x in manifests.items()})
     cfg: dict[str, Any] = {k.key: k.default for k in manifests[cid].config if k.default is not None}
     cfg.update(site_cfg)
+    if cid == "core":
+        _speech(site, manifests, cfg)
     return cfg
+
+
+def _speech_server(site: Site, manifests: Mapping[str, Manifest], cid: str) -> str:
+    """Where the core reaches the speech server `cid`, as host:port, or "none" when it cannot (it listens on its own machine
+    only, and that is not the core's)."""
+    place, core = site.components[cid], site.components["core"]
+    server = effective_config(site, manifests, cid)
+    address = site.hosts[place.host].address
+    if bind := server.get("bind"):
+        ip = ipaddress.ip_address(str(bind))
+        same = place.host == core.host
+        if ip.is_loopback:
+            if not same:
+                return "none"
+            address = str(bind)
+        elif not ip.is_unspecified:
+            address = str(bind)
+        elif same:
+            address = "127.0.0.1"
+    if ":" in address:
+        address = f"[{address}]"
+    return f"{address}:{server['port']}"
+
+
+def _speech(site: Site, manifests: Mapping[str, Manifest], cfg: dict[str, Any]) -> None:
+    """Replace the core's `auto` speech settings with what the site places; check the ones written by hand."""
+    if "core" not in site.components:
+        return
+    for key, ids in SPEECH.items():
+        if key not in cfg:
+            continue
+        value = str(cfg[key])
+        if value == "auto":
+            cid = next((i for i in ids if i in site.components and i in manifests), "")
+            cfg[key] = _speech_server(site, manifests, cid) if cid else "none"
+        elif value != "none" and not ((m := _SERVER.fullmatch(value)) and 0 < int(m[2]) <= 65535):
+            raise SiteError(f"core.{key}: must be auto, none or HOST:PORT")
 
 
 def variables(site: Site, manifests: Mapping[str, Manifest], cid: str) -> dict[str, Any]:

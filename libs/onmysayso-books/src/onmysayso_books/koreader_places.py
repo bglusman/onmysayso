@@ -13,7 +13,7 @@ from typing import Any
 from onmysayso_books.booklore import DEFAULT_SAVE_INTERVAL_S
 from onmysayso_books.epub import Book
 from onmysayso_books.place import KoreaderSync, PlaceNotFoundError, TextPlace, partial_md5, position_to_xpointer
-from onmysayso_books.sources import Bookmark, Place, place_of
+from onmysayso_books.sources import Bookmark, Place, place_at, place_of
 from onmysayso_books.speak import write_private_bytes
 
 MAX_KNOWN = 500
@@ -53,16 +53,21 @@ class KoreaderPlaces:
 
     def look(self, book_id: str, path: Path) -> dict[str, Any] | None:
         """``{pct, at, finished}`` of this file's place, None when the login has none."""
-        if path.suffix.lower() != ".epub" or (remote := self._remote(path)) is None:
+        if (remote := self._remote(path)) is None:
             return None
         found = {"pct": remote.percentage * 100.0, "at": remote.timestamp, "finished": remote.percentage >= 0.999}
         self._keep("books", book_id, found)
         return found
 
-    def over(self, book_id: str, path: Path, book: Book, own: Bookmark, *, restart: bool) -> Bookmark:
-        """``own`` (the source's place) with the KOReader place before it."""
-        if path.suffix.lower() != ".epub":
-            return own
+    def over(self, book_id: str, original: Path, path: Path, book: Book, own: Bookmark, *, restart: bool) -> Bookmark:
+        """``own`` (the source's place) with the KOReader place before it. ``original`` is the file the device has, ``path``
+        the one read here: when they are not one EPUB, the KOReader place is only read, by percentage, never written
+        (a position KOReader can go to cannot be said for it)."""
+        if original != path or path.suffix.lower() != ".epub":
+            remote = self._remote(original)
+            if remote is None or restart:
+                return own
+            return Bookmark(place_at(book, remote.percentage * 100.0), own.save_at, restart=False)
         digest = partial_md5(path)
         remote = self._remote(path)
         again = restart or bool(self._data()["again"].get(digest))

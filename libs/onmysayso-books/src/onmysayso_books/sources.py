@@ -22,10 +22,12 @@ from pathlib import Path
 from typing import Any
 
 from onmysayso_books.booklore import BookloreClient, ReadingSession, match_books, resolve_book_place
+from onmysayso_books.convert import ConversionError, Converter
 from onmysayso_books.epub import Book, Sentence
-from onmysayso_books.mobi import read_book
+from onmysayso_books.mobi import MobiDrmError, MobiError, read_book
 from onmysayso_books.place import PlaceAuthError, PlaceError, TextPlace
 from onmysayso_books.shelf import EbookShelf, inside
+from onmysayso_books.where import INEXACT_REWIND_SENTENCES
 
 log = logging.getLogger(__name__)
 
@@ -88,6 +90,13 @@ def place_of(book: Book, chapter_index: int, paragraph: int, char: int) -> Place
     return max(0, len(chapters) - 1), 0
 
 
+def place_at(book: Book, percent: float) -> Place:
+    """The sentence a few before the one at this percentage: a percentage says only about where."""
+    places = [(c, s) for c, chapter in enumerate(book.active_chapters) for s in range(len(chapter.sentences))]
+    at = next((i for i, (c, s) in enumerate(places) if book.active_chapters[c].sentences[s].pct_end >= percent), len(places) - 1)
+    return places[max(0, at - INEXACT_REWIND_SENTENCES)]
+
+
 class Bookmark:
     """The place in one opened book. ``write`` saves; behind ``floor`` nothing is written."""
 
@@ -96,6 +105,10 @@ class Bookmark:
         self._floor: Place | None = None if restart else start
         self._write = write  # (place, final, finished, restarting) -> saved, None when it was not time to write yet
         self.saved: bool | None = None
+
+    def save_at(self, place: Place, final: bool, finished: bool, restarting: bool) -> bool | None:
+        """``write``, for a second bookmark that starts elsewhere."""
+        return self._write(place, final, finished, restarting)
 
     def save(self, place: Place, *, final: bool = False, finished: bool = False) -> None:
         if self._floor is not None and place < self._floor:
@@ -128,6 +141,10 @@ class BookSource:
     def candidates(self, query: str) -> list[ShelfBook]:
         """The books ``query`` is matched against; a source that can search returns fewer than all of them."""
         return self.books()
+
+    def percent(self, book_id: str) -> float | None:
+        """How far this source itself says the book was read, 0..100, for a copy its own places do not fit."""
+        return None
 
     def remember(self, book_id: str) -> None:
         """A book was opened or has a known place: a source that cannot list what is being read keeps note of it."""
@@ -173,6 +190,11 @@ class BookloreSource(BookSource):
         path = self.client.fetch(number, self.cache / f"{number}.{fmt}")
         keep_last(self.cache, path, MAX_CACHED_BOOKS)
         return path
+
+    def percent(self, book_id: str) -> float | None:
+        progress = self.client.get_progress(book_id.removeprefix("bl-"))
+        read = [p for p in (progress.epub_percentage, progress.koreader_percentage) if p is not None]
+        return max(read, default=None)
 
     def place(self, book_id: str, path: Path, book: Book, *, restart: bool = False) -> Bookmark:
         number = book_id.removeprefix("bl-")
@@ -325,9 +347,12 @@ class Library:
     ``koreader`` (``koreader_places.KoreaderPlaces``) is the place that goes before every source's own. ``failed`` names
     what did not answer the last time it was asked."""
 
-    def __init__(self, sources: Sequence[BookSource], *, koreader: Any = None) -> None:
+    def __init__(self, sources: Sequence[BookSource], *, koreader: Any = None, converter: Converter | None = None,
+                 places: EbookShelf | None = None) -> None:
+        """``converter`` and ``places``: for a book that is read from a converted copy, whose place SaySo keeps."""
         self.sources = tuple(sources)
         self.koreader = koreader
+        self.converter, self.places = converter, places
         self.failed: tuple[str, ...] = ()
 
     def _gather(self, ask: Callable[[BookSource], list[ShelfBook]]) -> list[ShelfBook]:
@@ -393,16 +418,32 @@ class Library:
 
     def open(self, book_id: str, *, restart: bool = False) -> tuple[Path, Book, Bookmark]:
         source = self.source_of(book_id)
-        path = source.fetch(book_id)
-        book = read_book(path)
+        path = original = source.fetch(book_id)
+        try:
+            book = read_book(path)
+        except MobiDrmError:
+            raise UnreadableBook("That book is copy-protected (DRM), so I can't read it aloud.") from None
+        except MobiError:
+            if self.converter is None or self.places is None:
+                raise
+            try:
+                path = self.converter.epub_of(original)
+            except ConversionError as exc:
+                raise UnreadableBook(str(exc)) from None
+            book = read_book(path)
         # A chapter with no sentence cannot be a place.
         book = replace(book, chapters=tuple(c for c in book.chapters if c.sentences))
         if not book.active_chapters:
             raise UnreadableBook("that book has no readable text")
-        mark = source.place(book_id, path, book, restart=restart)
+        if path == original:
+            mark = source.place(book_id, path, book, restart=restart)
+        else:  # the source's positions belong to the other file
+            mark = OwnPlaces(self.places).place(book_id, path, book, restart=restart)  # type: ignore[arg-type]
+            if not restart and mark.start == (0, 0) and (percent := source.percent(book_id)):
+                mark = Bookmark(place_at(book, percent), mark.save_at, restart=False)
         source.remember(book_id)
         if self.koreader is not None:
-            mark = self.koreader.over(book_id, path, book, mark, restart=restart)
+            mark = self.koreader.over(book_id, original, path, book, mark, restart=restart)
         return path, book, mark
 
 

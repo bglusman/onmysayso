@@ -32,7 +32,7 @@ from urllib.parse import urlsplit
 from pathlib import Path
 from typing import Any
 
-from onmysayso_memory.memory import Event, LogMemory, MemoryPolicy, Viewer
+from onmysayso_memory.memory import Event, LogMemory, MemoryPolicy, Viewer, most_restrictive
 from onmysayso_memory.people import PersonId, Roster, load_people_config
 from onmysayso_memory.seed import SeedConfig, SeedReport, apply_seed_to_registry, device_room_map, load_seed_file
 from onmysayso_memory.zones import TurnContext, ZoneRegistry, load_zones_config
@@ -54,7 +54,7 @@ from onmysayso_tools.ha import Device as HomeDevice
 from onmysayso_books.wiring import open_shelves
 from onmysayso_tools.audiobookshelf import AbsClient
 from onmysayso_tools.books_skill import BOOKS_DECISION, LEFT_ELSEWHERE, ShelfHost, left_to_other_playback
-from onmysayso_tools.builtin_routes import load_builtin_routes
+from onmysayso_tools.builtin_routes import equipped_routes, load_builtin_routes, place_skill_extra
 from onmysayso_tools.form import OPEN_FORM_TTL_S, FormKey, FormStore, HandOnCounter
 from onmysayso_tools.home import HOME_TOOL, NO_HOME_PROMPT, NO_HOME_REPLY, HomeTool, asks_home_control
 from onmysayso_tools.media import CallerTarget, HEARD_AFTER_S, MEDIA_TOOL, MediaTool, say_stopped
@@ -115,6 +115,7 @@ from onmysayso_voice.transport.reply_budget import is_continue, last_question, p
 from onmysayso_voice.transport.wake_gate import is_closer, plain_words
 from household.skill_spec import SkillRegistry
 from household.skills import capability_prompt, skill_listing
+from household.web_voice import WyomingSpeech
 from household.socratic import (
     ASK_FIRST_NOTE, CHILD_PROMPT, PROMPT, SocraticSession, ask_first_prompt, directive)
 from household.reviews import review_sink
@@ -557,7 +558,7 @@ class _ConnState:
     asked_to_forget: tuple[_HistoryKey, Asked] | None = None  # by the last turn, and answered by the next one or not at all
     asked_to_change: tuple[_HistoryKey, AskedChange] | None = None  # the same, for a tool of an MCP server
     pending_offer: ConfirmOffer | None = None
-    asked_if_for_me: tuple[_HistoryKey, str, float] | None = None  # (key, original_sentence, expires_at) after "Was that for me?"
+    asked_if_for_me: tuple[_HistoryKey, str, float, str] | None = None  # (key, original_sentence, expires_at, its mode) after "Was that for me?"
     identities: dict[str, int] = field(default_factory=dict)
     active_program_keys: set[str] = field(default_factory=set)
     game_accounts: set[str] = field(default_factory=set)
@@ -1332,6 +1333,12 @@ class HouseholdAgent(Agent):
                 socratic, command, starting=socratic_starting, in_play=game is not None and game.active(),
                 dispatcher=decision.dispatcher)
             self.assistant.thinking_first = bool(ask_first_line)
+            routed_out: list[str] = []
+
+            def note_routed(name: str, args: dict[str, Any], out: str) -> None:
+                routed_out.append(out)
+                note_devices(name, args, out)
+
             if not busy and not route_blocked and not switch_out and not (review_notice and asked_review):
                 routed = run_routed_skill(
                     command,
@@ -1345,7 +1352,7 @@ class HouseholdAgent(Agent):
                     on_tool=on_tool,
                     turn_log=turn_log,
                     remaining_s=t0 + deadline_s - time.perf_counter(),
-                    on_result=note_devices,
+                    on_result=note_routed,
                     prefetched=pending_route,
                     form_store=getattr(self.assistant, "form_store", None),
                     form_handons=getattr(self.assistant, "form_handons", None),
@@ -1361,6 +1368,13 @@ class HouseholdAgent(Agent):
                 if cancel.is_set() or not still_valid():
                     raise TurnCancelled("turn cancelled")
                 if routed is not None:
+                    if getattr(self.assistant, "pending_offer", None) is not None:
+                        turn_log.must_hear = True
+                    # As after the model's own call: a speaker asked for few words says nothing about what is heard.
+                    elif (getattr(self.assistant, "reply_max_words", None) is not None and routed_out
+                          and isinstance(routed_out[-1], Heard)):
+                        turn_log.heard_instead = routed
+                        return
                     yield routed
                     return
                 if (
@@ -2275,6 +2289,7 @@ class HouseholdBrain:
     def _init_skill_router(self, cfg: HouseholdConfig, *, decision_client: Any = None, local_decision_client: Any = None) -> None:
         dec = cfg.decisions
         active_routes = tuple(r for r in dec.routes if r != "books" or cfg.books is not None)
+        active_routes = equipped_routes(active_routes, (cfg, *cfg.places.values()))
         if "books" in dec.routes and cfg.books is None:
             log.info("books: off (no books server configured)")
             if "books" in self._skills:
@@ -2373,13 +2388,16 @@ class HouseholdBrain:
     def smoke_router_feature(self) -> str | None:
         return self._router_smoke_tag or None
 
-    def stt_hints_for(self, device_id: str, *, room: str | None = None, stt_host: str | None = None) -> tuple[list[str], list[str]]:
+    def stt_hints_for(self, device_id: str, *, room: str | None = None, stt_host: str | None = None,
+                      heard_by_core: bool = False) -> tuple[list[str], list[str]]:
         """Recognition-bias ``(names, terms)`` gated by ``stt_hints`` policy.
 
         ``private_room`` comes strictly from the core's device records (never a client claim).
         When the device record configures ``stt_host``, the core uses that address instead of the client-reported one
         (so a satellite known to use a hosted recogniser cannot obtain hints by reporting a local host).
         Otherwise ``stt_host`` comes from the household's own authenticated satellite, which also sends the audio.
+        ``heard_by_core``: the core sends the audio itself, so ``stt_host`` is where the hints really go and the device
+        record's address (of a satellite's own recogniser) says nothing about it.
         When ``stt_host`` is absent, ``on_house_network`` is False so the built-in rule sends nothing.
         Returned lists are bounded by ``cfg.stt_hints`` (names take priority over terms).
         Hints are never read aloud, never logged, and never affect identity or authority.
@@ -2404,7 +2422,7 @@ class HouseholdBrain:
                 guest_device = all(spec.ceiling == "guest" for spec in rec.attested_accounts.values())
                 account_is_unknown = False
         person_words = self._people[person].words if private_room and person and person in self._people else ()
-        effective_host = rec.stt_host if (rec is not None and rec.stt_host is not None) else stt_host
+        effective_host = rec.stt_host if (rec is not None and rec.stt_host is not None and not heard_by_core) else stt_host
         host = effective_host.strip() if isinstance(effective_host, str) else ""
         local = bool(host) and host_on_house_network(host)
         outcome = unwrap_decision(self._policy.decide(
@@ -2594,11 +2612,17 @@ class HouseholdBrain:
         """Plain-word summary of clashing skill groups; empty string when nothing clashes."""
         return overlap_report(self._skills, order=self._cfg.decisions.skill_order)
 
+    def web_voice_report(self) -> tuple[str, str, list[str]]:
+        """``WyomingSpeech.report`` for ``--check``, which has no event loop of its own."""
+        speech = WyomingSpeech(self._cfg.stt, self._cfg.tts)
+        return asyncio.run(speech.report())
+
     def check(self) -> list[str]:
         """``endpoint.py --check``: what the configuration names but the services do not have or reject (read-only calls)."""
         problems = [] if self._mcp is None else self._mcp.check()
         if self.time_zone is None:
             problems.append("timezone: this computer's zone has no name here, only today's offset; set timezone, such as America/New_York")
+        problems.extend(self.web_voice_report()[2])
         if p := self._local_llm.probe():
             problems.append(f"llm: {p}")
         if self._hosted_llm is not None and (p := self._hosted_llm.probe()):
@@ -3213,6 +3237,10 @@ class HouseholdBrain:
         if (refusal := self.refuse_connect(device)) is not None:
             yield refusal
             return
+        # A "yes" to "Was that for me?" brings back the sentence before it, so also how private that was to be. Before anything
+        # is decided from the mode: a "yes" that turns out to answer something else is only treated more carefully.
+        if (asked := state.asked_if_for_me) is not None and time.monotonic() < asked[2] and read_answer(text) == "yes":
+            mode = most_restrictive(mode, asked[3])
         if rec is not None and rec.gateway:
             assert state.gateway is not None
             if not state.gateway.has_turn(turn_id):
@@ -3583,7 +3611,7 @@ class HouseholdBrain:
             announce_host=announce_host,
             skill_extra={"announce": {"room_aliases": place_aliases, "known_rooms": known_rooms, "known_people": known_people,
                                       "another_voice": voice is not None and voice.how == "none" and voice.why in ("not_alike", "between_two")},
-                         "weather": place.weather.as_dict()},
+                         "weather": place.weather.as_dict(), **place_skill_extra(place)},
             said=text,
             about_books=is_about_books(history.last_texts(2)),
             books_offered=history.just_offered_books(),
@@ -4067,7 +4095,7 @@ class HouseholdBrain:
             state.pending_offer = ConfirmOffer(reason, tool, call, question, confirm_key, time.monotonic() + ANSWER_S, decision,
                                                asked_between_two=voice is not None and voice.why == "between_two")
         if turn_log.route.get("via") == "unsure_wake" and reply_text == UNSURE_WAKE_QUESTION and history_key is not None:
-            state.asked_if_for_me = (history_key, text, time.monotonic() + OPEN_FORM_TTL_S)
+            state.asked_if_for_me = (history_key, text, time.monotonic() + OPEN_FORM_TTL_S, decision.mode)
         completed = HistoryTurn(
             user_text=text,
             reply_text=kept(reply_text),
@@ -4166,5 +4194,6 @@ def build_household_config(
         time_scale=hh_cfg.time_scale,
         delay_s=0.0,
         brain=HouseholdBrain(hh_cfg, **brain_kwargs),
+        speech=WyomingSpeech(hh_cfg.stt, hh_cfg.tts),
         version=version if version is not None else read_version(),
     )

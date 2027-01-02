@@ -327,8 +327,22 @@ def say_stopped(out: str) -> str:
     return f"Sorry, {out.said if isinstance(out, Failed) else 'I may not stop that for you'}."
 
 
+def _unheard(out: Untried) -> Untried:
+    out.nothing_by_name = True
+    return out
+
+
 class BookOffer(str):
-    """A result that lists audiobooks to choose from: only right after one does "pick one" mean a book."""
+    """A result that lists audiobooks to choose from: only right after one does "pick one" mean a book.
+
+    ``said``: what may be said aloud where the text is instructions to the chat model."""
+
+    said = ""
+
+    def __new__(cls, text: str, said: str = "") -> BookOffer:
+        out = super().__new__(cls, text)
+        out.said = said
+        return out
 
 
 def changes(args: Mapping[str, Any]) -> bool:
@@ -978,6 +992,11 @@ class MediaTool:
 
     def schema(self) -> dict[str, Any]:
         return media_schema(self.config, ebooks=self.ebooks is not None)
+
+    def skill_context(self) -> dict[str, Any]:
+        """What the skill that reads requests for this tool needs to know of it."""
+        return {"media_rooms": (*self.config.speakers, *self.config.aliases), "media_audiobooks": bool(self.config.audiobooks),
+                "media_fills_artist": self.config.music_backend == "music_assistant"}  # the chat model passes ``known_for``
 
     def check_books(self) -> list[str]:
         """What stands in the way of a book, for ``endpoint.py --check`` (read-only calls)."""
@@ -1632,8 +1651,8 @@ class MediaTool:
                 return Untried(f"Spotify has no {style} playlist. Nothing was changed. Say so; do not play another thing unasked.",
                                f"I didn't find a {style} playlist", name=query, named=f"I didn't find a {style} playlist")
             if found is None and not (hits or ebook_hits):
-                return Untried(f"Spotify has nothing called {query}.", "Spotify has nothing by that name",
-                               among="Spotify has nothing for {n} of those", name=query, named=f"Spotify has nothing called {query}")
+                return _unheard(Untried(f"Spotify has nothing called {query}.", "Spotify has nothing by that name",
+                               among="Spotify has nothing for {n} of those", name=query, named=f"Spotify has nothing called {query}"))
         name = _ma_name(style or query) if not problem and self.config.music_backend == "music_assistant" else None
         raw_hint = args["known_for"].strip() if isinstance(args.get("known_for"), str) else ""
         known_for = (raw_hint if self.config.music_backend == "music_assistant" and mtype in (None, "track") and not origin
@@ -1679,10 +1698,10 @@ class MediaTool:
                                "I didn't find that one", name=query, named=f"I didn't find {query} from {origin}")
             if not problem and found is None and not (hits or ebook_hits):
                 ask = f" The first song it found is {nearest}: if that may be meant, ask whether it is." if nearest else ""
-                return Untried(f"Music Assistant has nothing like {query}. Nothing was changed.{ask} If it is no music at all (a film, a "
+                return _unheard(Untried(f"Music Assistant has nothing like {query}. Nothing was changed.{ask} If it is no music at all (a film, a "
                                "series), say that this cannot be played here.", "Music Assistant has nothing by that name",
                                among="Music Assistant has nothing for {n} of those", name=query,
-                               named=f"Music Assistant has nothing called {query}")
+                               named=f"Music Assistant has nothing called {query}"))
         # Part of a book's title, and no music of that very name: the book is offered, never another song started.
         if (searches and not (problem or hits or ebook_hits or origin or style) and books and not asked_music
                 and len(_title_key(query).split()) > 1 and (found is None or not found.exact)
@@ -2509,11 +2528,12 @@ class MediaTool:
         if not hits and (near := self.abs.search(query.rpartition(" by ")[0]) if " by " in query else []):
             return BookOffer("No book by that author, but there is this; ask if it is the one, then call again with kind=audiobook and "
                              "its item_id: " + json.dumps([{"item_id": h.item_id, "title": spoken_title(h.title), "author": h.author}
-                                                  for h in near[:3]]))
+                                                  for h in near[:3]]),
+                             f"I have no book by that author, but there is {_listed(near[:3])}. Shall I play it?")
         if not hits:
-            return Untried(f"No audiobook matching {query!r}. Use suggest_audiobooks to say which books there are.",
+            return _unheard(Untried(f"No audiobook matching {query!r}. Use suggest_audiobooks to say which books there are.",
                            "I didn't find that audiobook", among="I didn't find {n} of those audiobooks",
-                           name=query, named=f"I didn't find {query} among the audiobooks")
+                           name=query, named=f"I didn't find {query} among the audiobooks"))
         return self._start_one_of(hits, query, room, entity, elsewhere=elsewhere, room_ask=room_ask, caller=caller)
 
     def _start_one_of(self, hits: list[AbsBook], query: str, room: str, entity: str, *, elsewhere: bool = False,
@@ -2522,7 +2542,8 @@ class MediaTool:
         exact = [h for h in hits if _is_called(h, query)]
         if len(hits) > 1 and len(exact) != 1:
             return BookOffer("Several audiobooks match; ask which one, then call again with kind=audiobook and its item_id: "
-                             + json.dumps([{"item_id": h.item_id, "title": spoken_title(h.title), "author": h.author} for h in hits[:3]]))
+                             + json.dumps([{"item_id": h.item_id, "title": spoken_title(h.title), "author": h.author} for h in hits[:3]]),
+                             f"Several audiobooks match: {_listed(hits[:3])}. Which one?")
         chosen = exact[0] if exact else hits[0]
         return self._start_book(chosen.item_id, spoken_title(chosen.title), room, entity, elsewhere=elsewhere,
                                 room_ask=room_ask, caller=caller)
