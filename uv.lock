@@ -871,7 +871,8 @@ dev = [
 
 [package.metadata]
 requires-dist = [
-    { name = "cryptography", specifier = ">=42" },
+    { name = "cryptography", marker = "platform_machine != 'x86_64' or sys_platform != 'darwin'", specifier = ">=50" },
+    { name = "cryptography", marker = "platform_machine == 'x86_64' and sys_platform == 'darwin'", specifier = ">=48.0.1" },
     { name = "esphome-satellite", editable = "apps/esphome-satellite" },
     { name = "ifaddr", specifier = ">=0.1.7" },
     { name = "local-satellite", editable = "apps/local-satellite" },
@@ -2075,7 +2076,8 @@ dev = [
 requires-dist = [
     { name = "azure-identity", marker = "extra == 'azure'", specifier = ">=1.15" },
     { name = "azure-storage-blob", marker = "extra == 'azure'", specifier = ">=12.19" },
-    { name = "cryptography", marker = "extra == 'crypto'", specifier = ">=42" },
+    { name = "cryptography", marker = "platform_machine == 'x86_64' and sys_platform == 'darwin' and extra == 'crypto'", specifier = ">=48.0.1" },
+    { name = "cryptography", marker = "(platform_machine != 'x86_64' or sys_platform != 'darwin') and extra == 'crypto'", specifier = ">=50" },
 ]
 provides-extras = ["azure", "crypto"]
 

@@ -7,7 +7,11 @@ dependencies = []
 
 [project.optional-dependencies]
 azure = ["azure-storage-blob>=12.19", "azure-identity>=1.15"]
-crypto = ["cryptography>=42"]
+crypto = [
+    # 49 and later publish no Intel-Mac wheel (aioesphomeapi caps it there too), so only that platform stays below 50.
+    "cryptography>=50; sys_platform != 'darwin' or platform_machine != 'x86_64'",
+    "cryptography>=48.0.1; sys_platform == 'darwin' and platform_machine == 'x86_64'",
+]
 
 [dependency-groups]
 dev = ["pytest>=8"]
