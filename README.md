@@ -46,8 +46,14 @@ Verified by automated tests and live household use (as of 2026-12-28):
 - **Language & speech models (hosted or local)**:
   - **Core LLM (`llm` in `household.json`)**: Any OpenAI-compatible `/v1/chat/completions` endpoint. Local/private-network URLs (or endpoints with `"private_capable": true`) handle private turns and private memories. `deploy/llama-server` can install a small local CPU model (`Qwen3.5-0.8B`) for first tries.
   - **Weather without Home Assistant**: set `"weather": {"place": {"name": "...", "latitude": ..., "longitude": ...}}` in `household.json`; only coordinates rounded to one decimal (~10 km), days and units go to Open-Meteo (never who asked or the words, and never on private turns; ordinary turns of children, guests and unknown voices may still get the weather). Weather data by [Open-Meteo.com](https://open-meteo.com/), CC BY 4.0.
-  - **Optional hosted LLM (`hosted` in `household.json`)**: A second OpenAI-compatible endpoint (e.g., OpenCode Go) used only on non-private, non-guest, non-child turns.
+  - **Optional hosted LLM (`hosted` in `household.json`)**: A second OpenAI-compatible endpoint used only on non-private, non-guest, non-child turns.
   - **Speech servers (for voice)**: A Wyoming STT server (e.g., `apps/mlx-stt-server` on Apple silicon or `deploy/wyoming-faster-whisper`) and a Wyoming TTS server (e.g., `apps/ha-chatterbox-tts` or `deploy/wyoming-piper`).
+
+## Renting the models
+
+No big computer is needed for the models if you rent them: about 10 dollars a month plus tax for the decision model (OpenCode Go), plus the chat model by use (not tried by us), with hearing and speaking still on your own computer. Rented, more natural voices (ElevenLabs, OpenAI, Gemini) work in the [push-to-talk demo](apps/ptt-demo/README.md), not yet in room satellites or calls; that is planned. [\* Details and cautions](docs/HOSTED-MODELS.md)
+
+> **\* Caution:** the provider's terms may not allow this, and your account could be blocked. What is said leaves your house as text, also after "private" or "off the record".
 
 ## Before anything else
 
@@ -221,10 +227,19 @@ The repository uses Python 3.12 (`>=3.12,<3.13`) and `uv` pinned to `0.14.0` (`s
   - **Turn off raw audio recording**: Unset `ONMYSAYSO_RAW_AUDIO_DIR`, `ONMYSAYSO_RAW_AUDIO_ACCOUNT`, and `ONMYSAYSO_DEBUG_AUDIO`, and remove `[recording]` (or set `enabled = false`).
   - **Turn off core request logging**: Omit `"debug"` or set `"save_requests": false` in `household.json`.
   - **Keep speech off hosted models**: point `llm` at a model on your own network, leave `hosted` out, set `decisions.router` to `"local"` or `"off"`, and keep `questions_judge` `"local"`. Saying `"private"` or `"off the record"` does not change which `llm` answers.
+  - **Private words are English.** The core recognises "private" and "off the record" (and "keep this private", "privately") **in English only**, and has no setting for other words. Said in another language, the turn is an ordinary one: it is remembered and sent like any other. For a microphone where that matters, set `"default_mode": "private"` (or `"off_the_record"`) on its device in `household.json`.
 
 ## Reporting a problem safely
 
 A security problem does not belong in a public issue: see [`SECURITY.md`](SECURITY.md).
+
+`uv run onmysayso report` writes one report in a fixed format to `onmysayso-report.md` and shows it to you. **It sends nothing.** Read it, then paste the same text into a [problem report](https://github.com/bglusman/onmysayso/issues/new?template=problem-report.yml) (public) or an email to hello@onmysayso.org. Run it on the machine the core runs on to include the service log; elsewhere give a saved log with `--log-file`.
+
+- `--level minimal` (the default): versions, hardware, the shape of the configuration with rounded counts, health checks, and log lines as their fixed text in the source. Lines it does not recognize are left out.
+- `--level detailed`: exact counts, timings, HTTP statuses, numbers from log lines, how long ago.
+- `--level household-words`: also your names for people, rooms, devices and hosts. Only at this level, `--moment last --include-spoken-words` adds what was said in one saved "that was wrong" moment, and only an adult's moment that may leave the house. Some keys, numbers and addresses in it are masked by pattern; do not rely on that, read it.
+
+No level reads audio or takes a private or off-the-record turn's words. It cannot promise that your setup is not recognizable: the hardware and counts together may be rare, and your account or email address says who sent it.
 
 Never paste household names, home addresses, real Matrix user/room IDs, LAN IPs or `.local`/`.ts.net` hostnames, API keys/tokens, `household.json` / `site.toml` / `.env` files, `request-log` entries, or voice clips/transcripts.
 

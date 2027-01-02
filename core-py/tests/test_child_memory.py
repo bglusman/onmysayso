@@ -79,6 +79,76 @@ def test_an_assumed_voice_does_not_get_private_notes_read_back(tmp_path: Path, w
     assert seen and ("marmalade toast" in " ".join(seen)) is read
 
 
+@pytest.mark.parametrize("who, settings", [({"person": "Tess", "ceiling": "teen"}, {}), (KID[rig.ALICE], OWN),
+                                           ({"person": "Alice", "ceiling": "adult", "caps": "all"}, {})], ids=["teen", "child", "adult"])
+@pytest.mark.parametrize("how, alike, read", [("voice", None, True), ("session", True, True), ("session", None, False), ("name", None, False),
+                                              ("short_reply", None, False)])
+def test_an_assumed_voice_does_not_get_a_note_back_from_the_same_conversation(tmp_path: Path, who: dict[str, Any], settings: dict[str, Any],
+                                                                               how: str, alike: bool | None, read: bool) -> None:
+    """The turn before was in a known voice, and its reply repeated the note."""
+    seen: list[str] = []
+
+    def model(body: Any) -> rig.Step:
+        seen.append(json.dumps(body))
+        if body["messages"][-1]["role"] == "tool":
+            return [("text", "You told me: marmalade toast.")]
+        if "my diary word" in body["messages"][-1]["content"]:
+            return [("call", "memory_search", {"query": "marmalade", "scope": "person"})]
+        return [("text", "I see.")]
+
+    def seed(brain: Any) -> None:
+        brain._memory_policy.append(Event(session_id="old", said_by=who["person"], kind="remember", text="The diary word is marmalade toast.",
+                                          visibility="person"))
+        brain._memory_policy.flush()
+
+    async def go() -> None:
+        async with rig.voice_call(tmp_path, model, accounts={rig.ALICE: who}, before=seed, **settings) as (c, _, _):
+            assert "marmalade toast" in await c.say("What is my diary word?", voice=True, how="voice")
+            seen.clear()
+            await c.say("Say that again.", voice=True, how=how, alike=alike)
+
+    asyncio.run(go())
+    assert seen and ("marmalade toast" in " ".join(seen)) is read
+
+
+@pytest.mark.parametrize("who, settings", [({"person": "Tess", "ceiling": "teen"}, {}), (KID[rig.ALICE], OWN)], ids=["teen", "child"])
+@pytest.mark.parametrize("how, read", [("voice", True), ("name", False), ("short_reply", False)])
+def test_a_forget_in_an_assumed_voice_does_not_read_out_what_was_just_said(tmp_path: Path, who: dict[str, Any], settings: dict[str, Any], how: str,
+                                                                             read: bool) -> None:
+    """The copies kept for "that was wrong" hold it too."""
+    def model(body: Any) -> rig.Step:
+        last = body["messages"][-1]
+        return [("call", "forget", {"what": "marmalade"})] if last["role"] == "user" and "Forget" in last["content"] else [("text", "Okay.")]
+
+    async def go() -> str:
+        async with rig.voice_call(tmp_path, model, accounts={rig.ALICE: who}, **settings) as (c, _, _):
+            await c.say("My diary word is marmalade toast.", voice=True, how="voice")
+            return await c.say("Forget what I said about marmalade.", voice=True, how=how)
+
+    assert ("marmalade toast" in asyncio.run(go())) is read
+
+
+@pytest.mark.parametrize("noted", [True, False])
+def test_an_assumed_voice_is_told_why_nothing_private_is_forgotten(tmp_path: Path, noted: bool) -> None:
+    """The same words whether or not there is such a note."""
+    def model(body: Any) -> rig.Step:
+        return [("text", "Okay.")] if body["messages"][-1]["role"] == "tool" else [("call", "forget", {"what": "marmalade"})]
+
+    def seed(brain: Any) -> None:
+        if noted:
+            brain._memory_policy.append(Event(session_id="old", said_by="Tess", kind="remember", text="marmalade toast", visibility="person"))
+            brain._memory_policy.flush()
+
+    async def go() -> tuple[str, str]:
+        async with rig.voice_call(tmp_path, model, accounts={rig.ALICE: {"person": "Tess", "ceiling": "teen"}}, before=seed) as (c, _, _):
+            return (await c.say("Forget what I said about marmalade.", voice=True, how="name"),
+                    await c.say("Forget what I said about marmalade.", voice=True, how="voice"))
+
+    assumed, known = asyncio.run(go())
+    assert "I couldn't tell whose voice that was" in assumed and "toast" not in assumed
+    assert ("marmalade toast. Shall I forget it?" in known) is noted and "whose voice" not in known
+
+
 @pytest.mark.parametrize("scope", ["household", "session", "person", "everything"])
 def test_no_scope_shows_a_child_what_others_said(tmp_path: Path, scope: str) -> None:
     say(tmp_path, FACT)

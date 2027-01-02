@@ -130,11 +130,18 @@ function question(first, names, again, note) {
 
 const AGAIN = { confirm_expired: "That question was no longer open, so nothing was changed. Look at it again.", changed_meanwhile: "Something changed since you were asked, so nothing was done. Look at it again." };
 
+// What was pressed and has its question on the way or open. The same press again, before the question is there to cover the page, asks nothing:
+// else the same question stands there twice, and a yes to the one leaves the other.
+const asking = new Set();
+
 /** Do an operation that changes something. `ask: false`: small things that need no look first. Gives its result, or null.
  *
  * Whatever comes of it, the screen then shows what the server says and not what was pressed: after a no and after an error it is drawn again. */
 export async function change(name, args = {}, { ask = true, names = {}, done = "" } = {}) {
   const look = () => call(name, args, { look: true });
+  const same = ask ? JSON.stringify([name, args]) : "";
+  if (same && asking.has(same)) return null;
+  if (same) asking.add(same);
   let sent = !ask; // something is on its way that may be carried out
   try {
     let answer = await call(name, args, { look: ask });
@@ -142,6 +149,7 @@ export async function change(name, args = {}, { ask = true, names = {}, done = "
     while (answer.status === "ask") {
       const number = await question(answer.question, names, look, note);
       if (!number) {
+        asking.delete(same);
         const form = sentForm();
         if (form) form.dataset.took = "no"; // what was typed stays
         void reload(); // nobody waits for the drawing: the button that asked can be pressed again at once
@@ -157,6 +165,7 @@ export async function change(name, args = {}, { ask = true, names = {}, done = "
         answer = await look();
       }
     }
+    asking.delete(same); // it is answered: drawing the screen again is nothing to wait for
     const made = answer.result;
     if (made?.can_undo) {
       toast(name === "history.undo" ? `Undone: ${made.title.replace("Undo: ", "")}.` : `Done: ${made.title}.`, { action: name === "history.undo" ? null : button("Undo", () => change("history.undo", { id: made.id }, { ask: false }), { kind: "quiet" }) });
@@ -164,6 +173,7 @@ export async function change(name, args = {}, { ask = true, names = {}, done = "
     await reload();
     return made ?? {};
   } catch (error) {
+    asking.delete(same);
     try { return trouble(error, sent); } finally { void reload(); }
   }
 }

@@ -1,4 +1,4 @@
-"""Home Assistant conversation tool with exposed-name hints and 3-layer lock/cover gating.
+"""Home Assistant conversation tool with exposed-name hints and 3-layer gating of locks, covers, valves and the alarm.
 
 Pure module (no network I/O; ``onmysayso_tools.ha`` remains the single HA egress module). Extracted from the voice
 shim for ``core-py``; the shim keeps its own copy until it is retired.
@@ -63,19 +63,31 @@ _MISSES = ("no_intent_match", "no_valid_targets")  # Home Assistant found nothin
 
 UNANSWERED = "I didn't hear back about that"  # true of a question and of a command
 
-# Domains gated by Cap.LOCKS (cover includes garage doors).
-LOCK_DOMAINS: tuple[str, ...] = ("lock", "cover")
+# Domains gated by Cap.LOCKS (cover includes garage doors). The house alarm is gated as a whole, arming too: what Home Assistant
+# reports does not say whether it armed or disarmed.
+LOCK_DOMAINS: tuple[str, ...] = ("lock", "cover", "valve", "alarm_control_panel")
 # Fixed token backstop for allow_locks=False (conservative; deliberately allowed to over-refuse e.g. "open the window").
 LOCK_WORDS: frozenset[str] = frozenset({
     "lock", "unlock", "locked", "deadbolt", "door", "doors", "garage", "gate",
     "cover", "covers", "shutter", "shutters", "blind", "blinds", "curtain", "curtains",
-    "awning", "open", "close", "shut",
+    "awning", "open", "close", "shut", "valve", "valves",
 })
+_ALARM_WORDS = frozenset({"alarm", "alarms", "arm", "armed", "arming", "disarm", "disarmed", "disarming",
+                          "rearm", "rearmed", "rearming", "unarm", "unarmed"})
+# An alarm that plainly wakes somebody is not the house alarm. Only these forms; any other "alarm" is taken for the house's.
+_ALARM_CLOCK = re.compile(
+    r"\b(?:alarm clocks?|clock alarms?|(?:morning|wake[ -]?up) alarms?|\d{1,2}(?:[:.]\d\d)? ?(?:a\.?m\.?|p\.?m\.?|o'?clock) alarms?"
+    r"|(?:set|create|add|make) (?:me )?(?:an?|another) alarm (?:for|at|in)(?= (?:\d|(?:one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|half|quarter)\b)))",
+    re.I,
+)
+# Words of a name that are said about all sorts of things ("the house lights", "the main lights"). They mean that device only when
+# the request says no more than its name ("turn off home").
+_SAID_OF_ANYTHING: dict[str, frozenset[str]] = {"alarm_control_panel": frozenset({"home", "house"}), "valve": frozenset({"main"})}
 REFUSED_LOCKS = Failed("refused: locks and covers need a higher permission for this turn", "I may not control locks and covers on this turn")
 # Questions a guest or child may not put to the home agent (people, cameras, the alarm); allowed to over-refuse.
 PEOPLE_WORDS: frozenset[str] = frozenset({"alarm", "camera", "cameras", "who", "whos", "anyone", "anybody", "someone", "somebody",
                                           "away", "armed", "disarm", "arm"})
-RESTRICTED_AFFECTED = Unsure("failed: a restricted lock or cover entity was affected; do not retry this request",
+RESTRICTED_AFFECTED = Unsure("failed: a restricted lock, cover, valve or alarm entity was affected; do not retry this request",
                              "something I'm not allowed to change may have been affected")
 REFUSED_UNSCREENED = Failed("refused: the home's device list is not available yet, so this request cannot be checked",
                             "the list of devices isn't ready yet")
@@ -221,12 +233,13 @@ class HomeTool:
     """Run free-text Home Assistant requests through the built-in conversation agent with lock/cover gating.
 
     When ``allow_locks=False``, gating is enforced in three layers (no fuzzy matching):
-    1. Offer: ``schema(allow_locks=False)`` omits ``LOCK_DOMAINS`` (``lock``, ``cover``) from the exposed device list.
+    1. Offer: ``schema(allow_locks=False)`` omits ``LOCK_DOMAINS`` (``lock``, ``cover``, ``valve``,
+       ``alarm_control_panel``) from the exposed device list.
     2. Pre-screen (fail closed): ``run(allow_locks=False)`` refuses, without calling HA, any request containing a token
-       from ``LOCK_WORDS`` or matching an exposed lock/cover friendly name via exact token overlap against the full
+       from ``LOCK_WORDS`` or about the alarm (not an alarm clock), or matching a friendly name of those domains via exact token overlap against the full
        internal name list. This is a conservative backstop and is allowed to over-refuse (e.g. "open the window").
     3. Post-check (detection, not prevention): after a call with ``allow_locks=False``, if HA's reply reports any
-       ``lock.*`` or ``cover.*`` entity target in ``response.data.success``, logs one ``home_lock_bypass`` warning
+       entity target of ``LOCK_DOMAINS`` in ``response.data.success``, logs one ``home_lock_bypass`` warning
        (count only, never request text or entity IDs) and returns a ``failed:`` message telling the model not to retry.
        The action may already have happened; layer 2 and HA's own Assist exposure settings are the prevention.
     """
@@ -322,7 +335,7 @@ class HomeTool:
                 if left[i:i + len(said)] == said:
                     left[i:i + len(said)] = [""]  # a placeholder keeps the words around it apart
                     break
-        return any(domain in RESTRICTED_READ_DOMAINS - set(LOCK_DOMAINS) and (set(_tokens(name)) - _STOP) & set(left)
+        return any(domain in RESTRICTED_READ_DOMAINS - {"lock"} and (set(_tokens(name)) - _STOP) & set(left)
                    for name, domain in exposed + screen)
 
     def phrases(self) -> list[str]:
@@ -469,24 +482,27 @@ class HomeTool:
         return self._is_lock_or_cover_request(request)
 
     def _is_lock_or_cover_request(self, request: str) -> bool:
-        raw_tokens = set(_tokens(request))
-        if raw_tokens & LOCK_WORDS:
+        raw_tokens = set(_tokens(_ALARM_CLOCK.sub(" ", request)))
+        if raw_tokens & (LOCK_WORDS | _ALARM_WORDS):
             return True
         req_words = raw_tokens - _STOP
         if not req_words:
             return False
+        said = req_words - {"switch"}  # like "turn", a verb that _STOP does not have
         with self._lock:
             names = list(self.names) + [(n, d) for n, d in self.screen_names or () if d in LOCK_DOMAINS]
         for name, domain in names:
             if domain not in LOCK_DOMAINS:
                 continue
             name_words = set(_tokens(name)) - _STOP
-            if name_words and name_words <= req_words:
+            if name_words and name_words <= req_words and (said <= name_words or not name_words <= _SAID_OF_ANYTHING.get(domain, frozenset())):
                 return True
-        scored = [
-            (len(req_words & (set(_tokens(name)) - _STOP)), domain)
-            for name, domain in names
-        ]
+        scored = []
+        for name, domain in names:
+            name_words = set(_tokens(name)) - _STOP
+            if not said <= name_words:
+                name_words -= _SAID_OF_ANYTHING.get(domain, frozenset())
+            scored.append((len(req_words & name_words), domain))
         if scored:
             best = max(s for s, _ in scored)
             if best > 0:

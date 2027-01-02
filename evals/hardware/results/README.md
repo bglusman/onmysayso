@@ -17,6 +17,11 @@ Published community results from [`docs/BENCHMARKING.md`](../../../docs/BENCHMAR
 2. **Issue form (fallback):** open an issue using the **Hardware benchmark result** form
    (`.github/ISSUE_TEMPLATE/hardware-benchmark.yml`) with the markdown summary and JSON report.
 
+To stay private, you may instead email the JSON report and its markdown summary to hello@onmysayso.org.
+It is an ordinary email, not an anonymous one: the maintainer sees your address and what you send. Nothing
+from it is published or added to this repository without your permission. The email is kept, with no date
+set for deleting it.
+
 Rules:
 
 - Do not edit the generated table below by hand; run the regenerate command instead.

@@ -9,7 +9,7 @@ from typing import Any
 import pytest
 from browser_rig import PHONE, House, Visitor
 from household_admin import engine
-from playwright.sync_api import Locator, expect
+from playwright.sync_api import Locator, Route, expect
 
 Visit = Callable[..., Visitor]
 
@@ -79,7 +79,7 @@ OPENS: dict[str, Callable[[Visitor], Locator]] = {
     "a model": _chat, "an app": _app, "a right": lambda me: me.go("/people/Maya").page.get_by_role("switch", name=re.compile("^Open locks")),
     "unknown voices": lambda me: me.go("/rooms/kitchen-speaker").page.locator("label", has=me.key("unknown adult")), "goodbye": lambda me: me.go("/people/Theo").key("remove")}
 QUESTIONS = {
-    "a model": "Chat model: another-model", "an app": "Let this app in?", "a right": "Maya may open locks, garage doors and blinds",
+    "a model": "Chat model: another-model", "an app": "Let this app in?", "a right": "Maya may open locks, garage doors and blinds, and work the alarm",
     "unknown voices": "Unknown voices at Kitchen may do as much as an adult", "goodbye": "Remove Theo"}
 
 
@@ -107,6 +107,26 @@ def test_a_double_tap_on_what_opens_a_question_does_not_answer_it(house: House, 
             if me.sheet.count():
                 me.page.keyboard.press("Escape")
             expect(me.sheet).to_have_count(0)
+
+
+def test_pressing_again_before_the_question_has_come_asks_it_once(house: House, visit: Visit) -> None:
+    """On a slow line somebody presses again while nothing has appeared yet. One question opens, and after a no it can be asked again."""
+    me = visit(house.address).come("/people/Maya", house.key())
+    locks = me.page.get_by_role("switch", name=re.compile("^Open locks"))
+    held = list[Route]()
+    me.page.route("**/api/v1/people/set_right", lambda r: held.append(r))
+    locks.click()
+    me.until(lambda: held, "the first press asks")
+    locks.click()
+    me.page.wait_for_timeout(500)  # long enough for a second request to leave, if there were one
+    assert len(held) == 1
+    held[0].continue_()
+    me.page.unroute_all(behavior="ignoreErrors")
+    expect(me.sheet).to_have_count(1)
+    me.leave()
+    locks.click()
+    me.agree()
+    expect(locks).to_have_attribute("aria-checked", "true")
 
 
 def test_enter_held_down_is_one_press(house: House, visit: Visit) -> None:

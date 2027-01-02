@@ -57,6 +57,7 @@ from onmysayso_tools.form import OPEN_FORM_TTL_S, FormKey, FormStore, HandOnCoun
 from onmysayso_tools.home import HOME_TOOL, NO_HOME_PROMPT, NO_HOME_REPLY, HomeTool, asks_home_control
 from onmysayso_tools.media import CallerTarget, HEARD_AFTER_S, MEDIA_TOOL, MediaTool, say_stopped
 from onmysayso_tools.outcome import Changed, Failed, Heard, Looked, Outcome
+from onmysayso_tools.outside import TurnOutside
 from onmysayso_tools.recipes import RecipeTool
 from onmysayso_tools.spotify import SpotifyClient
 from onmysayso_tools.logic import describe_timers, weather_say
@@ -134,10 +135,8 @@ def _prompt_room_line(raw_room: object) -> str:
     if raw_room.startswith(("!", "#")):  # a chat's id, never shown: it says where the words came from, not where somebody is
         return ("\n\nThis turn is from a chat, not from a room of the home: the person may be anywhere. "
                 "If where they are matters, ask.")
-    if any(ord(c) < 32 or ord(c) == 127 or c in "\u0085\u2028\u2029" for c in raw_room):
-        return ""
-    room_name = " ".join(raw_room.replace("_", " ").split())
-    if not room_name or len(room_name.split()) > 5 or not _PROMPT_ROOM_RE.fullmatch(room_name):  # a name, not a sentence
+    room_name = m.spoken_room_name(raw_room)
+    if not room_name or m.room_name_problem(raw_room):  # a name, not a sentence
         return ""
     return f"\n\nThis turn is from the {room_name}."
 
@@ -355,6 +354,7 @@ class _AssistantAdapter:
         self.mcp, self.skills, self.skill_router = mcp, skills, skill_router
         self.skill_settings, self.policy = skill_settings or {}, policy
         self.core_private_reply = False
+        self.thinking_first = False
         self.turn_profile, self.turn_lowered = turn_profile, turn_lowered
         self.turn_perhaps_the_tv, self.shared_room = turn_perhaps_the_tv, shared_room
         self.pending_before, self.room_blocked, self.followup_rooms = pending_before, set[str](), followup_rooms
@@ -436,6 +436,7 @@ class _TurnLog:
     model_asked: bool = False
     notes: list[str] = field(default_factory=list)
     tool_results: list[tuple[str, dict[str, Any], str]] = field(default_factory=list)
+    outside: TurnOutside = field(default_factory=TurnOutside)  # what this turn has read from the web or from memory
     socratic_action: str | None = None
     socratic_named: bool = False  # "stop learning mode", not a plain "stop"
     asked_first: bool = False
@@ -454,6 +455,9 @@ class _TurnLog:
     heard_instead: str = ""  # nothing was said, because what was done is heard; this is what it was
     addr_lock: threading.Lock = field(default_factory=threading.Lock)
     addr_logged: bool = False
+    changed: bool = False  # a skill answered in code may have changed or set something
+    only_looked: bool = False  # a skill answered in code and changed nothing
+    model_facts: TurnFacts | None = None  # ``facts`` of a turn that went on to the chat model
     mark_turn: bool = False
     mark_skip_memory: bool = False
     mark_tainted: bool = False
@@ -464,6 +468,14 @@ class _TurnLog:
         if self.acted_on is None and _NOT_THE_HOME & set(self.route.get("tools") or ()):
             return ()
         return self.about if self.acted_on is None else self.acted_on
+
+    def surely_changed_nothing(self) -> bool:
+        """For "undo that". True only where it is known: whatever is answered elsewhere in code counts as a change."""
+        if self.changed:
+            return False
+        if self.model_facts is not None:
+            return not self.model_facts.called
+        return self.only_looked or self.route.get("via") == "unsure_wake"
 
     def mark(self, name: str) -> None:
         self.timestamps[name] = (time.perf_counter() - self.started) * 1000
@@ -1093,6 +1105,7 @@ class HouseholdAgent(Agent):
                 guest=guest,
                 child=child,
                 person_visibility=decision.keeps_to_self,
+                outside=turn_log.outside,
             )
             if still_valid() and not cancel.is_set():
                 turn_log.offered_tools = frozenset(names)
@@ -1310,6 +1323,11 @@ class HouseholdAgent(Agent):
                     turn_log.route["tools"] = []
                     yield reply
                     return
+            # Decided before any skill may answer: on a turn where they are asked to think first, none gives it away.
+            ask_first_line, asked_first = ask_first_prompt(
+                socratic, command, starting=socratic_starting, in_play=game is not None and game.active(),
+                dispatcher=decision.dispatcher)
+            self.assistant.thinking_first = bool(ask_first_line)
             if not busy and not route_blocked and not switch_out and not (review_notice and asked_review):
                 routed = run_routed_skill(
                     command,
@@ -1570,9 +1588,7 @@ class HouseholdAgent(Agent):
             now = home.read(about)
             turn_log.ms["home_read"] = (time.perf_counter() - read_started) * 1000
             turn_log.about = tuple(d.entity_id for d in about)
-        ask_first_line, turn_log.asked_first = ask_first_prompt(
-            socratic, command, starting=socratic_starting, in_play=game is not None and game.active(),
-            dispatcher=decision.dispatcher)
+        turn_log.asked_first = asked_first
         # Only replay same-endpoint person-visible turns after the addressed router (which may be a different endpoint).
         if isinstance(self.memory, TurnMemoryView):
             self.memory.prompt_endpoint = endpoint
@@ -1612,6 +1628,7 @@ class HouseholdAgent(Agent):
             *(k for s in (skills_reg.all() if skills_reg is not None else ())
               if s.name in names and s.tool is None and s.changes and s.direct_reply for k in s.kinds)],
             skills=skills_reg)
+        turn_log.model_facts = facts
         facts.concerns, facts.now = facts.concerns or bool(about), now
         # What the core says itself when the model checks nothing. An alarm can be the house's, and "remind me" is said of anything.
         if "set_timer" in names and says_any(command, ("timer", "countdown")):
@@ -1691,15 +1708,18 @@ class HouseholdAgent(Agent):
             last = step == self.max_steps - 1
             if mcp is not None:
                 mcp.next_step()
+            ctx.outside.next_step()
             if last:
                 tools = []
             elif still_valid():
-                tools = [x.schema() for x in offered_tools(decision=decision, home=home, programs=program_limits, questions=questions, listening=listening, media=media, recipes=recipes, mcp=mcp, skills=skills_reg, has_home=has_home, has_open_forecast=has_open_forecast)]
+                tools = [x.schema() for x in offered_tools(decision=decision, home=home, programs=program_limits, questions=questions, listening=listening, media=media, recipes=recipes, mcp=mcp, outside=ctx.outside, skills=skills_reg, has_home=has_home, has_open_forecast=has_open_forecast)]
             else:
                 tools = [
-                    x.schema() for x in offered_tools(decision=decision, home=home, programs=program_limits, questions=questions, listening=listening, media=media, recipes=recipes, mcp=mcp, skills=skills_reg, has_home=has_home, has_open_forecast=has_open_forecast)
+                    x.schema() for x in offered_tools(decision=decision, home=home, programs=program_limits, questions=questions, listening=listening, media=media, recipes=recipes, mcp=mcp, outside=ctx.outside, skills=skills_reg, has_home=has_home, has_open_forecast=has_open_forecast)
                     if cap_for_tool(x.name) == Cap.LOCAL_ANSWER
                 ]
+            if self.assistant.thinking_first and skills_reg is not None:
+                tools = [t for t in tools if (s := skills_reg.get(t["function"]["name"])) is None or not s.gives_away]
             if last and step:
                 messages.append({
                     "role": "system",
@@ -1875,6 +1895,7 @@ class HouseholdAgent(Agent):
                 if out == "refused: speaker identity was withdrawn":
                     log.info("tool refused turn=%s tool=%s reason=identity_withdrawn", turn_id, turn_log.safe_tool_name(c["name"]))
                 turn_log.tool_results.append((c["name"], c["args"], out))
+                turn_log.changed |= prog is not None and prog.ran  # whatever it did or only read: too much to tell apart
                 made_calls = prog.take_made() if prog is not None else ()
                 for made in made_calls:  # what a program did counts call by call
                     facts.add(*made)
@@ -1977,6 +1998,9 @@ class HouseholdBrain:
         cfg.state_dir.mkdir(parents=True, exist_ok=True)
         self._records: dict[str, DeviceRecord] = cfg.device_records()
         self._language, self._people = cfg.language, dict(cfg.people)
+        if self._language is None or not self.english_replies:
+            log.warning('"private" and "off the record" are recognised only in English: said in another language, a turn is '
+                        'remembered and sent as a normal one (a device with "default_mode": "private" needs no phrase)')
         self._household_words: tuple[str, ...] = cfg.words
         n_private = sum(1 for p in cfg.people.values() if p.words)
         if self._household_words or n_private:
@@ -2299,6 +2323,11 @@ class HouseholdBrain:
     def voice_newcomers_can_manage(self) -> bool:
         """Whether people introduced by voice may introduce others, change kinds, or remove voices."""
         return self._cfg.gateway.voice_newcomers_can_manage
+
+    @property
+    def english_replies(self) -> bool:
+        """False only when a language other than English is named: voice clients then leave replies as written."""
+        return self._language is None or "english" in self._language.lower().split()
 
     @property
     def router_features(self) -> tuple[str, ...]:
@@ -3728,13 +3757,12 @@ class HouseholdBrain:
             return " ".join(f"{o.said[0].upper()}{o.said[1:].rstrip('.')}." for o in changed if o.said)
 
         def kept(reply: str, note: str = "") -> str:
-            """What later prompts repeat of this turn's reply: not what an MCP server said, which is untrusted. ``note``: what became of a
-            turn that was cut short."""
+            """What later prompts repeat of this turn's reply: not what an MCP server or the web said, which is untrusted. ``note``: what
+            became of a turn that was cut short."""
             whole = reply if note in reply else f"{reply} {note}".lstrip()
-            if turn_mcp is None:
-                return whole
             note = note or (turn_log.facts.report() if turn_log.facts is not None else "") or changes_made()  # a report holds both
-            return turn_mcp.kept(whole, [note] if note else [])
+            source = turn_mcp if turn_mcp is not None and turn_mcp.closed_by else turn_log.outside
+            return source.kept(whole, [note] if note else [])
 
         def spoken_event() -> Event:
             return Event(session_id=state.session_id, said_by=agent_user, kind="utterance", text=text, turn_id=turn_id,
@@ -3829,6 +3857,9 @@ class HouseholdBrain:
             if turn_programs is not None:  # first: the rollback cancels whatever still belongs to the turn
                 turn_programs.turn_over(reply="".join(chunks), failed=outcome != "complete",
                                         ended=WITHDRAWN.said if not still_valid() else INTERRUPTED if outcome == "cancelled" else "")
+            # Something was said to us: whether it changed or set something decides what "undo that" may still mean.
+            if outcome != "ignored" and assistant.form_key is not None:
+                self._form_store.end_turn(assistant.form_key, changed=outcome != "complete" or not turn_log.surely_changed_nothing())
             if outcome != "complete" or not still_valid():
                 device_timers.rollback()
                 if turn_log.facts is not None:
@@ -4019,7 +4050,7 @@ class HouseholdBrain:
         if mic_key is not None:
             if ((oq_text := last_question(reply_text)) and vis == "household" and not decision.holds_private
                     and not turn_log.private_context and not turn_log.core_private_reply and not no_store and not guest
-                    and not forgetting.put and not forgetting.gone and not (turn_mcp is not None and (turn_mcp.put or turn_mcp.closed_by))  # not a server's words either
+                    and not forgetting.put and not forgetting.gone and not (turn_mcp is not None and (turn_mcp.put or turn_mcp.closed_by)) and not turn_log.outside.sources  # not a server's words either, or the web's
                     and not play_open and turn_log.route.get("via") != "unsure_wake"):  # "Was that for me?" is for whoever it was asked
                 self._open_question[mic_key] = _OpenQuestion(
                     oq_text, completed.at, turn_log.seen_by, decision.hosted_allowed and (agent._open_q is None or agent._open_q.hosted_ok),
@@ -4043,7 +4074,7 @@ class HouseholdBrain:
                 session_id=state.session_id,
                 said_by=said_by,
                 kind="assistant",
-                text=reply_text,
+                text=kept(reply_text),
                 turn_id=turn_id,
                 visibility=vis,
                 meta=dict(near),

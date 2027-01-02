@@ -1,0 +1,32 @@
+name: Problem report
+description: Something did not work. Paste the report made by `uv run onmysayso report`
+title: "[problem] "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        This issue is **public**. A security problem does not belong here: see `SECURITY.md`.
+        `uv run onmysayso report` writes a report to a file and sends nothing. Read it before you paste it.
+        No GitHub account? Send the same text to hello@onmysayso.org.
+        **Do not add names, addresses, keys, recordings or anything said at home in your own words here.**
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened, and what did you expect?
+      description: In your own words. This part is not anonymized for you.
+    validations:
+      required: true
+  - type: textarea
+    id: report
+    attributes:
+      label: Report
+      description: Paste the whole file written by `uv run onmysayso report`.
+      render: markdown
+  - type: checkboxes
+    id: read
+    attributes:
+      label: Before you submit
+      options:
+        - label: I read what I pasted, and it holds nothing I do not want public
+          required: true

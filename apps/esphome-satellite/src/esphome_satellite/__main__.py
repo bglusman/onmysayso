@@ -14,14 +14,17 @@ import argparse
 import asyncio
 import contextlib
 import logging
+import os
 import signal
 import sys
 from pathlib import Path
 
 from aioesphomeapi.client import APIClient
 from aioesphomeapi.core import APIConnectionError
+from onmysayso_protocol.messages import room_name_problem
 from onmysayso_client.core_brain import CoreBrain
 from onmysayso_client.playback import is_audio_input_format
+from onmysayso_client.recording import check_recording_creatable, check_recording_env
 from onmysayso_client.settings import ConfigError, secret
 from onmysayso_client.wyoming_client import WyomingError, WyomingSynthesizer, WyomingTranscriber
 from esphome_satellite.config import Config, load_config
@@ -29,6 +32,7 @@ from esphome_satellite.device import CONNECT_S, ipv4_address, local_address
 from esphome_satellite.loudspeaker import ComputerSpeaker
 from onmysayso_client.people import check_people, learn_voice, who
 from onmysayso_voice.speakerid.policy import Policy, ProfileStore, find_collisions
+from onmysayso_voice.transport.raw_audio import DIR_ENV, recording_env
 from esphome_satellite.record_room import record_room
 from esphome_satellite.replay import load_requests, load_runs, replay
 from esphome_satellite.session import CORE_PROBLEMS, Session, SileroFrames
@@ -41,6 +45,9 @@ async def check(cfg: Config) -> int:
         nonlocal bad
         bad += not ok
         print(("ok       " if ok else "PROBLEM  ") + what)
+
+    if problem := room_name_problem(cfg.room):
+        print(f"note     [room] name of {cfg.core.device_id}: {problem}")
 
     try:
         address = await ipv4_address(cfg.host, cfg.port)
@@ -77,6 +84,14 @@ async def check(cfg: Config) -> int:
     try:
         SileroFrames(cfg)
         report(True, "voice activity model")
+    except ConfigError as e:
+        report(False, str(e))
+    try:
+        env = recording_env(cfg.recording, os.environ)
+        on = check_recording_env(env, log=logging.getLogger("esphome_satellite")).enabled
+        if on:
+            check_recording_creatable(env[DIR_ENV].strip())
+        report(True, "recording is ON" if on else "recording is off")
     except ConfigError as e:
         report(False, str(e))
     if cfg.people is not None:

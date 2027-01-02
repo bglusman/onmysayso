@@ -2455,3 +2455,152 @@ def test_round3_was_that_for_me_drops_the_open_list_question(tmp_path: Path, mon
             await cfg.brain.shutdown()
 
     asyncio.run(case())
+
+
+def test_what_can_you_do_names_the_lists_only_for_those_who_may_use_them(tmp_path: Path) -> None:
+    app, cfg, _local, _ha, _ = _make_app(tmp_path)
+
+    async def case() -> None:
+        await cfg.brain.startup()
+        try:
+            async with _WSSession(app) as s:
+                await s.hello("room-gw", "gw-secret-token", room="kitchen")
+                for acct in ("@adult_one:example.org", "@guest_one:example.org"):
+                    await s.send({"type": "speaker.identify", "account": acct, "method": "voice", "score": 0.95})
+                    await s.recv()
+
+                async def ask(acct: str) -> str:
+                    await s.send({"type": "turn.start", "turn_id": f"t-{acct[1:6]}", "input": "text", "text": "what can you do",
+                                  "speaker": {"account": acct}})
+                    return _text_of(await s.until("reply.done"))
+
+                assert "shopping and to-do lists" in await ask("@adult_one:example.org")
+                assert "to-do" not in await ask("@guest_one:example.org")
+        finally:
+            await cfg.brain.shutdown()
+
+    asyncio.run(case())
+
+
+def _say(app: Any, cfg: Any, script: list[str]) -> list[str]:
+    replies: list[str] = []
+
+    async def go() -> None:
+        await cfg.brain.startup()
+        try:
+            async with _WSSession(app) as s:
+                await s.hello("personal-adult", "personal-secret-token")
+                for i, text in enumerate(script):
+                    await s.send({"type": "turn.start", "turn_id": f"t{i}", "input": "text", "text": text})
+                    replies.append(_text_of(await s.until("reply.done")))
+        finally:
+            await cfg.brain.shutdown()
+
+    asyncio.run(go())
+    return replies
+
+
+_CHANGES = ["set an alarm for seven tomorrow morning", "remind me to call mom at 5 pm", "announce dinner is ready"]
+_TALK = ["thanks", "tell me about cats and dogs", "what is on the shopping list"]
+
+
+def _run_after_add(tmp_path: Path, between: list[str], fix: str) -> tuple[list[str], list[str]]:
+    ha = FakeTodoHa({"todo.shopping_list": ("Shopping List", [])})
+    app, cfg, _llm, ha, _handler = _make_app(
+        tmp_path, fake_ha=ha, routes=["lists", "timers", "alarms", "reminders", "announce"],
+        decision_client=_ListsDecisionClient(),
+    )
+    replies = _say(app, cfg, ["add milk and eggs to the shopping list", *between, fix])
+    return replies, ha.active_summaries("todo.shopping_list")
+
+
+@pytest.mark.parametrize("between", _CHANGES)
+@pytest.mark.parametrize("fix", ["undo that", "no, that's one thing"])
+def test_a_list_change_is_left_alone_once_something_else_was_set(tmp_path: Path, between: str, fix: str) -> None:
+    replies, left = _run_after_add(tmp_path, [between], fix)
+    assert left == ["milk", "eggs"]
+    assert "Undid" not in replies[-1] and "Fixed" not in replies[-1]
+
+
+@pytest.mark.parametrize("between", _TALK)
+def test_talk_and_reading_do_not_end_the_undo(tmp_path: Path, between: str) -> None:
+    assert _run_after_add(tmp_path, [between], "undo that")[1] == []
+
+
+@pytest.mark.parametrize(("between", "left"), [
+    ("what is on the shopping list", ["milk and eggs"]), ("tell me about cats and dogs", ["milk", "eggs"]),
+])
+def test_one_thing_is_only_about_what_was_just_said(tmp_path: Path, between: str, left: list[str]) -> None:
+    assert _run_after_add(tmp_path, [between], "no, that's one thing")[1] == left
+
+
+@pytest.mark.parametrize(("call", "left"), [
+    (("set_timer", {"seconds": 600}), ["milk"]), (("get_time", {}), []),
+    (("lists", {"action": "read"}), []), (("lists", {"action": "add", "items": ["tea"]}), ["milk"]),
+])
+def test_what_the_chat_model_did_decides_whether_undo_stays(tmp_path: Path, call: tuple[str, dict[str, Any]], left: list[str]) -> None:
+    ha = FakeTodoHa({"todo.shopping_list": ("Shopping List", [])})
+    app, cfg, _llm, ha, _handler = _make_app(
+        tmp_path, fake_ha=ha, llm_client=FakeLLM(call), decision_client=_ListsDecisionClient(),
+    )
+    _say(app, cfg, ["add milk to the shopping list", "do that thing for the tea", "undo that"])
+    # the tea the model added is then the last change, and is what is taken back
+    assert ha.active_summaries("todo.shopping_list") == left
+
+
+def test_a_program_ends_the_undo_even_when_it_changed_nothing(tmp_path: Path) -> None:
+    from onmysayso_programs.types import ProgramLimits
+
+    ha = FakeTodoHa({"todo.shopping_list": ("Shopping List", [])})
+    llm = FakeLLM(("run_program", {"code": "print(1)"}))
+    app, cfg, llm, ha, _handler = _make_app(tmp_path, fake_ha=ha, llm_client=llm, decision_client=_ListsDecisionClient())
+    cfg.brain._program_limits = ProgramLimits()
+    _say(app, cfg, ["add milk to the shopping list", "work that out for me", "undo that"])
+    assert any(m.get("role") == "tool" for r in llm.requests for m in r["messages"])  # the program did run
+    assert ha.active_summaries("todo.shopping_list") == ["milk"]
+
+
+def test_a_turn_that_broke_off_counts_as_a_change(tmp_path: Path) -> None:
+    class _Breaks(FakeLLM):
+        def chat(self, messages: Any, tools: Any, **_kw: Any) -> Any:
+            raise RuntimeError("gone")
+
+    ha = FakeTodoHa({"todo.shopping_list": ("Shopping List", [])})
+    app, cfg, _llm, ha, _handler = _make_app(tmp_path, fake_ha=ha, llm_client=_Breaks(), decision_client=_ListsDecisionClient())
+    _say(app, cfg, ["add milk to the shopping list", "tell me about cats and dogs", "undo that"])
+    assert ha.active_summaries("todo.shopping_list") == ["milk"]
+
+
+@pytest.mark.parametrize(("question", "reply"), [
+    ("is there milk on the shopping list", "Yes, milk is on Shopping List."),
+    ("is there any milk on the shopping list", "Yes, milk is on Shopping List."),
+    ("are there any eggs on the shopping list", "No, eggs is not on Shopping List."),
+    ("is any milk on the shopping list", "Yes, milk is on Shopping List."),
+    ("is there anything on the shopping list", "On Shopping List: milk."),
+])
+def test_is_there_asks_about_the_item_not_there_item(tmp_path: Path, question: str, reply: str) -> None:
+    ha = FakeTodoHa({"todo.shopping_list": ("Shopping List", [("milk", "needs_action")])})
+    app, cfg, _llm, ha, _handler = _make_app(tmp_path, fake_ha=ha, decision_client=_ListsDecisionClient())
+    assert _say(app, cfg, [question]) == [reply]
+
+
+@pytest.mark.parametrize("words", [
+    "add it to the shopping list", "add that to the shopping list", "add them to the shopping list",
+    "put those on the shopping list", "add that too to the shopping list", "take it off the shopping list",
+])
+def test_a_pronoun_is_not_an_item_and_goes_to_the_chat_model(tmp_path: Path, words: str) -> None:
+    ha = FakeTodoHa({"todo.shopping_list": ("Shopping List", [("bread", "needs_action")])})
+    app, cfg, llm, ha, _handler = _make_app(tmp_path, fake_ha=ha, decision_client=_ListsDecisionClient())
+    _say(app, cfg, [words])
+    assert ha.write_ops() == []
+    assert llm.requests
+    assert isinstance(parse_list_turn(words), HandOn)
+
+
+def test_a_pronoun_from_the_chat_model_asks_what_to_add(tmp_path: Path) -> None:
+    ha = FakeTodoHa({"todo.shopping_list": ("Shopping List", [])})
+
+    app, cfg, _llm, ha, _handler = _make_app(tmp_path, fake_ha=ha, llm_client=FakeLLM(("lists", {"action": "add", "items": ["that"]})))
+    replies = _say(app, cfg, ["add that to the shopping list"])
+    assert ha.write_ops() == []
+    assert "What would you like to add?" in replies[0]

@@ -57,6 +57,7 @@ class AbilityDescription:
     note: str = ""
     llm: SkillLlm = field(kw_only=True)
     decision_model: bool = field(kw_only=True)
+    minor: bool = field(default=False, kw_only=True)  # said last, so it is the first to go when the spoken list is full
 
     def __post_init__(self) -> None:
         if not 1 <= len(self.examples) <= 3:
@@ -124,7 +125,7 @@ ABILITY_TABLE: tuple[AbilityDescription, ...] = (
                        ("what is the office temperature", "turn off the den fan", "check the front door sensor"),
                        ("ha_state", "home_assistant"), Cap.DEVICE_CONTROL, False,
                        maturity=_L, tested_date=LIVE_USE_DATE,
-                       note="Locks and covers require an identified grown-up; people, cameras, the alarm and sensors named after a person are not offered to guests and children. Without `ha.home_tool` (off by default) only allowlisted sensors can be read.",
+                       note="Locks, covers, valves and the house alarm require an identified grown-up; people, cameras, the alarm and sensors named after a person are not offered to guests and children. Without `ha.home_tool` (off by default) only allowlisted sensors can be read.",
                        llm=SkillLlm.SOMETIMES, decision_model=False),
     AbilityDescription("memory", "Memory", "use memory",
                        "Remember facts and search earlier conversations or saved facts for permitted speakers.",
@@ -139,7 +140,7 @@ ABILITY_TABLE: tuple[AbilityDescription, ...] = (
                        llm=SkillLlm.ALWAYS, decision_model=False),
     AbilityDescription("web_search", "Web Search and Fetch", "search the web",
                        "Search the web via Brave or DuckDuckGo HTML and fetch readable text from public web pages.",
-                       ("search the web for sourdough starter ratios", "read that page for me"),
+                       ("search the web for sourdough starter ratios", "read example dot com to me"),
                        ("web_search", "fetch_url"), Cap.WEB_EGRESS, True,
                        egress_note="Your search query or requested public URL leaves the house.",
                        allow_private=False, allow_child=False, maturity=_T,
@@ -184,18 +185,27 @@ ABILITY_TABLE: tuple[AbilityDescription, ...] = (
                        ("set_listening_mode",), Cap.DEVICE_CONTROL, False,
                        allow_guest=False, allow_child=False, adult_only=True, maturity=_T,
                        llm=SkillLlm.SOMETIMES, decision_model=False),
+    AbilityDescription("calculator", "Conversions and Sums", "do sums and unit conversions",
+                       "Convert between units of length, weight, volume, temperature and time, or work out a simple sum or percentage.",
+                       ("how many tablespoons in a cup", "what is 18 percent of 64", "350 fahrenheit in celsius"),
+                       ("calculator",), Cap.LOCAL_ANSWER, False, maturity=_T,
+                       note="Plain forms only, not money or dates. Volumes are US measures, and the answer says so where an imperial one differs.",
+                       llm=SkillLlm.NEVER, decision_model=True, minor=True),
 )
 
 ABILITY_BY_ID: dict[str, AbilityDescription] = {a.id: a for a in ABILITY_TABLE}
 DESCRIBED_TOOLS: frozenset[str] = frozenset(t for a in ABILITY_TABLE for t in a.tools)
 
 
-def spoken_abilities(available: Iterable[str]) -> list[str]:
-    """Unique spoken labels for the tools and skills present in ``available``, preserving table order."""
+def spoken_abilities(available: Iterable[str], then: Iterable[str] = ()) -> list[str]:
+    """Unique spoken labels for the tools and skills present in ``available``: table order, ``then``, and the minor ones last."""
     names = set(available)
     labels: list[str] = []
+    minor: list[str] = []
     for entry in ABILITY_TABLE:
         label = entry.spoken_label
+        if entry.id == "lights" and "lists" in names:  # a skill with no tool of the core, so no row of its own here
+            labels.append("keep shopping and to-do lists")
         if entry.id == "timers":
             kinds = [kind for kind, there in (("timers", names & set(entry.tools)), ("alarms", "alarms" in names), ("reminders", "reminders" in names)) if there]
             label = "set " + (", ".join(kinds[:-1]) + " and " + kinds[-1] if len(kinds) > 1 else "".join(kinds))
@@ -203,11 +213,14 @@ def spoken_abilities(available: Iterable[str]) -> list[str]:
                 continue
         elif not (label and entry.tools and names & set(entry.tools)):
             continue
+        if entry.minor:
+            minor.append(label)
+            continue
         if label not in labels:
             labels.append(label)
         if entry.id == "timers" and "announce" in names:
             labels.append("make announcements")
-    return labels
+    return [*labels, *then, *minor] if labels or minor else []
 
 
 def index_entries(skills: Iterable[Skill] = ()) -> list[dict[str, Any]]:
