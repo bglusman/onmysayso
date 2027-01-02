@@ -180,6 +180,14 @@ def test_only_the_quick_jobs_run_for_a_website_only_pull_request() -> None:
     assert jobs["lib"]["needs"] == "libs" and "always" not in jobs["lib"]["if"]
 
 
+def test_the_quick_part_has_the_browser_it_reads_the_website_in() -> None:
+    steps = CI["jobs"]["site"]["steps"]
+    runs = [s.get("run", "") for s in steps]
+    part = runs.index("./scripts/check --part site")
+    assert any("--group browser" in r for r in runs[:part]) and any("playwright install" in r and "chromium" in r for r in runs[:part])
+    assert steps[part]["env"]["ADMIN_BROWSERS"] == "chromium"  # without it a missing browser is a skip, and the check stays green
+
+
 def test_the_closing_check_expects_exactly_the_jobs_of_the_run() -> None:
     jobs = CI["jobs"]["check"]["needs"]
     assert skipped_jobs(jobs, False) == {"site"}
