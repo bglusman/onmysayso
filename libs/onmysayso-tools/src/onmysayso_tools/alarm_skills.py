@@ -137,12 +137,16 @@ def _words(s: str) -> list[str]:
     return re.findall(r"[a-z0-9']+", s.lower())
 
 
+# Left at the end of a task once its time is taken out. Not "on" or "in": "put the heating on", "hand the form in".
+_DANGLING = r"\s+(?:at|for|by|of|to|about|that|every|each|this|next|from)$"
+
+
 def _clean_task(raw: str) -> tuple[str, str]:
     """Return ``(connector, label)`` preserving word order; ``connector`` is ``not to``, ``to``, or ````."""
-    s = re.sub(r"\s+(?:at|on|in|for|by|of|to|about|that|every|each|this|next|from)$", "", " ".join(raw.split()).strip(" ,.;:"), flags=re.I).strip(" ,.;:")
+    s = re.sub(_DANGLING, "", " ".join(raw.split()).strip(" ,.;:"), flags=re.I).strip(" ,.;:")
     conn, body = (("not to" if m.group(1).lower().startswith("not") else ("to" if m.group(1).lower() == "to" else "")), m.group(2).strip(" ,.;:")) if (m := re.match(r"^(not\s+to|to|about|that|of|for|on)\s+(.+)$", s, re.I)) else ("", s)
     body = re.sub(r"^(?:at|on|in|for|by|of|to|about|that)\s+", "", body, flags=re.I).strip(" ,.;:")
-    return conn, re.sub(r"\s+(?:at|on|in|for|by|of|to|about|that|every|each|this|next|from)$", "", body, flags=re.I).strip(" ,.;:")
+    return conn, re.sub(_DANGLING, "", body, flags=re.I).strip(" ,.;:")
 
 
 _LABEL_LEAD = re.compile(r"^(?:and\s+(?:name|call|title)\s+it|named|called|titled|notification)\s+", re.I)
