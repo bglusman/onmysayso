@@ -19,6 +19,20 @@ log = logging.getLogger(__name__)
 WORDS_PER_SECOND = 2.5
 
 
+@dataclass(frozen=True)
+class Found:
+    """One of the owner's books, as the speaker tool looks ebooks up (``EbookShelf.search``)."""
+
+    item_id: str
+    title: str
+    author: str
+    pct: float = 0.0
+    started: bool = False
+    finished: bool = False
+    last_read_at: float | None = None
+    protected: bool = False  # a protected file is found out when it is opened
+
+
 @dataclass
 class _Open:
     entry: EbookEntry
@@ -33,8 +47,23 @@ class AccountShelf(EbookShelf):
         self.library = library
         self._books_open: dict[str, _Open] = {}
         self._final: dict[str, bool] = {}
+        self._found: dict[str, Found] = {}
         self._open_lock = threading.Lock()
         self._writer = ThreadPoolExecutor(max_workers=1, thread_name_prefix="book-place")  # a slow server holds up no turn
+
+    def search(self, query: str) -> list[Found]:  # type: ignore[override]
+        try:
+            books = self.library.find(query)
+        except SourceUnavailable as exc:
+            log.warning("books: nothing answered: %s", type(exc).__name__)
+            return []
+        found = [Found(b.book_id, b.title, b.author, b.pct, b.started, b.finished, b.last_read_at) for b in books if b.readable]
+        self._found.update((f.item_id, f) for f in found)
+        return found
+
+    def seen(self, item_id: str) -> Found | None:
+        """What the last search said about a book."""
+        return self._found.get(item_id)
 
     def owns(self, item_id: str) -> bool:
         return any(source.owns(item_id) for source in self.library.sources)

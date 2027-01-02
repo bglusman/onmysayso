@@ -148,6 +148,7 @@ END_MARGIN_S = 15.0
 RECHECK_S = 60.0  # how long a "music is not set up" answer stands before the backend is looked at again
 _AUDIOBOOK = re.compile(r"\baudio ?books?\b", re.I)
 _EBOOK_WORDS = re.compile(r"\be-?books?\b", re.I)
+_READ_WORD = re.compile(r"\bread\b", re.I)
 _BOOK_WORDS = re.compile(r"\b(?:books?|novel|chapters?|read(?: me| to me| aloud)?)\b", re.I)
 _MUSIC_WORDS = re.compile(r"\b(?:some|music|songs?|albums?|tracks?|artists?|band|playlists?|radio|station|soundtrack|spotify)\b", re.I)
 _EXPLICIT_MUSIC = re.compile(r"\b(?:songs?|albums?|tracks?|artists?|band|playlists?|radio|station|soundtrack|spotify)\b", re.I)
@@ -248,6 +249,21 @@ def _of_kind(style: str, name: str) -> bool:
 def _titled_so(name: str, query: str) -> bool:
     """``name`` is these words, "the" and "my" included, beside a guest or an edition: "My House (Remastered)"."""
     return words(re.sub(r"[(\[].*?[)\]]| [-\u2013\u2014] .*", " ", name)) == words(query)
+
+
+def _percent(pct: float) -> str:
+    return f"{max(1, round(pct))} percent"
+
+
+def _when(at: float) -> str:
+    """", read today" and the like, without saying "read" of something listened to."""
+    if at <= 0:
+        return ""
+    then, now = time.localtime(at), time.localtime()
+    if then[:3] == now[:3]:
+        return " from today"
+    days = max(1, int((time.time() - at) // 86400))
+    return " from yesterday" if days == 1 else f" from {days} days ago"
 
 
 def _named_as_book(said: str, query: str) -> tuple[bool, bool]:
@@ -1105,7 +1121,7 @@ class MediaTool:
         house and still work; a backend that searches a streaming provider is not asked."""
         if isinstance(args, Mapping) and isinstance(exact := args.get("_exact"), MediaAction):
             return self.execute(exact, may_play_audiobooks=may_play_audiobooks, may_send_out=may_send_out,
-                                on_room=on_room, caller=caller)
+                                on_room=on_room, caller=caller, may_hear_owner=may_hear_owner)
         action = args.get("action") if isinstance(args, Mapping) else None
         if action not in ACTIONS:
             return Malformed(f"error: action must be one of {list(ACTIONS)}")
@@ -1137,7 +1153,7 @@ class MediaTool:
             if action == "play":
                 out = self._play(args, room, entity, may_books=may_play_audiobooks, said=said_text, about_books=about_books,
                                  may_send_out=may_send_out, elsewhere=elsewhere, room_ask=(ask_where, guess_room, said_text),
-                                 caller=caller)
+                                 may_hear_owner=may_hear_owner, caller=caller)
                 if room_blocked is not None and isinstance(out, ConfirmAsk):
                     room_blocked.add(action)
                 if remember and isinstance(out, Changed) and on_room is not None and not _is_satellite(entity):
@@ -1175,7 +1191,8 @@ class MediaTool:
         return _Followup(out, rooms) if "Ask the user which one" in out or "Who is yours by" in out else out
 
     def execute(self, act: MediaAction, *, may_play_audiobooks: bool = False, may_send_out: bool = False,
-                on_room: Callable[[str], None] | None = None, caller: CallerTarget | None = None) -> str:
+                on_room: Callable[[str], None] | None = None, caller: CallerTarget | None = None,
+                may_hear_owner: bool = False) -> str:
         """Run one exact, already-resolved play action after the person agreed (no new search, no word parsing)."""
         if act.kind in ("audiobook", "ebook") and not may_play_audiobooks:
             return REFUSED_BOOK
@@ -1187,7 +1204,11 @@ class MediaTool:
             if _is_satellite(act.entity) and caller is not None and caller.entity == act.entity:
                 with self._lock:
                     self._sat_callers[act.entity] = caller
-            if act.kind == "ebook":
+            if act.kind == "ebook" and self.account_books is not None and self.account_books.owns(act.item_id):
+                if not (may_hear_owner and self._asker_reads(caller, act.entity)):
+                    return REFUSED_BOOK
+                out = self._read_owners(act.item_id, act.title, act.room, caller)  # type: ignore[arg-type]
+            elif act.kind == "ebook":
                 out = self._start_ebook(act.item_id, act.title, act.room, act.entity, caller=caller)
             elif act.kind == "audiobook":
                 out = (NO_BOOKS if not (self.config.audiobooks and self.abs)
@@ -1546,13 +1567,17 @@ class MediaTool:
     # ------------------------------------------------------------------ actions
     def _play(self, args: Mapping[str, Any], room: str, entity: str, *, may_books: bool, said: str, about_books: bool,
               may_send_out: bool, elsewhere: bool = False, room_ask: tuple[str | None, str | None, str] = (None, None, ""),
-              caller: CallerTarget | None = None) -> str:
+              caller: CallerTarget | None = None, may_hear_owner: bool = False) -> str:
         kind, query = args.get("kind"), str(args.get("query") or "").strip()[:200]
         item_id = str(args.get("item_id") or "").strip()
         books = self.config.audiobooks and self.abs is not None and may_books
         has_ebooks = self.ebooks is not None and may_books
         on_sat = _is_satellite(entity)
+        # The owner's books are read only to the owner, on the device that asks.
+        owners = may_hear_owner and may_books and self._asker_reads(caller, entity)
         if kind == "ebook":
+            if owners and (theirs := self._owners_called(query, item_id, loose=True)):
+                return self._read_or_ask(theirs, room, entity, caller)  # type: ignore[arg-type]
             if not has_ebooks:
                 return Untried("error: ebook reading is not turned on", "ebook reading is not turned on")
             return self._play_ebook(query, item_id, room, entity, caller=caller)
@@ -1599,6 +1624,14 @@ class MediaTool:
             hits = self._books_called(query, loose=asked_book or about_books)
         if has_ebooks and (asked_book or asked_ebook or by_author or not asked_music):
             ebook_hits = self._ebooks_called(query, loose=asked_book or asked_ebook or about_books)
+        theirs = None
+        if owners and not named_book and (asked_book or asked_ebook or by_author or not asked_music):
+            theirs = self._owners_called(query, "", loose=asked_book or asked_ebook or about_books)
+        if theirs is not None:
+            ebook_hits, has_ebooks = [theirs], True
+            # "Read me X" is the book, whatever else is called X.
+            if named_ebook or (_READ_WORD.search(said) and not _AUDIOBOOK.search(said)):
+                return self._read_or_ask(theirs, room, entity, caller)  # type: ignore[arg-type]
         if named_book and not ebook_hits:
             return self._play_audiobook(query, "", False, room, entity, elsewhere=elsewhere, room_ask=room_ask, caller=caller)
         if named_ebook and not has_ebooks:
@@ -1609,6 +1642,8 @@ class MediaTool:
             hits = []
         elif named_book and hits:
             ebook_hits = []
+        if hits and ebook_hits and theirs is not None:
+            return self._which_one(hits[0], theirs, room, entity, elsewhere=elsewhere)
         if hits and ebook_hits:
             title = spoken_title(hits[0].title)
             return BookOffer(f"I have {title} as both an audiobook and an ebook. Which would you like?")
@@ -2326,6 +2361,59 @@ class MediaTool:
             " by " in query and _title_key(h.title) == _title_key(query.rpartition(" by ")[0])
             and set(_plain(query.rpartition(" by ")[2]).split()) & set(_plain(h.author).split()))]
         return exact or ([h for h in hits if wanted and f" {wanted} " in f" {_plain(h.title)} "] if loose else [])
+
+    # ------------------------------------------------------------------ the owner's books
+    def _asker_reads(self, caller: CallerTarget | None, entity: str) -> bool:
+        return self.account_books is not None and caller is not None and caller.can_play and caller.entity == entity
+
+    def _owners_called(self, query: str, item_id: str, *, loose: bool) -> Any:
+        """The owner's book of this id or name, else None."""
+        if item_id:
+            return self.account_books.seen(item_id)
+        if not query:
+            return None
+        try:
+            hits = self.account_books.search(query)
+        except Exception as e:  # noqa: BLE001 - a failing book server must not break music
+            log.warning("book lookup failed: %s", type(e).__name__)
+            return None
+        wanted = _title_key(query.rpartition(" by ")[0] or query)
+        exact = [h for h in hits if _title_key(h.title) in (wanted, _title_key(query))]
+        named = exact or ([h for h in hits if wanted and f" {wanted} " in f" {_plain(h.title)} "] if loose else [])
+        return named[0] if len(named) == 1 else None
+
+    def _read_owners(self, item_id: str, title: str, room: str, caller: CallerTarget, *, restart: bool = False) -> str:
+        seen = self.account_books.seen(item_id)
+        if problem := self.account_books.prepare(item_id, title, seen.author if seen else "",
+                                                 restart=restart or bool(seen and seen.finished)):
+            return Untried(f"error: {problem}", problem)
+        with self._lock:
+            self._sat_callers[caller.entity] = caller
+        return self._start_ebook(item_id, title, room, caller.entity, caller=caller)
+
+    def _read_or_ask(self, book: Any, room: str, entity: str, caller: CallerTarget) -> str:
+        """A book being read goes on; one not started, or finished, is asked about first."""
+        title = spoken_title(book.title)
+        if book.started and not book.finished:
+            return self._read_owners(book.item_id, title, room, caller)
+        act = MediaAction(room, entity, kind="ebook", title=title, item_id=book.item_id)
+        what = "You've finished" if book.finished else "You haven't started"
+        return ConfirmAsk(f"{what} {title}. Shall I read it from the start?", act)
+
+    def _which_one(self, audio: Any, book: Any, room: str, entity: str, *, elsewhere: bool) -> str:
+        """An audiobook and a book of one name: say where the person is in each and offer the one used last."""
+        title = spoken_title(book.title)
+        heard = self.abs.progress(audio.item_id) if self.abs is not None else None
+        read = (book.pct, book.last_read_at or 0.0) if book.started and not book.finished else None
+        if heard is None and read is None:
+            return BookOffer(f"I have {title} as a book and as an audiobook, neither of them started. Which would you like?")
+        take_book = read is not None and (heard is None or read[1] >= heard[1])
+        said = [f"{_percent(read[0])} in the book{_when(read[1])}" if read else "not started the book",
+                f"{_percent(heard[0])} in the audiobook{_when(heard[1])}" if heard else "not started the audiobook"]
+        act = (MediaAction(room, entity, kind="ebook", title=title, item_id=book.item_id) if take_book else
+               MediaAction(room, entity, kind="audiobook", title=title, item_id=audio.item_id, elsewhere=elsewhere))
+        return ConfirmAsk(f"I have {title} both ways. You are {said[0]}, and {said[1]}. Shall I go on with "
+                          f"{'the book' if take_book else 'the audiobook'}, or would you like the other?", act)
 
     def _offer_ebook(self, entry: Any, room: str, entity: str) -> str:
         title = spoken_title(entry.title)

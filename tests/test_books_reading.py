@@ -6,6 +6,7 @@ Made-up titles, authors and accounts only.
 from __future__ import annotations
 
 import sys
+import time
 from dataclasses import replace
 from pathlib import Path
 
@@ -14,11 +15,12 @@ from onmysayso_books.place import PlaceError
 from onmysayso_books.sources import UnreadableBook
 from onmysayso_books.account import AccountShelf
 from onmysayso_books.shelf import EbookShelf
+from onmysayso_tools.audiobookshelf import AbsBook
 from onmysayso_books.sources import FolderSource, Library
 from onmysayso_tools.books_player import AccountBookPlayer
 from onmysayso_tools.books_skill import BOOKS_FORM, BookSummary, run_books
 from onmysayso_tools.form import Ask, Executed, FormStore, HandOn
-from onmysayso_tools.media import REFUSED_BOOK
+from onmysayso_tools.media import REFUSED_BOOK, ConfirmAsk, MediaTool
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from test_books_skill import FakeBooksHost, _turn_call
@@ -224,3 +226,84 @@ def test_a_book_that_cannot_be_had_is_said(tmp_path: Path, monkeypatch: pytest.M
     status = AccountBookPlayer(tool, caller.target).start(BookSummary(book_id, "Harbor Signal"))
     assert not status.playing and said in (status.problem or "")
     tool.account_books._writer.shutdown()  # its thread, which the raised error would keep alive
+
+
+# ------------------------------------------------------------------ a book that is also an audiobook
+
+
+class AudioShelf:
+    """One audiobook, of the same name as the book in the folder. ``heard``: (percent, when), None for never started."""
+
+    def __init__(self, heard: tuple[float, float] | None) -> None:
+        self.heard = heard
+
+    def search(self, query: str, limit: int = 4) -> list[AbsBook]:
+        return [AbsBook("li_1", "Harbor Signal", "M. Verne")]
+
+    def progress(self, item_id: str) -> tuple[float, float] | None:
+        return self.heard
+
+
+def _both(tmp_path: Path, *, heard: tuple[float, float] | None, read: bool = True) -> tuple[MediaTool, RecordingCaller, str]:
+    tool, caller, shelf, book_id = _reading(tmp_path)
+    if read:
+        shelf.save_progress("eb-" + book_id.removeprefix("dir-"), chapter_index=1, sentence_index=0, total_chapters=2, pct=40.0)
+    tool.config = replace(tool.config, audiobooks=True)
+    tool.abs = AudioShelf(heard)  # type: ignore[assignment]
+    return tool, caller, book_id
+
+
+def _ask_for(tool: MediaTool, caller: RecordingCaller, said: str, **args: object) -> object:
+    return tool.run({"action": "play", "query": "Harbor Signal", **args}, said=said, caller=caller.target,
+                    room_hint=caller.target.room, may_play_audiobooks=True, may_hear_owner=True)
+
+
+def _agreed(tool: MediaTool, caller: RecordingCaller, ask: ConfirmAsk) -> object:
+    return tool.run(ask.confirm[1], caller=caller.target, may_play_audiobooks=True, may_hear_owner=True)
+
+
+def test_read_me_is_the_book_and_the_audiobook_is_the_audiobook(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    tool, caller, book_id = _both(tmp_path, heard=(12.0, time.time()))
+    played: list[str] = []
+    monkeypatch.setattr(tool, "_start_book", lambda item_id, *_a, **_k: played.append(item_id) or "audio")
+    _ask_for(tool, caller, "read me Harbor Signal")
+    assert [s.url.startswith("/stream/") for s in caller.played] == [True] and played == []
+    assert tool.account_books.get(book_id) is not None
+    _ask_for(tool, caller, "play the audiobook of Harbor Signal")
+    assert played == ["li_1"] and len(caller.played) == 1
+
+
+def test_with_both_the_one_used_last_is_offered_and_both_places_are_said(tmp_path: Path) -> None:
+    tool, caller, book_id = _both(tmp_path, heard=(12.0, time.time() - 30 * 86400))
+    ask = _ask_for(tool, caller, "play Harbor Signal")
+    assert isinstance(ask, ConfirmAsk) and caller.played == []
+    assert "40 percent in the book from today" in ask and "12 percent in the audiobook from 30 days ago" in ask
+    assert ask.confirm[1]["_exact"].kind == "ebook" and "go on with the book" in ask
+    _agreed(tool, caller, ask)
+    assert len(caller.played) == 1 and tool.account_books.get(book_id) is not None
+
+
+def test_an_audiobook_listened_to_since_is_offered_instead(tmp_path: Path) -> None:
+    tool, caller, _ = _both(tmp_path, heard=(12.0, time.time() + 60))
+    ask = _ask_for(tool, caller, "play Harbor Signal")
+    assert isinstance(ask, ConfirmAsk) and ask.confirm[1]["_exact"].kind == "audiobook" and "go on with the audiobook" in ask
+
+
+def test_with_neither_started_it_is_only_asked_which(tmp_path: Path) -> None:
+    tool, caller, _ = _both(tmp_path, heard=None, read=False)
+    out = _ask_for(tool, caller, "play Harbor Signal")
+    assert not isinstance(out, ConfirmAsk) and "Which would you like" in str(out) and caller.played == []
+
+
+def test_the_owners_book_is_not_looked_up_for_anybody_else_or_started_unasked(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    tool, caller, _ = _both(tmp_path, heard=(12.0, time.time()), read=False)
+    ask = _ask_for(tool, caller, "read me Harbor Signal")
+    assert isinstance(ask, ConfirmAsk) and "haven't started" in ask and caller.played == []
+    refused = tool.run(ask.confirm[1], caller=caller.target, may_play_audiobooks=True, may_hear_owner=False)
+    assert refused == REFUSED_BOOK and caller.played == []
+    played: list[str] = []
+    monkeypatch.setattr(tool, "_start_book", lambda item_id, *_a, **_k: played.append(item_id) or "audio")
+    tool.run({"action": "play", "query": "Harbor Signal"}, said="read me Harbor Signal", caller=caller.target,
+             may_play_audiobooks=True, may_hear_owner=False)
+    assert played == ["li_1"] and caller.played == []  # the household's audiobook, and no book of the owner's
