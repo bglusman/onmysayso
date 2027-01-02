@@ -351,3 +351,19 @@ def broken(page: Page, pattern: str) -> Iterator[None]:
 
 def body(answer: APIResponse) -> Any:
     return json.loads(answer.text())
+
+
+SITE = Path(__file__).parents[4] / "site"
+SITE_AT = "http://site.invalid/"
+
+
+def serve_site(context: BrowserContext) -> None:
+    """The website's folder as it is published, and nothing else: no request leaves this machine."""
+    def serve(route: Any) -> None:
+        url = route.request.url
+        file = SITE / (url.removeprefix(SITE_AT).partition("?")[0].partition("#")[0] or "index.html")
+        if url.startswith(SITE_AT) and file.is_file():
+            route.fulfill(path=file)
+        else:
+            route.abort()
+    context.route("**/*", serve)

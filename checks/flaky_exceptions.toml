@@ -16,3 +16,11 @@ reason = "Needs Playwright browsers installed (covered by the admin-browser CI j
 [[exception]]
 pattern = "apps/household-admin/tests/browser/test_what_people_do.py"
 reason = "Needs Playwright browsers installed (covered by the admin-browser CI job in Chromium, Firefox, and WebKit)."
+
+[[exception]]
+pattern = "apps/household-admin/tests/browser/test_contrast.py"
+reason = "Needs Playwright browsers installed (covered by the admin-browser CI job, and by the website job when only the site changes)."
+
+[[exception]]
+pattern = "apps/household-admin/tests/browser/test_site_for_everybody.py"
+reason = "Needs Playwright browsers installed (covered by the admin-browser CI job, and by the website job when only the site changes)."

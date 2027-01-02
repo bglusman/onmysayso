@@ -219,3 +219,38 @@ def test_the_focus_is_somewhere_after_signing_in_and_after_pairing(house: House,
     device = visit(house.address, size=PHONE, trace=False).come(f"/pair#{me.page.locator('.the-code').inner_text()}")
     device.button("Let it in").click()
     expect(device.page.get_by_role("heading", name="Robins phone is in.")).to_be_focused()
+
+
+def test_a_code_that_ran_out_is_made_again_without_typing_again(house: House, visit: Visit) -> None:
+    """2.2.1: fifteen minutes are over. What was typed is still there, and one press makes a new code."""
+    me = visit(house.address).come("/rooms/new", house.key())
+    me.button("Go on").click()
+    me.page.get_by_label("What should it be called?").fill("Bedroom")
+    me.page.get_by_label("Which room is it in?").fill("bedroom")
+    me.page.get_by_label("Its name on your network").fill("voice-bedroom.local")
+    me.button("Go on").click()
+    me.button("Go on").click()
+    me.button("Make the code").click()
+    me.agree()
+    first = me.page.locator(".the-code").inner_text()
+    waiting = house._call("satellites.waiting", {}).result["waiting"]
+    house.elsewhere("satellites.cancel_code", id=waiting[0]["id"])  # gone, as one whose time is over is
+    expect(me.page.locator("#toasts")).to_contain_text("The code was not used in time.")
+    expect(me.page.locator(".summary")).to_contain_text("Bedroom")
+    me.button("Make the code").click()
+    me.agree()
+    expect(me.page.locator(".the-code")).not_to_have_text(first)
+
+
+def test_a_tried_script_is_said_in_one_sentence_and_stays_a_table_on_a_phone(house: House, visit: Visit) -> None:
+    me = visit(house.address, size=PHONE).come("/behaviour/unsure_wake", house.key())
+    me.page.get_by_text("Write your own").click()
+    me.page.get_by_label("The script").fill('function decide(facts)\n    return delegate("builtin", facts)\nend\n')
+    me.button("Try it").click()
+    said = me.page.locator("main [role=status].sr:not([data-heard])")
+    expect(said).to_have_text(re.compile(r"^Tried in \d+ situations\. 0 differ from the built-in rule\.$"))
+    assert me.page.locator(".tries[aria-live], .tries [aria-live]").count() == 0
+    table = me.page.get_by_role("table", name="What it would do")
+    assert table.evaluate("(t) => getComputedStyle(t).display") == "block"  # a phone, where the roles are needed
+    for role in ("rowgroup", "row", "columnheader", "rowheader", "cell"):
+        assert table.locator(f"[role={role}]").count() > 0, role
