@@ -23,7 +23,7 @@ from onmysayso_voice.transport.fake import FakeTransport, StubBrain, StubSynthes
 from onmysayso_voice.transport import core as transport_core
 from onmysayso_voice.transport.child_training import ChildTraining
 from onmysayso_voice.transport.core import UNTOLD_FAILED, UNTOLD_RESULT, WAITING_TEXT, _company, _SpeakerState, spoken_times
-from onmysayso_voice.transport.raw_audio import CallAudioLog
+from onmysayso_voice.transport.raw_audio import CallAudioLog, RawAudioCapture, last_sound
 from onmysayso_voice.transport.segment import LEAD_MS
 from onmysayso_voice.transport.types import TransportCapabilities, TurnCheck
 
@@ -3673,3 +3673,27 @@ def test_go_on_is_held_for_somebody_who_joins_as_it_is_about_to_be_read():
 def test_listeners_have_a_name_only_while_everybody_there_is_known():
     assert _company(("a", "b")) == _company(("a", "b")) != _company(("a",))
     assert _company(()) is None and _company(None) is None and _company(("?", "a")) is None
+
+
+def test_only_a_microphones_sound_counts_as_sound_written(tmp_path):
+    root = tmp_path / "raw"
+    assert last_sound(str(root)) == ("missing", None)
+    call = CallAudioLog(str(root), 16000)
+    call.reply.write(b"\x01\x02" * 100)  # what the assistant said proves nothing about the microphone
+    mic = RawAudioCapture(str(call.path), "alex")
+    mic.write(bytes(200))  # a microphone that may not be used gives only silence
+    call.reply.close()
+    mic.close()
+    assert last_sound(str(root)) == ("none", None)
+    later = RawAudioCapture(str(call.path), "alex")
+    later.write(b"\x01\x02" * 100)
+    later.close()
+    os.utime(later.path, (1_000_000, 1_000_000))
+    os.utime(mic.path, (2_000_000, 2_000_000))  # newer, but silent
+    assert last_sound(str(root)) == ("saved", 1_000_000)
+    call.close()
+    root.chmod(0)
+    try:
+        assert last_sound(str(root)) == ("unknown", None)
+    finally:
+        root.chmod(0o700)

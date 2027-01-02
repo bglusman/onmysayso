@@ -249,3 +249,17 @@ def test_every_control_has_a_name_that_starts_with_its_words(served: Served, tmp
 def test_a_name_without_the_words_would_be_caught(served: Served, tmp_path: Path) -> None:
     page = broken(tmp_path, "ui.js", "about ? `${words}: ${about}` : label", "about || label")
     assert unspoken(run(served, "names", page, paths=["/models"]))
+
+
+@pytest.mark.parametrize(("sound", "says"), [("saved", "Last sound written"), ("none", "No sound has been written yet."),
+                                             ("missing", "The recording folder was not found on this computer."),
+                                             ("unknown", "This page cannot see the recording folder")])
+def test_the_page_of_a_satellite_that_records_says_what_was_written(served: Served, monkeypatch: pytest.MonkeyPatch, sound: str, says: str) -> None:
+    home, _ = served
+    file = home.folder / "satellites" / "kitchen-speaker.toml"
+    file.write_text(file.read_text() + '\n[recording]\nenabled = true\nconsent = true\ndir = "/nowhere"\n')
+    told = home.live.satellites
+    monkeypatch.setattr(home.live, "satellites", lambda ids: {i: {**s, "sound": sound, "last_sound": 1_000_000.0 if sound == "saved" else None, "last_seen": 1_000_000.0}
+                                                              for i, s in told(ids).items()})
+    text = run(served, "look", path="/rooms/kitchen-speaker")["text"]
+    assert "Last turn heard" in text and says in text

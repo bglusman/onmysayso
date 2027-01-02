@@ -2073,6 +2073,9 @@ def test_debug_recording_dir_creation_and_check_report_mode(tmp_path: Path, monk
     # run (create=True) creates it with 0700
     assert check_recording(env, cfg=cfg, create=True).enabled
     assert stat.S_IMODE(missing.stat().st_mode) == 0o700
+    monkeypatch.setenv("ONMYSAYSO_RAW_AUDIO_DIR", str(missing))
+    monkeypatch.setenv("ONMYSAYSO_RAW_AUDIO_ACCOUNT", RINA_ID)
+    assert recording_line(cfg=cfg).endswith("no sound written there yet")
     # Existing 0755 dir fails both check_recording and recording_line, and is NOT silently chmodded
     open_dir = tmp_path / "open-calls"
     open_dir.mkdir(mode=0o755)

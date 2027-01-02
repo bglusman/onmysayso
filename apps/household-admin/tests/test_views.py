@@ -28,6 +28,7 @@ from household_admin.words import CAPS, SENSITIVE
 from onmysayso_infra.probes import FileStat, HttpOutcome, TcpOutcome
 from onmysayso_tools.about import ABOUTS, PLANNED, About, Proof, Switch, abouts
 from onmysayso_voice.speakerid.access import HIGH_HARM, Cap
+from onmysayso_voice.transport.raw_audio import CallAudioLog, RawAudioCapture
 
 # ------------------------------------------------------------------ skills describe themselves
 
@@ -648,3 +649,27 @@ def test_the_skills_page_shows_announcements_off_when_home_assistant_alone_speak
 def test_the_skills_page_lists_conversions_and_sums(page: Page) -> None:
     listed = {s["name"]: s for s in page.op("skills.list")["result"]["skills"]}
     assert listed["calculator"]["title"] == "Conversions and sums" and listed["calculator"]["examples"]
+
+
+def test_a_satellite_that_records_shows_when_sound_was_last_written(real: Home, tmp_path: Path) -> None:
+    folder = tmp_path / "calls"
+    file = real.folder / "satellites" / "kitchen-speaker.toml"
+    page = real.owner()
+
+    def kitchen() -> dict[str, Any]:
+        return next(s for s in page.op("satellites.list")["result"]["satellites"] if s["id"] == "kitchen-speaker")
+
+    assert (kitchen()["sound"], kitchen()["last_sound"]) == ("", None)  # not asked to record
+    file.write_text(file.read_text() + f'\n[recording]\nenabled = true\nconsent = true\ndir = "{folder}"\n')
+    assert kitchen()["sound"] == "missing" and kitchen()["records"] is True
+    call = CallAudioLog(str(folder), 16000)
+    mic = RawAudioCapture(str(call.path), "maya")
+    assert kitchen()["sound"] == "none"
+    mic.write(b"\x01\x02" * 100)
+    mic.close()
+    call.close()
+    os.utime(mic.path, (1_000_000, 1_000_000))
+    assert (kitchen()["sound"], kitchen()["last_sound"]) == ("saved", 1_000_000)
+    shutil.rmtree(folder)
+    assert (kitchen()["sound"], kitchen()["last_sound"]) == ("missing", None)
+    assert kitchen()["last_seen"] is not None

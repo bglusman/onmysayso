@@ -166,6 +166,49 @@ WAV_HEADER = 44  # what ``wave`` writes before PCM samples
 FORGET_LOOKS_BACK = 600 * 2 * SAMPLE_RATE  # bytes: how far back a request to be forgotten is looked for
 
 
+SOUND_LOOKS_BACK = 600 * 2 * SAMPLE_RATE  # bytes: how much of the end of a track is looked through for sound
+
+
+def _has_sound(track: Path) -> bool:
+    """Whether the end of ``track`` holds anything but silence."""
+    with track.open("rb") as read:
+        end = read.seek(0, os.SEEK_END)
+        first = max(WAV_HEADER, end - SOUND_LOOKS_BACK)
+        while end > first:
+            start = max(first, end - (1 << 20))
+            read.seek(start)
+            chunk = read.read(end - start)
+            if chunk.count(0) != len(chunk):
+                return True
+            end = start
+    return False
+
+
+def last_sound(directory: str) -> tuple[str, float | None]:
+    """What the files in a recording folder prove: ("saved", when a microphone's sound was last written), ("none", None),
+    ("missing", None) when the folder is not there, or ("unknown", None) when it cannot be looked into. Replies do not count."""
+    tracks: list[tuple[float, Path]] = []
+    try:
+        for call in Path(directory).iterdir():
+            if not _CALL_DIR.fullmatch(call.name):
+                continue
+            try:
+                with (call / "events.jsonl").open(encoding="utf-8") as events:
+                    reply = json.loads(events.readline())["reply_file"]
+                tracks += [(t.lstat().st_mtime, t) for t in call.iterdir() if _CALL_WAV.fullmatch(t.name) and t.name != reply]
+            except (FileNotFoundError, ValueError, KeyError):
+                continue  # pruned just now, or only just being made
+        for written, track in sorted(tracks, reverse=True):
+            if _has_sound(track):
+                return "saved", written
+    except FileNotFoundError:
+        return "missing", None
+    except OSError as exc:
+        log.warning("could not look for recorded sound in %s: %s", directory, exc)
+        return "unknown", None
+    return "none", None
+
+
 class RawAudioCapture:
     def __init__(self, directory: str, identity: str, sample_rate: int = SAMPLE_RATE) -> None:
         root = Path(directory)
@@ -197,8 +240,21 @@ class RawAudioCapture:
             self._file.close()
             raise
         self._bytes = 0
-        self.failed = False
+        self._failed = False
         log.warning("raw audio capture started identity=%s path=%s", identity, self.path)
+
+    @property
+    def failed(self) -> bool:
+        """Writing failed, or the file is no longer where it was made (deleted or moved): what is written then is lost."""
+        if not self._failed and not self._file.closed:
+            try:
+                there = os.path.samestat(os.stat(self.path), os.fstat(self._file.fileno()))
+            except OSError:
+                there = False
+            if not there:
+                self._failed = True
+                log.warning("raw audio file is gone, capture stopped path=%s", self.path)
+        return self._failed
 
     def write(self, pcm: bytes) -> None:
         """Best effort: a full disk stops the capture and never the call."""
@@ -208,7 +264,7 @@ class RawAudioCapture:
         try:
             self._stream.writeframesraw(data)
         except OSError as exc:
-            self.failed = True
+            self._failed = True
             log.warning("raw audio write failed, capture stopped path=%s: %s", self.path, exc)
             return
         self._bytes += len(data)

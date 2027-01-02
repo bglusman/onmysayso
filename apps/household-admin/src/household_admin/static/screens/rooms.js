@@ -76,10 +76,18 @@ function detail(s, data) {
       form([h("div.fields", {}, field(s.kind === "voice" ? "Seconds it waits for you to speak" : "Seconds it goes on listening after an answer", after), field("Longest conversation, in seconds", longest, "After that it wants to hear its name again."), field("How long it waits when you pause", pause, "In seconds (0.3 to 3). Changing this needs an up-to-date satellite. Higher gives you more time to finish a sentence. Where it tells voices apart, it only waits longer when a sentence trails off and what follows lasts a second or more."))],
         () => set("satellites.set_listening", { after_answer_s: Number(after.value), conversation_max_s: Number(longest.value), turn_silence_s: Number(pause.value) }))),
     part("Privacy here", {}, pick("What is said here is", "privacy", [["normal", "Ordinary", "People can still say “off the record”."], ["private", "Private from the start", "Kept for the person alone, and not sent to the second (online) chat model or the online decision model. Saying “private” aloud does only the first. The main chat model still gets the words."], ["off_the_record", "Never kept", "Nothing said here is saved, and it is not sent to the second (online) chat model or the online decision model. Saying “off the record” aloud does only the first. The main chat model still gets the words."]], s.privacy, (mode) => set("satellites.set_privacy", { mode })),
-      h("p", {}, s.records ? [chip("some", "Records sound"), " The sound of this room is written to files. Everybody who can be heard has to agree. It is switched off in its settings file."] : "It does not record the sound of the room.")),
+      h("p", {}, s.records ? [chip("some", "Records sound"), " The sound of this room is written to files. Everybody who can be heard has to agree. It is switched off in its settings file."] : "It does not record the sound of the room."),
+      s.records && s.sound && h("p", {}, s.last_seen ? `Last turn heard ${ago(s.last_seen)}. ` : "No turn heard yet, as far as this page knows. ", soundSays(s))),
     s.version_state !== "unknown" && part("Version", {}, h("p", {}, chip(s.version_state === "same" ? "yes" : "some", s.version_says))),
     part("Settings file and farewell", {}, h("div.actions", {}, s.settings_here && goto("See its settings file", `/settings/file/${s.id}`), button("Remove this satellite", async () => { if (await set("satellites.remove", {})) window.SaySoPage.go("/rooms"); }, { kind: "danger", key: "remove" })))),
   ];
+}
+
+function soundSays(s) {
+  if (s.sound === "saved") return `Last sound written ${ago(s.last_sound)}.`;
+  if (s.sound === "none") return "No sound has been written yet.";
+  if (s.sound === "missing") return "The recording folder was not found on this computer. It may have been deleted, or the satellite may run on another computer.";
+  return "This page cannot see the recording folder, so it does not know when sound was last written.";
 }
 
 // ---- adding one, step by step

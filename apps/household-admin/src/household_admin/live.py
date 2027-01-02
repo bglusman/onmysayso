@@ -28,6 +28,7 @@ from onmysayso_tools.ha import HaClient, HaError
 from onmysayso_tools.home import LOCK_DOMAINS
 from onmysayso_tools.skill_spec import Skill
 from onmysayso_voice.speakerid.policy import Policy, ProfileStore, changing, close_map, load_pending_clear, record_pending_clear
+from onmysayso_voice.transport.raw_audio import last_sound
 
 from household_admin.core import LOCAL_SCENES_DIR, MARKED_MOMENTS_DIR, REQUEST_LOG_DIR, HouseholdConfig
 from household_admin.files import read_json
@@ -135,13 +136,25 @@ class RealLive:
         """All that can be known from here is when a satellite last wrote something into the record of requests."""
         if (records := self._records()) is None:
             return {i: {"state": "unknown", "says": NOT_VISIBLE, "last_seen": None, "muted": None, "playing": "",
-                        "version_state": "unknown", "version_says": "not known"} for i in ids}
+                        "version_state": "unknown", "version_says": "not known", **self._sound(i)} for i in ids}
         last: dict[str, float] = {}
         for turn in self._turns(records):
             device = str(turn.get("device_id") or "")
             last[device] = max(last.get(device, 0.0), _when(turn))
         return {i: {"state": "unknown", "says": "No news of it", "last_seen": last.get(i), "muted": None, "playing": "",
-                    "version_state": "unknown", "version_says": "not known"} for i in ids}
+                    "version_state": "unknown", "version_says": "not known", **self._sound(i)} for i in ids}
+
+    def _sound(self, device_id: str) -> dict[str, Any]:
+        """For a satellite set to record: what its folder on this computer proves. "": it is not set to record."""
+        text = self._ws.current().draft.satellites.get(device_id)
+        try:
+            recording = satellite_config(tomllib.loads(text)).recording if text is not None else None
+        except ValueError:
+            recording = None
+        if recording is None or not recording.enabled:
+            return {"sound": "", "last_sound": None}
+        state, written = last_sound(recording.dir) if os.path.isabs(recording.dir) else ("unknown", None)
+        return {"sound": state, "last_sound": written}
 
     def _satellite_people(self, device_id: str) -> Any | None:
         text = self._ws.current().draft.satellites.get(device_id)

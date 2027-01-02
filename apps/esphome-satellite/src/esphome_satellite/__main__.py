@@ -24,7 +24,7 @@ from aioesphomeapi.core import APIConnectionError
 from onmysayso_protocol.messages import room_name_problem
 from onmysayso_client.core_brain import CoreBrain
 from onmysayso_client.playback import is_audio_input_format
-from onmysayso_client.recording import check_recording_creatable, check_recording_env
+from onmysayso_client.recording import check_recording_creatable, check_recording_env, last_sound_words
 from onmysayso_client.settings import ConfigError, secret
 from onmysayso_client.wyoming_client import WyomingError, WyomingSynthesizer, WyomingTranscriber
 from esphome_satellite.config import Config, load_config
@@ -92,7 +92,7 @@ async def check(cfg: Config) -> int:
         on = check_recording_env(env, log=logging.getLogger("esphome_satellite")).enabled
         if on:
             check_recording_creatable(env[DIR_ENV].strip())
-        report(True, "recording is ON" if on else "recording is off")
+        report(True, f"recording is ON; {last_sound_words(env[DIR_ENV].strip())}" if on else "recording is off")
     except ConfigError as e:
         report(False, str(e))
     if cfg.people is not None:
