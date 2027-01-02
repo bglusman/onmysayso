@@ -194,6 +194,7 @@ SATELLITE: dict[str, Kind] = {
     "people.accounts": N, "people.accounts.*": more(set_to_something, "The saved voice “{key}” counts as {after} at {where}."), "people.newcomers": N,
     "people.newcomers.*": more(set_to_something, "“{key}” may be introduced aloud at {where}, and then counts as {after}."),
     "people.children": more(fewer, "Somebody no longer counts as a child at {where}.", default=[]), "people.still_learning": more(on, "{where} believes a name when the voice is near enough. That is easier to fool.", default=False),
+    "people.sounds_alike": more(fewer, "People who sound alike are told apart with less certainty at {where}.", default=[]),
     "people.private_phrases": open_(fewer, "{where} learns from more of what is said.", default=[]),
     "people.default_kind": more(along("child", "teen", "adult"), "New people introduced aloud at {where} start with more rights.", default="adult", told=True),
     "people.change_kind_s": more(up, "The introducer has longer to change a new person’s kind by voice at {where}.", default=30.0),
