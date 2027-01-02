@@ -448,7 +448,7 @@ def target_context(
 
 def is_chat_tool(skill: Skill) -> bool:
     """Whether a chat model may be offered ``skill`` and call it."""
-    return skill.tool is None and skill.chat_tool
+    return skill.tool is None and skill.chat_tool and not skill.router_only
 
 
 def skill_refusal(
@@ -533,14 +533,16 @@ def dispatch_skill(
     if skill.tool is not None:
         if skill.tool not in TOOL_CAP:
             return SkillResult(SkillStatus.FAILED, reason=f"failed: unknown target tool {skill.tool!r}")
-        out = plain(dispatch_tool(  # said as it is, and not read by the model
-            skill.tool,
-            dict(args),
-            ctx,
-            decision=decision,
-            still_valid=still_valid,
-            retry_on_miss=skill.retry_on_miss,
-        ))
+        def call(call_args: dict[str, Any]) -> str:  # said as it is, and not read by the model
+            return plain(dispatch_tool(skill.tool or "", call_args, ctx, decision=decision, still_valid=still_valid,
+                                       retry_on_miss=skill.retry_on_miss))
+
+        if skill.through is not None:
+            result = skill.through(args, ctx, call)
+            if result.status is SkillStatus.OK:
+                _note_source(skill, ctx.outside)
+            return result
+        out = call(dict(args))
         if went_wrong(out):
             status = SkillStatus.REFUSED if str(out).startswith("refused") else SkillStatus.FAILED
             return SkillResult(status, value=out, reason=str(out))
