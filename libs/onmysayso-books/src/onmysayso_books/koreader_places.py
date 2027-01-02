@@ -5,6 +5,7 @@ reading passes it."""
 from __future__ import annotations
 
 import json
+import logging
 import time
 from collections.abc import Callable
 from pathlib import Path
@@ -12,11 +13,12 @@ from typing import Any
 
 from onmysayso_books.booklore import DEFAULT_SAVE_INTERVAL_S
 from onmysayso_books.epub import Book
-from onmysayso_books.place import KoreaderSync, PlaceNotFoundError, TextPlace, partial_md5, position_to_xpointer
+from onmysayso_books.place import KoreaderSync, PlaceError, PlaceNotFoundError, TextPlace, partial_md5, position_to_xpointer
 from onmysayso_books.sources import Bookmark, Place, place_at, place_of
 from onmysayso_books.speak import write_private_bytes
 
 MAX_KNOWN = 500
+log = logging.getLogger(__name__)
 
 
 class KoreaderPlaces:
@@ -51,6 +53,14 @@ class KoreaderPlaces:
         except PlaceNotFoundError:
             return None
 
+    def _seen_at(self, path: Path) -> Any:
+        """``_remote`` for starting to read, which a place that cannot be looked up never stops."""
+        try:
+            return self._remote(path)
+        except (PlaceError, OSError) as exc:
+            log.warning("could not look up the KOReader place: %s", type(exc).__name__)
+            return None
+
     def look(self, book_id: str, path: Path) -> dict[str, Any] | None:
         """``{pct, at, finished}`` of this file's place, None when the login has none."""
         if (remote := self._remote(path)) is None:
@@ -64,19 +74,22 @@ class KoreaderPlaces:
         the one read here: when they are not one EPUB, the KOReader place is only read, by percentage, never written
         (a position KOReader can go to cannot be said for it)."""
         if original != path or path.suffix.lower() != ".epub":
-            remote = self._remote(original)
+            remote = self._seen_at(original)
             if remote is None or restart:
                 return own
             return Bookmark(place_at(book, remote.percentage * 100.0), own.save_at, restart=False)
         digest = partial_md5(path)
-        remote = self._remote(path)
+        remote = self._seen_at(path)
         again = restart or bool(self._data()["again"].get(digest))
         if restart:
             self._keep("again", digest, True)
         start = own.start
         if remote is not None and not again:
-            here = self.sync.get(path)
-            start = place_of(book, here.chapter_index, here.paragraph, here.char)
+            try:
+                here = self.sync.get(path)
+                start = place_of(book, here.chapter_index, here.paragraph, here.char)
+            except (PlaceError, OSError) as exc:
+                log.warning("could not use the KOReader place: %s", type(exc).__name__)
         last = [self._clock()]
 
         def write(place: Place, final: bool, finished: bool, restarting: bool) -> bool | None:

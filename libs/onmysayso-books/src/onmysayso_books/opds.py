@@ -15,7 +15,7 @@ from collections.abc import Iterator
 from dataclasses import replace
 from pathlib import Path
 
-from onmysayso_books.booklore import parse_book_query
+from onmysayso_books.booklore import match_books, parse_book_query
 from onmysayso_books.place import PlaceAuthError, PlaceError, PlaceResponseError, Transport, _default_transport, validate_server_url
 from onmysayso_books.shelf import EbookShelf
 from onmysayso_books.sources import MAX_CACHED_BOOKS, OwnPlaces, ShelfBook, UnreadableBook, keep_last
@@ -35,6 +35,16 @@ _EPUB = "application/epub+zip"
 # What can be read, best first, and the file it is kept as. MOBI and AZW3 are read here, or converted (``convert``).
 _FORMATS = {_EPUB: ".epub", "application/x-mobipocket-ebook": ".mobi", "application/vnd.amazon.ebook": ".azw3"}
 LISTING_KEPT_S = 600.0
+
+
+def _search_terms(title: str, query: str) -> list[str]:
+    """What to ask a catalog's search for, until something that matches comes back. Its search takes the words as written,
+    so "and" and "&", a leading article and punctuation are tried other ways, and at last the longest words alone."""
+    bare = re.sub(r"^(?:the|a|an)\s+", "", title.strip(), flags=re.IGNORECASE)
+    marked = re.sub(r"\band\b", "&", bare, flags=re.IGNORECASE)
+    spelled = " ".join(bare.replace("&", " and ").split())
+    words = sorted((w for w in re.findall(r"[^\W_]+", bare) if len(w) > 3), key=len, reverse=True)
+    return list(dict.fromkeys(t for t in (title, query, bare, marked, spelled, *words[:3]) if t.strip()))
 
 
 class OpdsSource(OwnPlaces):
@@ -162,9 +172,12 @@ class OpdsSource(OwnPlaces):
         else:
             title, author = parse_book_query(query)
             template = re.sub(r"\{[^{}]*\?\}", "", template)  # the parameters that may be left out
-            for terms in dict.fromkeys((title or author, query)):
+            for terms in _search_terms(title or author, query):
                 url = self._ours(self.url, template.replace("{searchTerms}", urllib.parse.quote(terms, safe="")))
-                if url is not None and (found := self._collect(url, into_sections=False)):
+                if url is None:
+                    break
+                found.update(self._collect(url, into_sections=False))
+                if match_books([ShelfBook(i, e[1], e[2]) for i, e in found.items()], query):  # type: ignore[misc,arg-type]
                     break
         self._seen.update(found)
         return [self._listed(book_id, entry) for book_id, entry in found.items()]

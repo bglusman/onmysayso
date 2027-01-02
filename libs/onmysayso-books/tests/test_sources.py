@@ -10,6 +10,8 @@ import pytest
 from books_fakes import make_epub3
 from fake_booklore import FakeBooklore
 from onmysayso_books.booklore import BookloreClient
+from onmysayso_books.mobi import read_book
+from onmysayso_books.place import PlaceResponseError
 from onmysayso_books.shelf import EbookShelf
 from onmysayso_books.sources import (
     MAX_CACHED_BOOKS,
@@ -203,3 +205,20 @@ def test_a_place_known_only_by_percentage_is_written_only_once_it_is_passed(tmp_
         written = fake.books["1"]["epubProgress"]["percentage"]
         assert written >= 50.0, place
     assert fake.books["1"]["epubProgress"]["percentage"] > 60.0 and fake.books["1"]["epubProgress"]["cfi"]
+
+
+def test_a_booklore_place_that_cannot_be_read_does_not_stop_the_book_and_is_not_written_over(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    fake = FakeBooklore()
+    fake.add_book("1", _dto("The Harbor Bell", "A. Lantern", {"percentage": 50.0, "cfi": ""}),
+                  _book(tmp_path / "a.epub", "The Harbor Bell", "A. Lantern").read_bytes())
+    source = _booklore(tmp_path, fake)
+    path = source.fetch("bl-1")
+
+    def broken(_id: str) -> None:
+        raise PlaceResponseError("invalid percentage")
+
+    monkeypatch.setattr(source.client, "get_progress", broken)
+    mark = source.place("bl-1", path, read_book(path))
+    mark.save((1, 3), final=True)
+    assert mark.start == (0, 0) and mark.saved is False

@@ -330,7 +330,7 @@ def _parse_json_body(body: bytes, *, require_object: bool = False, allow_empty: 
 
 def _parse_remote_progress(body: bytes, fallback_document: str) -> RemoteProgress:
     payload = _parse_json_body(body, require_object=True)
-    if not payload:
+    if not payload or (payload.get("percentage") is None and not payload.get("progress")):  # never read: empty fields
         raise PlaceNotFoundError("book is not known on the sync server: both sides must have the exact same EPUB file")
     pct = _finite_float(payload.get("percentage"), "percentage (expected 0..1)")
     if not 0.0 <= pct <= 1.0:

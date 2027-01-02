@@ -219,3 +219,41 @@ def test_the_section_with_every_book_is_walked_alone_and_the_walk_is_kept(tmp_pa
     library, _ = _library(tmp_path, catalog)
     assert library.find("harbor bell") and library.find("harbor bell")
     assert catalog.asked == [ROOT, ROOT + "/catalog", ROOT]
+
+
+@pytest.mark.parametrize("said", ["heaven and earth grocery store", "the heaven & earth grocery store", "Heaven and Earth Grocery Store"])
+def test_a_title_written_with_a_sign_is_found_however_it_is_said(tmp_path: Path, said: str) -> None:
+    catalog = Catalog(tmp_path)
+    title = "The Heaven &amp; Earth Grocery Store"
+    hit = _feed(_entry(3, title, "J. Harbour", "/api/v1/opds/3/download"))
+
+    def search(method: str, url: str, headers: dict[str, str], body: bytes | None, timeout: float) -> HttpResponse:
+        parts = urllib.parse.urlsplit(url)
+        if parts.path != "/api/v1/opds/search":
+            return catalog(method, url, headers, body, timeout)
+        terms = urllib.parse.parse_qs(parts.query)["q"][0].lower()  # a search that takes the words as they are written
+        return HttpResponse(200, hit if terms in "the heaven & earth grocery store" else _feed(""))
+
+    library, source = _library(tmp_path, catalog)
+    source._transport = search
+    assert [b.title for b in library.find(said)] == ["The Heaven & Earth Grocery Store"]
+
+
+# What a server may answer for a book nobody has read, and what it may answer when something is wrong.
+NO_PLACE = [{"document": "x", "percentage": None, "progress": None}, {"document": "x", "device": None, "timestamp": None}]
+BROKEN = [{"percentage": "half"}, {"percentage": 7}]
+
+
+@pytest.mark.parametrize("answer", [*NO_PLACE, *BROKEN])
+def test_a_place_that_cannot_be_looked_up_never_stops_the_reading(tmp_path: Path, answer: dict) -> None:
+    def sync(method: str, url: str, headers: dict[str, str], body: bytes | None, timeout: float) -> HttpResponse:
+        assert method == "GET" or answer in NO_PLACE
+        return HttpResponse(200, json.dumps(answer).encode() if method == "GET" else b"{}")
+
+    library, _ = _library(tmp_path, Catalog(tmp_path), sync)  # type: ignore[arg-type]
+    [book] = library.find("harbor bell")
+    assert not book.started and (library.failed == ()) is (answer in NO_PLACE)
+    mark = library.open(book.book_id)[2]
+    assert mark.start == (0, 0)
+    mark.save((0, 5), final=True)
+    assert library.open(book.book_id)[2].start == (0, 5)

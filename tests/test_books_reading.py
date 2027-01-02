@@ -13,7 +13,7 @@ from pathlib import Path
 import pytest
 from onmysayso_books.place import PlaceError
 from onmysayso_books.sources import UnreadableBook
-from onmysayso_books.account import AccountShelf
+from onmysayso_books.account import AccountShelf, Found
 from onmysayso_books.shelf import EbookShelf
 from onmysayso_tools.audiobookshelf import AbsBook
 from onmysayso_books.sources import FolderSource, Library
@@ -307,3 +307,19 @@ def test_the_owners_book_is_not_looked_up_for_anybody_else_or_started_unasked(
     tool.run({"action": "play", "query": "Harbor Signal"}, said="read me Harbor Signal", caller=caller.target,
              may_play_audiobooks=True, may_hear_owner=False)
     assert played == ["li_1"] and caller.played == []  # the household's audiobook, and no book of the owner's
+
+
+@pytest.mark.parametrize("said", ["Heaven and Earth Grocery Store", "the heaven and earth grocery store"])
+def test_and_is_the_sign_in_a_title_so_one_clear_book_starts(said: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    book = BookSummary("1", "The Heaven & Earth Grocery Store: A Novel", pct=10.0)
+    host = FakeBooksHost([book])
+    monkeypatch.setattr(host, "find", lambda _q: [book])  # what the library found; how sure that is, is asked here
+    out = _say(f"read me {said}", host, FormStore())
+    assert isinstance(out, Executed) and _started(host) == [("start", "1")], out
+
+
+def test_and_finds_the_sign_for_the_speaker_tool_too(tmp_path: Path) -> None:
+    tool, caller, _shelf, _ = _reading(tmp_path)
+    tool.account_books.search = lambda _q: [Found("dir-1", "Salt & Tide", "X", started=True)]  # type: ignore[method-assign]
+    assert tool._owners_called("salt and tide", "", loose=False).item_id == "dir-1"
+    assert tool._owners_called("and tide", "", loose=True).item_id == "dir-1"

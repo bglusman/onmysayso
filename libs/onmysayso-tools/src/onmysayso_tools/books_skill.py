@@ -540,7 +540,8 @@ def _unreachable(host: BooksHost) -> str:
 
 
 def _plain_title(title: str) -> str:
-    return re.sub(r"^(?:the|a|an) ", "", " ".join(re.findall(r"[^\W_]+", title.lower())))
+    said = title.lower().replace("&", " and ").replace("'", "").replace("\u2019", "")
+    return re.sub(r"^(?:the|a|an) ", "", " ".join(re.findall(r"[^\W_]+", said)))
 
 
 def _look_up(host: BooksHost, query: str, matches: list[BookSummary]) -> Offer[BookSummary]:

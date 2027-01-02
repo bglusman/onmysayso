@@ -21,7 +21,7 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
-from onmysayso_books.booklore import BookloreClient, ReadingSession, match_books, resolve_book_place
+from onmysayso_books.booklore import BookloreClient, ReadingSession, _norm_text, match_books, resolve_book_place
 from onmysayso_books.convert import ConversionError, Converter
 from onmysayso_books.epub import Book, Sentence
 from onmysayso_books.mobi import MobiDrmError, MobiError, read_book
@@ -198,7 +198,11 @@ class BookloreSource(BookSource):
 
     def place(self, book_id: str, path: Path, book: Book, *, restart: bool = False) -> Bookmark:
         number = book_id.removeprefix("bl-")
-        progress = self.client.get_progress(number)
+        try:
+            progress = self.client.get_progress(number)
+        except PlaceError as exc:  # read from the beginning, and save nothing over a place that could not be seen
+            log.warning("could not look up the reading place: %s", type(exc).__name__)
+            return Bookmark((0, 0), lambda *_a: False, restart=False)
         resolved = resolve_book_place(path, progress)
         session = ReadingSession(self.client, number, path, resolved, started_at=time.time())
         here = resolved.place
@@ -338,8 +342,8 @@ class CalibreSource(OwnPlaces):
 
 
 def _same_book(book: ShelfBook) -> tuple[str, frozenset[str]]:
-    title = re.sub(r"^(?:the|a|an) ", "", " ".join(re.findall(r"[^\W_]+", book.title.lower())))
-    return title, frozenset(re.findall(r"[^\W_]+", book.author.lower()))
+    title = re.sub(r"^(?:the|a|an) ", "", _norm_text(book.title))
+    return title, frozenset(_norm_text(book.author).split())
 
 
 class Library:

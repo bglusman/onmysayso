@@ -383,7 +383,8 @@ def spoken_title(title: str) -> str:
 
 def _title_key(title: str) -> str:
     """The main title for an exact comparison: no shelf mark, subtitle, case, punctuation or leading article."""
-    return re.sub(r"^(?:the|a|an) ", "", _plain(re.split(r": | - | \(", spoken_title(title), maxsplit=1)[0]))
+    main = re.split(r": | - | \(", spoken_title(title), maxsplit=1)[0]
+    return re.sub(r"^(?:the|a|an) ", "", _plain(main.replace("&", " and ")))
 
 
 def _is_called(book: AbsBook, query: str) -> bool:
@@ -2379,7 +2380,7 @@ class MediaTool:
             return None
         wanted = _title_key(query.rpartition(" by ")[0] or query)
         exact = [h for h in hits if _title_key(h.title) in (wanted, _title_key(query))]
-        named = exact or ([h for h in hits if wanted and f" {wanted} " in f" {_plain(h.title)} "] if loose else [])
+        named = exact or ([h for h in hits if wanted and f" {wanted} " in f" {_plain(h.title.replace('&', ' and '))} "] if loose else [])
         return named[0] if len(named) == 1 else None
 
     def _read_owners(self, item_id: str, title: str, room: str, caller: CallerTarget, *, restart: bool = False) -> str:
