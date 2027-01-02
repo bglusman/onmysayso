@@ -22,7 +22,18 @@ else did it. By default a recognized voice does not get those rights.
   compare the two.
 - **What leaves the house:** private, off-the-record, guests' and children's turns do not go to the *second*, hosted model or to a hosted
   decision model. **The main chat model answers everybody:** if that one is hosted, everything said goes there.
-- **Reading web pages:** addresses inside your network are refused, also after a redirect.
+- **Reading web pages:** addresses inside your network are refused, also after a redirect. The assistant opens only an address that you said
+  in that request or that its own search returned in it, never one that the model wrote.
+- **Text from the web** (search results, pages, recipes from the recipe site) is given to the model marked as data. Once it has been read, the
+  other tools are closed for the rest of that turn, also for programs and skills: no device, lock, timer, memory, new search or tool of an
+  MCP server. What is left is the time, the weather, sums and unit conversions, opening a result of that search and reading on in a recipe that was found.
+  The core refuses this at each call, whatever the model wants. Your own recipe file closes nothing.
+- **Memory and the web:** once the model has seen what a memory search found, it sends no search and opens no page or outside recipe for the
+  rest of that turn. A small program that searched the memory is held to the same from its next call on. This is not counted across calls
+  that the model wrote in one step: of two programs started together, one may read the memory and the other the web. Neither has what the
+  other read.
+- **Later turns are ordinary ones,** with all their tools, because they do not hold that text: the conversation and the memory keep what you
+  asked and a note that it was answered from the web, not the answer. To ask more about it, the assistant has to look it up again.
 - **Scripts:** policy scripts and small programs run in a Lua sandbox with limits on steps and memory. A policy script that fails gets the
   most cautious answer. One that runs but is wrong is obeyed, also when it allows more than the built-in rule.
 - **Logs** are meant to hold times, lengths and tiers, not words. Two exceptions: a web address that was refused is logged with its host name,
@@ -47,8 +58,11 @@ else did it. By default a recognized voice does not get those rights.
 - **Recording does not stop** when somebody says "private" or "off the record". Those words change what is remembered and where it is sent.
 - **Private words are English.** The core recognises "private" and "off the record" (and "keep this private", "privately") **in English only**, and has no setting for other words. Said in another language, the turn is an ordinary one: it is remembered and sent like any other. For a microphone where that matters, set `"default_mode": "private"` (or `"off_the_record"`) on its device in `household.json`.
 - **What a model says or wants.** A web page can contain text meant to mislead the model. The limits on tools hold; the words of the answer
-  may still be wrong.
-- **`apps/ptt-demo` and `apps/ha-voice-shim`** are older programs with their own rules. The shim does not check who sends the `user` field:
+  may still be wrong. A page can also influence which of the other search results is opened next. What you repeat from an answer yourself is
+  taken as your own words, and answers that an earlier version stored in the memory are still there.
+- **What the model puts in a search.** The first search of a turn is written by the model from the whole conversation, so it can hold more of
+  it than you meant to look up.
+- **`apps/ptt-demo` and `apps/ha-voice-shim`** are older programs with their own rules; the closing of tools after text from the web is not in them. The shim does not check who sends the `user` field:
   keep it reachable from the voice agent only.
 - **Hosted services** you choose have their own terms about what they keep.
 

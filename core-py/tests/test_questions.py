@@ -10,6 +10,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from household.authority import dispatch_tool, offered_tools
 from household.policy import decide_turn
 from household.questions import FIRST_REPLIES, Questions, RoomQuestions, TennisScore, ai_question, parse_generated_question
+from onmysayso_tools.outside import TurnOutside
 
 START_NOTICE = "You have 8 seconds to start speaking on your turn before hesitation is called."
 
@@ -372,7 +373,7 @@ def test_private_and_revoked_turns_cannot_use_game():
     normal = decide_turn(ceiling="adult", user="p", mode="normal", guest_hint=False)
     private = decide_turn(ceiling="adult", user="p", mode="private", guest_hint=False)
     guest = decide_turn(ceiling="household", user=None, mode="normal", guest_hint=False)
-    ctx = SimpleNamespace(assistant=SimpleNamespace(questions=room))
+    ctx = SimpleNamespace(assistant=SimpleNamespace(questions=room), outside=TurnOutside())
     assert "questions_game" in {t.name for t in offered_tools(decision=normal, questions=room)}
     for decision in (private, guest):
         assert "questions_game" not in {t.name for t in offered_tools(decision=decision, questions=room)}
