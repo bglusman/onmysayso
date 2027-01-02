@@ -307,7 +307,7 @@ def _make_stub_ctx(
     assistant.mcp = mcp
     assistant.skills = None
     assistant.room = "office"
-    assistant.said = ""
+    assistant.said = "https://example.test/page"  # the one address that is opened here
     assistant.about_books = False
     assistant.offered_books = False
     ctx = ToolContext(

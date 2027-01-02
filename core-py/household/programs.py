@@ -28,6 +28,7 @@ from onmysayso_programs.types import ClockFn, ProgramLimits, ProgramResult, Wait
 from onmysayso_tools.home import HOME_TOOL, HomeTool
 from onmysayso_tools.logic import describe_duration
 from onmysayso_tools.outcome import Changed, Failed, Looked, LookupFailed, Malformed, Outcome, Unsure, Untried, went_wrong
+from onmysayso_tools.outside import plain
 from onmysayso_tools.tools import ToolContext
 from onmysayso_voice.speakerid.access import Cap
 
@@ -382,6 +383,8 @@ class CoreHostTools:
         refused = _room_refusal(self._ctx, args=args) if q is not None and name == getattr(q, "tool_name", None) else None
         out = refused if refused is not None else (self._call_later(name, args, later) if later is not None else dispatch_tool(
             name, args, self._ctx, decision=self._decision, still_valid=self._still_valid))
+        self._ctx.outside.next_step()  # the script has the result at once, and its next call may hold any of it
+        out = plain(out)
         if self._made is not None:
             self._made.append((name, args, out))
         if self._job is not None and self._job.later is not None and went_wrong(out):  # also a call that was running when the turn ended

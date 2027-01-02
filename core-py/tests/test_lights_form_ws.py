@@ -16,6 +16,7 @@ import pytest
 from evals.lights.fake_home import FakeHome
 from evals.lights.run import FakeDecisionClient, run_wired_eval
 from onmysayso_providers.opencode_go import OpenCodeGoError
+from onmysayso_tools.outside import TurnOutside
 from onmysayso_tools.form import (
     OPEN_FORM_TTL_S,
     ChoiceQuestion,
@@ -504,7 +505,7 @@ def test_generic_declarative_form_runs_ready_ask_and_handon_without_skill_coupli
     handons = HandOnCounter()
     key = FormKey("dev1", "Alice")
     dec = decide_turn(ceiling="adult", user="Alice", mode="normal", guest_hint=False)
-    ctx = SimpleNamespace(assistant=SimpleNamespace(mcp=None))
+    ctx = SimpleNamespace(assistant=SimpleNamespace(mcp=None), outside=TurnOutside())
     tlog = SimpleNamespace(ms={}, route={}, offered_tools=frozenset(), facts=None, running=None, acted_on=None, must_hear=False, handon_reason=None, mark=lambda _n: None)
 
     # HandOn records reason and returns None.

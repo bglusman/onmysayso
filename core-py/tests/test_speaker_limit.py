@@ -4,6 +4,7 @@ from pathlib import Path
 
 import pytest
 
+from onmysayso_tools.outside import TurnOutside
 from onmysayso_tools.home import HomeTool
 from onmysayso_voice.speakerid.access import PROFILES, Cap
 
@@ -58,7 +59,7 @@ def test_the_game_needs_the_local_answer_cap_when_offered_and_when_dispatched() 
         def run(self, _args):
             return "played"
 
-    ctx = type("Ctx", (), {"assistant": type("A", (), {"questions": Game()})()})()
+    ctx = type("Ctx", (), {"assistant": type("A", (), {"questions": Game()})(), "outside": TurnOutside()})()
 
     def play(caps: Cap) -> tuple[bool, str]:
         slot = SlotView(account="@a:example.org", state=SlotState.IDENTIFIED, person="Alex", ceiling="adult", caps=caps)
@@ -85,7 +86,7 @@ def test_guest_and_child_home_questions_are_refused_at_dispatch(decision) -> Non
     home = HomeTool(ha)
     home.names = [("Office light", "light"), ("Alex", "person"), ("Porch", "camera")]
     home.screen_names = []
-    ctx = type("Ctx", (), {"assistant": type("A", (), {"home": home})()})()
+    ctx = type("Ctx", (), {"assistant": type("A", (), {"home": home})(), "outside": TurnOutside()})()
     out = dispatch_tool("home_assistant", {"request": "where is Alex"}, ctx, decision=decision)
     assert out.startswith("refused") and ha.asked == []
     offered = [t for t in offered_tools(decision=decision, home=home) if t.name == "home_assistant"]

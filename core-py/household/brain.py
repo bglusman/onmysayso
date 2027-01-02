@@ -57,6 +57,7 @@ from onmysayso_tools.form import OPEN_FORM_TTL_S, FormKey, FormStore, HandOnCoun
 from onmysayso_tools.home import HOME_TOOL, NO_HOME_PROMPT, NO_HOME_REPLY, HomeTool, asks_home_control
 from onmysayso_tools.media import CallerTarget, HEARD_AFTER_S, MEDIA_TOOL, MediaTool, say_stopped
 from onmysayso_tools.outcome import Changed, Failed, Heard, Looked, Outcome
+from onmysayso_tools.outside import TurnOutside
 from onmysayso_tools.recipes import RecipeTool
 from onmysayso_tools.spotify import SpotifyClient
 from onmysayso_tools.logic import describe_timers, weather_say
@@ -435,6 +436,7 @@ class _TurnLog:
     model_asked: bool = False
     notes: list[str] = field(default_factory=list)
     tool_results: list[tuple[str, dict[str, Any], str]] = field(default_factory=list)
+    outside: TurnOutside = field(default_factory=TurnOutside)  # what this turn has read from the web or from memory
     socratic_action: str | None = None
     socratic_named: bool = False  # "stop learning mode", not a plain "stop"
     asked_first: bool = False
@@ -1101,6 +1103,7 @@ class HouseholdAgent(Agent):
                 guest=guest,
                 child=child,
                 person_visibility=decision.keeps_to_self,
+                outside=turn_log.outside,
             )
             if still_valid() and not cancel.is_set():
                 turn_log.offered_tools = frozenset(names)
@@ -1702,13 +1705,14 @@ class HouseholdAgent(Agent):
             last = step == self.max_steps - 1
             if mcp is not None:
                 mcp.next_step()
+            ctx.outside.next_step()
             if last:
                 tools = []
             elif still_valid():
-                tools = [x.schema() for x in offered_tools(decision=decision, home=home, programs=program_limits, questions=questions, listening=listening, media=media, recipes=recipes, mcp=mcp, skills=skills_reg, has_home=has_home, has_open_forecast=has_open_forecast)]
+                tools = [x.schema() for x in offered_tools(decision=decision, home=home, programs=program_limits, questions=questions, listening=listening, media=media, recipes=recipes, mcp=mcp, outside=ctx.outside, skills=skills_reg, has_home=has_home, has_open_forecast=has_open_forecast)]
             else:
                 tools = [
-                    x.schema() for x in offered_tools(decision=decision, home=home, programs=program_limits, questions=questions, listening=listening, media=media, recipes=recipes, mcp=mcp, skills=skills_reg, has_home=has_home, has_open_forecast=has_open_forecast)
+                    x.schema() for x in offered_tools(decision=decision, home=home, programs=program_limits, questions=questions, listening=listening, media=media, recipes=recipes, mcp=mcp, outside=ctx.outside, skills=skills_reg, has_home=has_home, has_open_forecast=has_open_forecast)
                     if cap_for_tool(x.name) == Cap.LOCAL_ANSWER
                 ]
             if self.assistant.thinking_first and skills_reg is not None:
@@ -3749,13 +3753,12 @@ class HouseholdBrain:
             return " ".join(f"{o.said[0].upper()}{o.said[1:].rstrip('.')}." for o in changed if o.said)
 
         def kept(reply: str, note: str = "") -> str:
-            """What later prompts repeat of this turn's reply: not what an MCP server said, which is untrusted. ``note``: what became of a
-            turn that was cut short."""
+            """What later prompts repeat of this turn's reply: not what an MCP server or the web said, which is untrusted. ``note``: what
+            became of a turn that was cut short."""
             whole = reply if note in reply else f"{reply} {note}".lstrip()
-            if turn_mcp is None:
-                return whole
             note = note or (turn_log.facts.report() if turn_log.facts is not None else "") or changes_made()  # a report holds both
-            return turn_mcp.kept(whole, [note] if note else [])
+            source = turn_mcp if turn_mcp is not None and turn_mcp.closed_by else turn_log.outside
+            return source.kept(whole, [note] if note else [])
 
         def spoken_event() -> Event:
             return Event(session_id=state.session_id, said_by=agent_user, kind="utterance", text=text, turn_id=turn_id,
@@ -4040,7 +4043,7 @@ class HouseholdBrain:
         if mic_key is not None:
             if ((oq_text := last_question(reply_text)) and vis == "household" and not decision.holds_private
                     and not turn_log.private_context and not turn_log.core_private_reply and not no_store and not guest
-                    and not forgetting.put and not forgetting.gone and not (turn_mcp is not None and (turn_mcp.put or turn_mcp.closed_by))  # not a server's words either
+                    and not forgetting.put and not forgetting.gone and not (turn_mcp is not None and (turn_mcp.put or turn_mcp.closed_by)) and not turn_log.outside.sources  # not a server's words either, or the web's
                     and not play_open and turn_log.route.get("via") != "unsure_wake"):  # "Was that for me?" is for whoever it was asked
                 self._open_question[mic_key] = _OpenQuestion(
                     oq_text, completed.at, turn_log.seen_by, decision.hosted_allowed and (agent._open_q is None or agent._open_q.hosted_ok),
@@ -4064,7 +4067,7 @@ class HouseholdBrain:
                 session_id=state.session_id,
                 said_by=said_by,
                 kind="assistant",
-                text=reply_text,
+                text=kept(reply_text),
                 turn_id=turn_id,
                 visibility=vis,
                 meta=dict(near),
