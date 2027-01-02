@@ -643,6 +643,35 @@ def _said_of_step(assistant: Any, turn_log: _TurnLog, facts: TurnFacts, direct_o
     return " ".join(filter(None, parts))
 
 
+def _end_of_step(assistant: Any, turn_log: _TurnLog, facts: TurnFacts, direct_outs: Sequence[tuple[str, str]],
+                 told: Sequence[dict[str, Any]], *, calls: int, local: bool, private_other: bool, dup_direct: bool,
+                 prog: TurnPrograms | None) -> tuple[str, str]:
+    """What is said now of a step's tool calls, and whether the turn ends ("break"), asks the model about the rest
+    ("continue") or goes on as ever (""). ``told``: the tool messages of ``direct_outs``. ``private_other``: a call whose
+    answer the model is to retell read something private."""
+    # What was read from a private list is said as it is: it never goes back to a company's model, however it was called for.
+    private_here = getattr(assistant, "core_private_reply", False) and not local
+    # What is private is never retold to a hosted model, also when a call of the same answer was refused as a duplicate.
+    private_hosted = turn_log.core_private_reply and not local
+    if not (private_here or (direct_outs and (private_hosted or (len(direct_outs) == calls and not dup_direct)))):
+        return "", ""
+    # Beside a private answer, what else was asked is still answered: the model is not shown the private part.
+    rest = bool(direct_outs) and private_hosted and not private_other and not dup_direct and len(direct_outs) < calls
+    said = _said_of_step(assistant, turn_log, facts, direct_outs, private_here=private_here and not rest, prog=prog)
+    if direct_outs and dup_direct:
+        turn_log.must_hear = True
+        said = " ".join(filter(None, [said, "I wasn't sure what you meant by the rest, so I left it."]))
+    if not rest:
+        return said, "break"
+    facts.changed = [c for c in facts.changed if not any(c is dout for _, dout in direct_outs)]  # heard
+    for message in told:
+        message["content"] = "Already said to the person. Do not mention it; answer only the rest."
+    # Said, and cut from what the model is given: nothing private is left for a later step to keep back.
+    assistant.core_private_reply = False
+    getattr(assistant, "private_said", []).clear()
+    return said, "continue"
+
+
 def all_answered(command: str, results: Sequence[Heard]) -> bool:
     """Whether every word of ``command`` belongs to what was done. One left over may be a second wish, or how it was wanted: then the
     model is asked, as always, whether something is left."""
@@ -2013,8 +2042,8 @@ class HouseholdAgent(Agent):
                 # A model's "stop" or "go on" sent to the books skill, which nothing here can do: it is told, and nobody else.
                 books_host = getattr(self.assistant, "books_host", None) if c["name"] == "books" else None
                 elsewhere = books_host is not None and left_to_other_playback(str(c["args"].get("action") or ""), books_host)
+                was_private, spoken_as_is = bool(getattr(self.assistant, "core_private_reply", False)), len(direct_outs)
                 try:
-                    was_private, spoken_as_is = bool(getattr(self.assistant, "core_private_reply", False)), len(direct_outs)
                     self.assistant.core_private_reply = False  # so that this call says whether it read something private
                     out = (Looked(LEFT_ELSEWHERE) if elsewhere
                            else dispatch_tool(c["name"], c["args"], ctx, decision=decision, still_valid=still_valid))
@@ -2056,28 +2085,13 @@ class HouseholdAgent(Agent):
                     told.append(messages[-1])
                 else:
                     private_other |= read_private
-            # What was read from a private list is said as it is: it never goes back to a company's model, however it was called for.
-            private_here = getattr(self.assistant, "core_private_reply", False) and not viewer.local
-            # What is private is never retold to a hosted model, also when a call of the same answer was refused as a duplicate.
-            private_hosted = turn_log.core_private_reply and not viewer.local
-            # Beside a private answer, what else was asked is still answered: the model is not shown the private part.
-            rest = private_hosted and not private_other and not dup_direct and len(direct_outs) < len(calls)
-            if private_here or (direct_outs and (private_hosted or (len(direct_outs) == len(calls) and not dup_direct))):
-                rest = rest and bool(direct_outs)
-                said = _said_of_step(self.assistant, turn_log, facts, direct_outs, private_here=private_here and not rest, prog=prog)
-                if direct_outs and dup_direct:
-                    turn_log.must_hear = True
-                    said = " ".join(filter(None, [said, "I wasn't sure what you meant by the rest, so I left it."]))
-                if said:
-                    yield from out_loud(said, first=True)
-                if not rest:
-                    break
-                facts.changed = [c for c in facts.changed if not any(c is dout for _, dout in direct_outs)]  # heard
-                for message in told:
-                    message["content"] = "Already said to the person. Do not mention it; answer only the rest."
-                # Said, and cut from what the model is given: nothing private is left for a later step to keep back.
-                self.assistant.core_private_reply = False
-                getattr(self.assistant, "private_said", []).clear()
+            said, then = _end_of_step(self.assistant, turn_log, facts, direct_outs, told, calls=len(calls), local=viewer.local,
+                                      private_other=private_other, dup_direct=bool(dup_direct), prog=prog)
+            if said:
+                yield from out_loud(said, first=True)
+            if then == "break":
+                break
+            if then == "continue":
                 continue
             heard = [out for _, _, out in turn_log.tool_results if isinstance(out, Heard)]
             if (getattr(self.assistant, "reply_max_words", None) is not None and len(heard) == len(turn_log.tool_results)
