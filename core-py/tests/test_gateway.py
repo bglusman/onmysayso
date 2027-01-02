@@ -497,3 +497,12 @@ def test_unattested_voice_newcomer_stays_unknown_guest_with_no_person() -> None:
     dropped = reg2.view_for(acct)
     assert dropped.ceiling == "unknown" and dropped.person is None
     assert decide_turn(ceiling="unknown", user=None, mode="normal", guest_hint=False, speaker=dropped).guest is True
+
+
+def test_a_grant_of_none_connects_with_no_rights() -> None:
+    assert caps_for(["NONE"], "adult") == Cap.NONE
+    assert caps_for(["NONE", "TIMERS"], "adult") == Cap.TIMERS
+    cfg = GatewayConfig(attested_adult_caps=("NONE",))
+    registry = GatewayRegistry({"@a:example.org": AttestedAccount(person="Alice", ceiling="adult", caps=("NONE",))}, cfg)
+    registry.identify("@a:example.org", score=0.9, method="voice")
+    assert registry.view_for("@a:example.org").caps == Cap.NONE

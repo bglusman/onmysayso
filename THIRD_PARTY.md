@@ -12,6 +12,7 @@ publishers state them, read by us and not by a lawyer; check them before you bui
 | Recorded answers of model services | `libs/onmysayso-providers/tests/fixtures/` | Our own requests with made-up text | Ours | - |
 | 13 short sound clips | `apps/ptt-demo/src/ptt_demo/clips/` | Spoken by the **Kokoro** speech model from the scripts beside them, made for this project; no recording of a person | Ours; the model is Apache-2.0 | - |
 | Which OpenCode Go model speaks which protocol: a short list of name prefixes, and the session header | `libs/onmysayso-providers/src/onmysayso_providers/opencode_go.py` | The open-source **Hermes agent** (`hermes_cli/models.py`, `agent/opencode_affinity.py`), <https://github.com/NousResearch/hermes-agent> | MIT, Copyright (c) 2025 Nous Research | Adapted; the list of prefixes is taken over. [Licence text](#licence-text-of-the-hermes-agent) |
+| The **Dafny** runtime for Rust | `libs/onmysayso-policy/generated/runtime/` | The Dafny authors, <https://github.com/dafny-lang/dafny> (release 4.11.0), copied out by `dafny translate rs` | MIT, Copyright (c) Microsoft Corporation and contributors. [Licence text](#licence-text-of-the-dafny-runtime) | None |
 | Icons | `apps/household-admin/src/household_admin/static/icons/` | Drawn for this project | Ours | - |
 
 There are no fonts in this repository: the pages use what the system has. There is no wake word model either, see below.
@@ -36,6 +37,7 @@ The installer and the instructions fetch these from their publishers. They are n
 | VoxTurn | the same, optional | **CC BY-NC 4.0: no commercial use** |
 | The chat model of `deploy/llama-server` (Qwen) | a small first model | See the card of the model |
 | ESPHome, Home Assistant Voice PE and Satellite1 firmware | the devices | Their own licences |
+| Rust and rustup; the crates PyO3, `num`, `itertools`, `once_cell` and what they need; `maturin` | compiling the permission rules (`libs/onmysayso-policy`). Versions and checksums of the crates are in its `Cargo.lock` | MIT or Apache-2.0 (`unicode-ident` also Unicode-3.0; `target-lexicon` Apache-2.0 with the LLVM exception) |
 | LiveKit server and client, Tuwunel, `lk-jwt-service` | calls | Apache-2.0, or their own |
 
 Python packages and their exact versions are in `uv.lock`. A model that you point the assistant to, hosted or local, comes with its own terms.
@@ -76,6 +78,35 @@ AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
 LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
+```
+
+## Licence text of the Dafny runtime
+
+```
+Dafny
+
+Copyright (c) Microsoft Corporation
+
+All rights reserved.
+
+MIT License
+
+Permission is hereby granted, free of charge, to any person obtaining a copy of
+this software and associated documentation files (the ""Software""), to deal in
+the Software without restriction, including without limitation the rights to
+use, copy, modify, merge, publish, distribute, sublicense, and/or sell copies of
+the Software, and to permit persons to whom the Software is furnished to do so,
+subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED *AS IS*, WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS
+FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR
+COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER
+IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN
+CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 ```
 
 ## Adding something

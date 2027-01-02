@@ -40,7 +40,7 @@ def lib_files(lib: str) -> dict[str, str]:
 def test_documented_graph_is_acyclic_and_complete():
     doc = documented()
     assert set(doc) == {f"onmysayso-{n}" for n in
-                        ("providers", "memory", "infra", "protocol", "lua", "programs", "router", "voice", "bench", "tools", "client", "books")}
+                        ("providers", "memory", "infra", "protocol", "lua", "programs", "router", "voice", "bench", "tools", "client", "books", "policy")}
     assert all(d in doc for deps in doc.values() for d in deps)
     assert cycle(doc) is None
 

@@ -19,6 +19,8 @@ from collections.abc import Callable, Mapping
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any, assert_never
 
+from onmysayso_policy import Turn, tool_caps
+from onmysayso_policy import parse_profile as _parse_profile
 from onmysayso_programs.schema import PROGRAM_TOOL, program_schema
 from onmysayso_programs.types import ProgramLimits
 from onmysayso_protocol import messages as m
@@ -58,12 +60,8 @@ class ProfileName(enum.Enum):
 
 
 def parse_profile(name: str) -> ProfileName:
-    """Resolve a ceiling name; any unknown value fails closed to ``ProfileName.UNKNOWN``."""
-    key = (name or "").strip().lower()
-    try:
-        return ProfileName(key)
-    except ValueError:
-        return ProfileName.UNKNOWN
+    """Resolve a ceiling name; any unknown value fails closed to ``ProfileName.UNKNOWN`` (``ParseProfile``, Policy.dfy)."""
+    return ProfileName(_parse_profile(name or ""))
 
 
 def access_for_turn(*, ceiling: str, user: str | None, guest_hint: bool) -> TurnAccess:
@@ -94,31 +92,8 @@ def access_for_turn(*, ceiling: str, user: str | None, guest_hint: bool) -> Turn
 
 
 # Capability required by every tool in onmysayso_tools.tools.BY_NAME plus HOME_TOOL and PROGRAM_TOOL.
-TOOL_CAP: dict[str, Cap] = {
-    "set_timer": Cap.TIMERS,
-    "query_timer": Cap.TIMERS,
-    "list_timers": Cap.TIMERS,
-    "cancel_timer": Cap.TIMERS,
-    "office_light": Cap.DEVICE_CONTROL,
-    "ha_state": Cap.DEVICE_CONTROL,
-    HOME_TOOL: Cap.DEVICE_CONTROL,
-    # Speakers are devices, so only a turn the speaker made private withholds them. A search that would reach a streaming
-    # provider is refused inside the tool (``may_send_out``) without WEB_EGRESS or once the conversation holds private content.
-    MEDIA_TOOL: Cap.DEVICE_CONTROL,
-    # A dish name leaves the house (TheMealDB), so it is web egress: no child, no private turn.
-    RECIPE_TOOL: Cap.WEB_EGRESS,
-    PROGRAM_TOOL: Cap.DEVICE_CONTROL,
-    "weather": Cap.LOCAL_ANSWER,
-    "web_search": Cap.WEB_EGRESS,
-    "fetch_url": Cap.WEB_EGRESS,
-    "remember": Cap.MEMORY_WRITE,
-    "memory_search": Cap.MEMORY_READ,
-    "forget": Cap.MEMORY_WRITE,
-    "get_time": Cap.LOCAL_ANSWER,
-    "questions_game": Cap.LOCAL_ANSWER,
-    # Session state only (how this call listens). The cap is not what limits it: ``may_set_listening`` (adult only) is.
-    "set_listening_mode": Cap.DEVICE_CONTROL,
-}
+# Which capability each built-in tool needs: the model's table (Policy.dfy, ``Tools`` and ``OptionalTools``).
+TOOL_CAP: dict[str, Cap] = {name: Cap.__members__[cap] for name, cap in tool_caps()}
 TIMER_TOOLS: frozenset[str] = frozenset(name for name, cap in TOOL_CAP.items() if cap == Cap.TIMERS)
 REFUSED_NO_HOME = Failed("refused: this place has no home control", NO_HOME_REPLY)
 
@@ -153,6 +128,56 @@ UNNAMED_TIMER = " It has no name, so refer to it by its length."
 
 def _private_blocked(name: str, decision: TurnDecision) -> bool:
     return decision.private_turn and name in TIMER_TOOLS
+
+
+def _rules(decision: TurnDecision) -> Turn:
+    """``decision`` as the model's tool rules read it."""
+    return Turn(
+        decision.access.profile,
+        [c.name for c in decision.access.caps if c.name is not None],
+        decision.child,
+        decision.mode,
+        decision.person is not None,
+        decision.context_private,
+    )
+
+
+def _verdict(name: str, decision: TurnDecision, still_valid: Callable[[], bool] = lambda: True) -> str:
+    """``DispatchTool`` (Policy.dfy) for a built-in tool: "allowed", or why not."""
+    valid = still_valid()
+    verdict = _rules(decision).dispatch(name, valid)
+    # Refused twice over: say that the identity is gone, except where the turn's own mode has always been named first.
+    if (not valid and verdict in ("refused_private", "refused_child") and name not in (MEDIA_TOOL, RECIPE_TOOL)
+            and cap_for_tool(name) != Cap.LOCAL_ANSWER):
+        return "refused_withdrawn"
+    return verdict
+
+
+def _refused(name: str, verdict: str) -> str:
+    """What the model's refusal of ``name`` says."""
+    if verdict == "refused_listening":
+        return Failed("refused: only an identified adult can change the listening mode",
+                      "only an adult I recognize can change the listening mode")
+    if name == "questions_game" and verdict in ("refused_game", "refused_withdrawn"):
+        return "refused: game requires a verified player on a normal turn"
+    match verdict:
+        case "refused_caps":
+            return f"refused: {name} is not permitted for this turn"
+        case "refused_withdrawn":
+            return "refused: speaker identity was withdrawn"
+        case "refused_child":
+            return "refused: recipes are not available on a child turn (the dish name leaves the house)" \
+                if name == RECIPE_TOOL else f"refused: {name} is not permitted for this turn"
+        case "refused_private":
+            if name == MEDIA_TOOL:
+                return Failed("refused: speaker media is not available on a private or off-the-record turn",
+                              "I can't use the speakers on a private or off-the-record turn")
+            if name == PROGRAM_TOOL:
+                return REFUSED_PRIVATE_PROGRAM
+            return REFUSED_PRIVATE_TIMER if name in TIMER_TOOLS else REFUSED_PRIVATE_NETWORK
+        case _:
+            raise AssertionError(f"{name}: no words for {verdict}")
+
 
 
 def may_change(name: str, args: dict[str, Any], *, skills: SkillRegistry | None = None) -> bool:
@@ -249,10 +274,9 @@ class _RecipeOffer:
 
 
 def may_set_listening(decision: TurnDecision) -> bool:
-    """Only an identified, listed adult changes how a call listens: the adult profile is reached only through a named
-    person, and a guest hint, a demotion or an unknown voice lowers it. Checked when offering AND when dispatching."""
-    return (decision.profile is ProfileName.ADULT and decision.person is not None and not decision.guest
-            and not decision.child and decision.allows(cap_for_tool("set_listening_mode")))
+    """Only an identified, listed adult changes how a call listens (``MaySetListening``, Policy.dfy). Checked when offering
+    AND when dispatching."""
+    return _rules(decision).may_set_listening()
 
 
 def mcp_refusal(server: McpServerConfig, tool: McpToolConfig, *, decision: TurnDecision, place: str = DEFAULT_PLACE) -> str | None:
@@ -384,27 +408,31 @@ def offered_tools(
     has_home: bool = True,
     has_open_forecast: bool = True,
 ) -> list[Tool | _HomeToolOffer | _ProgramToolOffer | _QuestionsOffer | _ListeningOffer | _MediaOffer | _RecipeOffer | McpOffer | _SkillOffer]:
-    """Tools offered to the model for this turn: intersection of privacy/child rules and ``TurnAccess`` caps."""
+    """Tools offered to the model for this turn: those the model's rules allow (``Offered``) that this place has."""
+    rules = _rules(decision)
+
+    def may(name: str) -> bool:
+        return rules.dispatch(name, True) == "allowed"
+
     out: list[Tool | _HomeToolOffer | _ProgramToolOffer | _QuestionsOffer | _ListeningOffer | _MediaOffer | _RecipeOffer | McpOffer | _SkillOffer] = [
         t for t in offered(decision.holds_private, decision.child)
-        if decision.allows(cap_for_tool(t.name)) and not _private_blocked(t.name, decision)
+        if may(t.name)
         and (has_home or t.name not in HOME_CONTROL_TOOLS)
         and (has_home or has_open_forecast or t.name != FORECAST_TOOL)
     ]
-    if has_home and home is not None and decision.allows(cap_for_tool(HOME_TOOL)):
+    if has_home and home is not None and may(HOME_TOOL):
         out.append(_HomeToolOffer(home, allow_locks=decision.allows(Cap.LOCKS),
                                   allow_people=not (decision.guest or decision.child)))
-    if programs is not None and not decision.private_turn and decision.allows(cap_for_tool(PROGRAM_TOOL)):
+    if programs is not None and may(PROGRAM_TOOL):
         out.append(_ProgramToolOffer(programs))
-    if (questions is not None and not decision.private_turn and not decision.guest
-            and decision.allows(cap_for_tool("questions_game"))):
+    if questions is not None and may("questions_game"):
         out.append(_QuestionsOffer())
-    if listening is not None and may_set_listening(decision):
+    if listening is not None and may("set_listening_mode"):
         out.append(_ListeningOffer())
-    if has_home and media is not None and not decision.private_turn and decision.allows(cap_for_tool(MEDIA_TOOL)):
+    if has_home and media is not None and may(MEDIA_TOOL):
         out.append(_MediaOffer(media))
     # Tools that belong to no home (cooking, web lookup) are offered at every place.
-    if recipes is not None and not decision.holds_private and not decision.child and decision.allows(cap_for_tool(RECIPE_TOOL)):
+    if recipes is not None and may(RECIPE_TOOL):
         out.append(_RecipeOffer(recipes))
     if mcp is not None:
         out = [t for t in out if not _closed_by_data(t.name, mcp)]
@@ -646,31 +674,25 @@ def _checked_dispatch(
     if mcp is not None and _closed_by_data(name, mcp):
         return mcp.closed()
     if name == "questions_game":
-        if not decision.allows(cap_for_tool(name)):
-            return f"refused: {name} is not permitted for this turn"
-        if decision.private_turn or decision.guest or not still_valid():
-            return "refused: game requires a verified player on a normal turn"
+        if (verdict := _verdict(name, decision, still_valid)) != "allowed":
+            return _refused(name, verdict)
         game = getattr(ctx.assistant, "questions", None)
         return game.run(args) if game is not None else "refused: no verified game room"
     if name == "set_listening_mode":
         listening: ListeningRequest | None = getattr(ctx.assistant, "listening", None)
-        if listening is None or not may_set_listening(decision):
-            return Failed("refused: only an identified adult can change the listening mode",
-                          "only an adult I recognize can change the listening mode")
-        if not still_valid():
-            return "refused: speaker identity was withdrawn"
+        verdict = "refused_listening" if listening is None else _verdict(name, decision, still_valid)
+        if listening is None or verdict != "allowed":
+            return _refused(name, verdict)
         return listening.run(args)
     if (name in HOME_CONTROL_TOOLS and not has_home_control(ctx.assistant)) or (name == FORECAST_TOOL and not has_forecast(ctx.assistant)):
         return REFUSED_NO_HOME
     if name == MEDIA_TOOL:
         at_hand = anybody and args.get("action") in ("stop", "pause")
-        if not decision.allows(cap_for_tool(name)) and not at_hand:
-            return f"refused: {name} is not permitted for this turn"
-        if decision.private_turn and not at_hand:
-            return Failed("refused: speaker media is not available on a private or off-the-record turn",
-                          "I can't use the speakers on a private or off-the-record turn")
-        if not still_valid():
-            return "refused: speaker identity was withdrawn"
+        verdict = _verdict(name, decision, still_valid)
+        if at_hand and verdict != "refused_withdrawn":  # stopping what is audible here asks for no right
+            verdict = "allowed" if still_valid() else "refused_withdrawn"
+        if verdict != "allowed":
+            return _refused(name, verdict)
         media: MediaTool | None = getattr(ctx.assistant, "media", None)
         if media is None:
             return f"error: unknown tool {name!r}"
@@ -688,24 +710,15 @@ def _checked_dispatch(
             ctx.assistant.offered_books = True
         return out
     if name == RECIPE_TOOL:
-        if not decision.allows(cap_for_tool(name)):
-            return f"refused: {name} is not permitted for this turn"
-        if decision.child:
-            return "refused: recipes are not available on a child turn (the dish name leaves the house)"
-        if decision.holds_private:
-            return REFUSED_PRIVATE_NETWORK
-        if not still_valid():
-            return "refused: speaker identity was withdrawn"
+        if (verdict := _verdict(name, decision, still_valid)) != "allowed":
+            return _refused(name, verdict)
         recipes: RecipeTool | None = getattr(ctx.assistant, "recipes", None)
         if recipes is None:
             return f"error: unknown tool {name!r}"
         return run_in_turn(recipes.run, args, ctx.opener, ctx.outside, limit=RESULT_MAX_CHARS)
     if name == HOME_TOOL:
-        cap = cap_for_tool(name)
-        if not decision.allows(cap):
-            return f"refused: {name} is not permitted for this turn"
-        if cap != Cap.LOCAL_ANSWER and not still_valid():
-            return "refused: speaker identity was withdrawn"
+        if (verdict := _verdict(name, decision, still_valid)) != "allowed":
+            return _refused(name, verdict)
         home: HomeTool | None = getattr(ctx.assistant, "home", None)
         if home is None:
             return f"error: unknown tool {name!r}"
@@ -718,13 +731,8 @@ def _checked_dispatch(
             **retry,
         )
     if name == PROGRAM_TOOL:
-        cap = cap_for_tool(name)
-        if not decision.allows(cap):
-            return f"refused: {name} is not permitted for this turn"
-        if cap != Cap.LOCAL_ANSWER and not still_valid():
-            return "refused: speaker identity was withdrawn"
-        if decision.private_turn:
-            return REFUSED_PRIVATE_PROGRAM
+        if (verdict := _verdict(name, decision, still_valid)) != "allowed":
+            return _refused(name, verdict)
         prog = getattr(ctx.assistant, "programs", None)
         if prog is None:
             return f"error: unknown tool {name!r}"
@@ -754,15 +762,11 @@ def _checked_dispatch(
                 heard.append(spoken)  # the words for a person, whoever asked for them
             return skill_result_outcome(skill, result, spoken)
         return f"error: unknown tool {name!r}"
-    cap = cap_for_tool(name)
-    if not decision.allows(cap):
-        return f"refused: {name} is not permitted for this turn"
-    if cap != Cap.LOCAL_ANSWER and not still_valid():
-        return "refused: speaker identity was withdrawn"
-    if cap == Cap.WEB_EGRESS and decision.holds_private:
-        return REFUSED_PRIVATE_NETWORK
-    if _private_blocked(name, decision):
-        return REFUSED_PRIVATE_TIMER
+    verdict = _verdict(name, decision, still_valid)
+    if verdict == "unknown_tool":  # a tool added without a row in the model's table gets the most restrictive right
+        verdict = "allowed" if decision.allows(Cap.LOCKS) and still_valid() else "refused_caps"
+    if verdict != "allowed":
+        return _refused(name, verdict)
     if name == "forget":
         forgetting: ForgetRequest | None = getattr(ctx.assistant, "forgetting", None)
         if forgetting is None:  # a program that goes on after its turn: nobody is there to say yes

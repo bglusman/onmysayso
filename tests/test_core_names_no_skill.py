@@ -30,7 +30,7 @@ SKILL_WORDS = re.compile(
 CEILING: dict[str, int] = {
     "__init__.py": 14,
     "action_facts.py": 9,
-    "authority.py": 117,
+    "authority.py": 109,
     "brain.py": 493,
     "config.py": 94,
     "confirm.py": 4,

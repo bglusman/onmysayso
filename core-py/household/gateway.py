@@ -11,13 +11,13 @@ from __future__ import annotations
 import enum
 import hashlib
 import logging
-import math
 import re
 import threading
 from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any, TypeGuard
 
+from onmysayso_policy import Slot, attested_caps, reauth_accepted
 from onmysayso_protocol import messages as m
 from onmysayso_voice.speakerid.access import HIGH_HARM, PROFILES, Cap
 
@@ -51,15 +51,10 @@ MIN_REAUTH_SCORE = 0.6
 
 
 def reauth_qualifies(method: str, score: float | None, minimum: float, demote_below: float) -> bool:
-    """A demoted account needs positive, sufficiently strong voice evidence."""
-    return (
-        method in {"voice", "both"}
-        and score is not None
-        and type(score) in (float, int)
-        and math.isfinite(score)
-        and 0.0 <= score <= 1.0
-        and score >= max(MIN_REAUTH_SCORE, minimum, demote_below)
-    )
+    """A demoted account needs positive, sufficiently strong voice evidence (Reauth.dfy, floor 0.6)."""
+    if score is not None and type(score) not in (float, int):
+        return False
+    return reauth_accepted(1, method, score, minimum, demote_below)
 
 
 _GRANT_PRESETS = ("all_but_high_harm", "all")
@@ -97,16 +92,12 @@ def validate_caps_grant(grant: object) -> str | tuple[str, ...]:
 def caps_for(grant: str | Sequence[str], ceiling: str) -> Cap:
     """Resolve ``grant`` intersected with the account's configured ``ceiling`` profile (never exceeds ceiling)."""
     normalized = validate_caps_grant(grant)
-    prof = parse_profile(ceiling)
-    base = PROFILES[prof.value]
-    if normalized == "all_but_high_harm":
-        return base & ~HIGH_HARM
-    if normalized == "all":
-        return base
+    # "NONE" is a Cap name that grants nothing; the rules have no right of that name.
+    preset, explicit = (normalized, []) if isinstance(normalized, str) else (None, [n for n in normalized if n != "NONE"])
     mask = Cap.NONE
-    for name in normalized:
+    for name in attested_caps(preset, explicit, parse_profile(ceiling).value):
         mask |= Cap.__members__[name]
-    return base & mask
+    return mask
 
 
 def high_harm_names(caps: Cap) -> list[str]:
@@ -120,15 +111,6 @@ class SlotState(enum.Enum):
     NONE = "none"
     IDENTIFIED = "identified"
     DEMOTED = "demoted"
-
-
-class TurnOutcome(enum.Enum):
-    """Per-turn check classification on a speaker slot."""
-
-    NEUTRAL = "neutral"  # score is None or mixed=True (no evidence / filtered; breaks bad streak)
-    GOOD = "good"        # score >= demote_below
-    BAD = "bad"          # score < demote_below
-    HARD_BAD = "hard_bad"  # score < demote_hard_below
 
 
 @dataclass(frozen=True)
@@ -177,14 +159,18 @@ class SpeakerSlot:
         self.identify_min_score = identify_min_score
         self._window_size = max(window_size, demote_after_consecutive)
         self._lock = threading.Lock()
-        self._state = SlotState.NONE
-        self._epoch = 0
-        self._turns: dict[str, tuple[int, TurnOutcome]] = {}
+        self._rules = Slot(demote_below, demote_after_consecutive, demote_hard_below, identify_min_score)
+        self._epoch = 0  # every identification and grant change: a turn's permissions do not survive one
+        self._turns: dict[str, int] = {}  # turn id to the number the rules know it by
+        self._turn_count = 0
 
     @property
     def state(self) -> SlotState:
         with self._lock:
-            return self._state
+            return self._state_now()
+
+    def _state_now(self) -> SlotState:
+        return SlotState(self._rules.state)
 
     @property
     def epoch(self) -> int:
@@ -200,22 +186,22 @@ class SpeakerSlot:
             self.caps = caps
             self.person = person
             self._epoch += 1
+            self._rules.regrant()
             return True
 
     def identify(self, *, score: float | None, method: str) -> m.SpeakerState | None:
         """Apply primary identification. Refuses when ``score`` is set and below ``identify_min_score``."""
         with self._lock:
-            if score is not None and score < self.identify_min_score:
+            prev = self._state_now()
+            if not self._rules.identify(score):
                 log.info(
                     "speaker.identify acct=%s method=%s score=%s outcome=refused_min_score",
                     account_tag(self.account),
                     method,
                     score,
                 )
-                cur = "identified" if self._state == SlotState.IDENTIFIED else "unknown"
+                cur = "identified" if prev == SlotState.IDENTIFIED else "unknown"
                 return m.SpeakerState(account=self.account, state=cur, reason="identify_refused")
-            prev = self._state
-            self._state = SlotState.IDENTIFIED
             self._epoch += 1
             log.info(
                 "speaker.identify acct=%s method=%s score=%s outcome=identified",
@@ -227,67 +213,39 @@ class SpeakerSlot:
                 return m.SpeakerState(account=self.account, state="identified", reason="identified")
             return None
 
-    def _classify(self, *, score: float | None, mixed: bool) -> TurnOutcome:
-        if mixed or score is None:
-            return TurnOutcome.NEUTRAL
-        if self.demote_hard_below is not None and score < self.demote_hard_below:
-            return TurnOutcome.HARD_BAD
-        if score < self.demote_below:
-            return TurnOutcome.BAD
-        return TurnOutcome.GOOD
-
-    def _trailing_bad_streak(self) -> int:
-        streak = 0
-        for epoch, outcome in reversed(self._turns.values()):
-            if epoch != self._epoch:
-                break
-            if outcome in (TurnOutcome.BAD, TurnOutcome.HARD_BAD):
-                streak += 1
-            else:
-                break
-        return streak
-
     def record_check(self, turn_id: str, *, score: float | None, mixed: bool) -> m.SpeakerState | None:
         """Record or replace the check for ``turn_id`` (latest wins, preserving ordinal position)."""
         with self._lock:
-            outcome = self._classify(score=score, mixed=mixed)
-            if turn_id in self._turns:
-                turn_epoch = self._turns[turn_id][0]
-                self._turns[turn_id] = (turn_epoch, outcome)
-            else:
-                turn_epoch = self._epoch
-                self._turns[turn_id] = (turn_epoch, outcome)
+            before = self._state_now()
+            number = self._turns.get(turn_id)
+            if number is None:
+                self._rules.turn(score, mixed)
+                self._turn_count += 1
+                self._turns[turn_id] = self._turn_count
                 while len(self._turns) > self._window_size:
                     self._turns.pop(next(iter(self._turns)))
-
+            else:
+                self._rules.check(number, score, mixed)
+            state = self._state_now()
             event: m.SpeakerState | None = None
-            if self._state == SlotState.IDENTIFIED and turn_epoch == self._epoch:
-                hard = outcome == TurnOutcome.HARD_BAD
-                if hard or self._trailing_bad_streak() >= self.demote_after_consecutive:
-                    self._state = SlotState.DEMOTED
-                    event = m.SpeakerState(account=self.account, state="unknown", reason="demoted")
-                    log.info(
-                        "speaker.demoted turn=%s acct=%s score=%s reason=%s",
-                        turn_id,
-                        account_tag(self.account),
-                        score,
-                        "hard_below" if hard else "consecutive_bad",
-                    )
+            if before == SlotState.IDENTIFIED and state == SlotState.DEMOTED:
+                event = m.SpeakerState(account=self.account, state="unknown", reason="demoted")
+                log.info("speaker.demoted turn=%s acct=%s score=%s", turn_id, account_tag(self.account), score)
             log.info(
-                "speaker.check turn=%s acct=%s score=%s mixed=%s outcome=%s state=%s",
+                "speaker.check turn=%s acct=%s score=%s mixed=%s state=%s",
                 turn_id,
                 account_tag(self.account),
                 score,
                 mixed,
-                outcome.value,
-                self._state.value,
+                state.value,
             )
             return event
 
     def snapshot(self) -> tuple[SlotView, Callable[[], bool]]:
         """Return an immutable ``SlotView`` plus a thread-safe ``still_valid()`` callable for this turn."""
         with self._lock:
-            if self._state == SlotState.IDENTIFIED:
+            state = self._state_now()
+            if state == SlotState.IDENTIFIED:
                 view = SlotView(
                     account=self.account,
                     state=SlotState.IDENTIFIED,
@@ -299,12 +257,12 @@ class SpeakerSlot:
 
                 def _still_valid() -> bool:
                     with self._lock:
-                        return self._state == SlotState.IDENTIFIED and self._epoch == start_epoch
+                        return self._state_now() == SlotState.IDENTIFIED and self._epoch == start_epoch
 
                 return view, _still_valid
             view = SlotView(
                 account=self.account,
-                state=self._state,
+                state=state,
                 person=None,
                 ceiling="unknown",
                 caps=PROFILES["unknown"],

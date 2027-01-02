@@ -28,7 +28,8 @@ tests/conformance/        # language-neutral suites that drive a running server 
 | Lib (package) | Depends on (internal) | What |
 |---|---|---|
 | `onmysayso-providers` (`onmysayso_providers`) | - | OpenCode Go client and billing guard, Gemini Live socket session, DuplexJev model-server client, local LLM server helpers |
-| `onmysayso-memory` (`onmysayso_memory`) | - | `MemoryStore`, log backend (SQLite + FTS5), `MemoryPolicy`, privacy modes |
+| `onmysayso-policy` (`onmysayso_policy`) | - | the permission rules of `spec/dafny`, translated to Rust and compiled (needs Rust to build; see `spec/README.md`) |
+| `onmysayso-memory` (`onmysayso_memory`) | policy | `MemoryStore`, log backend (SQLite + FTS5), `MemoryPolicy`, privacy modes |
 | `onmysayso-protocol` (`onmysayso_protocol`) | - | client WebSocket protocol (web, iOS, watch, satellite): typed messages, strict parsing, limits; spec in `docs/interfaces/client-protocol.md` |
 | `onmysayso-infra` (`onmysayso_infra`) | - | site file and component manifests (`apps/*/component.toml`, `deploy/*/component.toml`), `onmysayso doctor` (read-only checks), `onmysayso setup plan/apply/rollback` (typed install steps over local or ssh hosts), `onmysayso repair` (guided repairs with dry run and rollback), `onmysayso verify` (post-deploy smoke receipt), `onmysayso report` (an anonymized problem report to send by hand), `onmysayso site init/trust`; the role-config CLI is still to come |
 | `onmysayso-lua` (`onmysayso_lua`) | - | shared sandboxed Lua 5.4 VM (`lupa`) and primitives (`create_vm`, `LuaVM`, `is_sequence_keys`, `load_lupa`, `INSTRUCTION_LIMIT_SENTINEL`) used by `onmysayso-programs` and `core-py`'s policy engine |

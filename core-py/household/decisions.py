@@ -12,9 +12,10 @@ from dataclasses import dataclass
 from typing import Generic, Literal, TypeVar, assert_never, overload
 
 from onmysayso_memory.memory import MODES
+from onmysayso_policy import Turn, device_access, gateway_access
 from onmysayso_protocol.messages import SpeakerVoice, voice_is_assumed
 from onmysayso_tools.skill_spec import OFFER_REASON_RANK
-from onmysayso_voice.speakerid.access import PROFILES, Cap, DeviceProfile, TurnAccess
+from onmysayso_voice.speakerid.access import Cap, DeviceProfile, TurnAccess
 
 from household.authority import ProfileName, parse_profile
 from household.gateway import SlotState
@@ -415,64 +416,23 @@ def unwrap_decision(result: DecisionResult[T]) -> T:
             assert_never(result.status)
 
 
+def _caps(names: list[str]) -> Cap:
+    mask = Cap.NONE
+    for name in names:
+        mask |= Cap.__members__[name]
+    return mask
+
+
 def _device_access(*, ceiling: str, user: str | None, guest_hint: bool) -> TurnAccess:
-    """Device-record half of ``turn_access``.
-
-    The device's configured ``ceiling`` sets the maximum capability set. A client ``guest`` hint may only lower
-    capabilities to ``guest`` and clear ``person``.
-    """
-    prof = parse_profile(ceiling)
-    ceiling_caps = PROFILES[prof.value] & ~Cap.WEB_EGRESS if prof is ProfileName.TEEN else PROFILES[prof.value]
-    if prof is ProfileName.ADULT and user is None:
-        prof = ProfileName.HOUSEHOLD  # an adult ceiling needs a named person; nobody linked is a shared device
-    # Only a ceiling that belongs to one person carries that person; shared, guest and unknown ceilings never do.
-    person = user if prof in (ProfileName.ADULT, ProfileName.TEEN, ProfileName.CHILD) else None
-    match prof:
-        case ProfileName.ADULT:
-            dp = DeviceProfile.PERSONAL
-        case ProfileName.TEEN:
-            dp = DeviceProfile.PERSONAL if user is not None else DeviceProfile.SHARED
-        case ProfileName.HOUSEHOLD:
-            dp = DeviceProfile.SHARED
-        case ProfileName.GUEST:
-            dp = DeviceProfile.SHARED
-        case ProfileName.CHILD:
-            dp = DeviceProfile.CHILD
-        case ProfileName.UNKNOWN:
-            dp = DeviceProfile.CHILD
-        case _:
-            assert_never(prof)
-
-    if dp is DeviceProfile.SHARED and person is None:
-        # Nobody identified on a shared device: the guest set, never the device ceiling (fail closed, voice only lowers).
-        guest_caps = ceiling_caps & PROFILES["guest"]  # never above the configured ceiling
-        return TurnAccess(
-            profile="guest",
-            caps=guest_caps,
-            device_profile=dp,
-            basis="guest_hint" if guest_hint else "device",
-            person=None,
-            reason="client_guest_hint" if guest_hint else "shared_device_unidentified",
-        )
-
-    base = TurnAccess(
-        profile=prof.value,
-        caps=ceiling_caps,
-        device_profile=dp,
-        basis="device",
-        person=person,
-        reason="device_ceiling",
-    )
-    if guest_hint:
-        return TurnAccess(
-            profile="guest",
-            caps=base.caps & PROFILES["guest"],
-            device_profile=base.device_profile,
-            basis="guest_hint",
-            person=None,
-            reason="client_guest_hint",
-        )
-    return base
+    """Device-record half of ``turn_access``: the rule is ``AccessForTurn`` in Policy.dfy. This only names the reason."""
+    profile, dev, basis, caps, _, somebody = device_access(ceiling, user is not None, guest_hint)
+    if basis == "guest_hint":
+        reason = "client_guest_hint"
+    elif dev == DeviceProfile.SHARED.value and not somebody:
+        reason = "shared_device_unidentified"
+    else:
+        reason = "device_ceiling"
+    return TurnAccess(profile, _caps(caps), DeviceProfile(dev), basis, user if somebody else None, reason)
 
 
 def _gateway_access(
@@ -485,79 +445,42 @@ def _gateway_access(
     limit: str | None,
     others_listening: bool,
 ) -> TurnAccess:
-    """Gateway-slot half of ``turn_access``."""
+    """Gateway-slot half of ``turn_access``: the rule is ``ResolveTurn`` in Gateway.dfy.
+
+    Here: the reason, and ``others_listening``, which the model does not have. It only takes private memory away.
+    """
     state = SlotState(speaker_state)
+    speaker_limit = limit if limit in ("teen", "restricted") else None
+    granted = [c.name for c in Cap(speaker_caps) if c.name is not None]
+    profile, dev, basis, names, lowered_adult, somebody = gateway_access(
+        state.value, speaker_ceiling, granted, guest_hint, speaker_limit
+    )
+    caps = _caps(names)
     match state:
+        case SlotState.DEMOTED:
+            reason = "gateway_demoted"
+        case SlotState.NONE:
+            reason = "gateway_unattested"
         case SlotState.IDENTIFIED:
-            prof = parse_profile(speaker_ceiling)
-            caps = Cap(speaker_caps & PROFILES[prof.value].value)
-            # The gateway's ceiling for this speaker only lowers: a restricted account gets what a voice nobody can place
-            # gets, with a child's protections, and stays the same person. A guest stays a guest: a child's profile
-            # would give it a name back.
+            ceiling = parse_profile(speaker_ceiling)
             reason = "gateway_attestation"
-            if limit == "teen":
-                caps &= PROFILES[ProfileName.TEEN.value]
-                if prof == ProfileName.ADULT:
-                    prof, reason = ProfileName.TEEN, LOWERED_TO_TEEN
-            elif limit == "restricted":
-                caps &= PROFILES[ProfileName.UNKNOWN.value]
-                if prof in (ProfileName.ADULT, ProfileName.TEEN, ProfileName.HOUSEHOLD):
-                    prof, reason = ProfileName.CHILD, LOWERED_TO_RESTRICTED
+            if lowered_adult or (speaker_limit == "teen" and ceiling is ProfileName.ADULT):
+                reason = LOWERED_TO_TEEN
+            elif speaker_limit == "restricted" and ceiling in (ProfileName.ADULT, ProfileName.TEEN, ProfileName.HOUSEHOLD):
+                reason = LOWERED_TO_RESTRICTED
             if others_listening:  # as on a shared speaker; what the speaker may do is not touched
                 if not is_lowered(reason):  # a lowered turn reads nothing private anyway
-                    reads = Cap.READ_PRIVATE_MEMORY in caps or prof == ProfileName.TEEN
+                    reads = Cap.READ_PRIVATE_MEMORY in caps or profile == ProfileName.TEEN.value
                     reason = OTHERS_LISTENING_TO_READER if reads else OTHERS_LISTENING
                 caps &= ~Cap.READ_PRIVATE_MEMORY
-            restricted = limit == "restricted" or prof in (ProfileName.CHILD, ProfileName.UNKNOWN)
-            dp = DeviceProfile.CHILD if restricted else DeviceProfile.SHARED
-            if prof == ProfileName.TEEN:
-                caps &= ~Cap.WEB_EGRESS
-            if guest_hint:
-                if prof == ProfileName.UNKNOWN:
-                    return TurnAccess(
-                        profile=ProfileName.UNKNOWN.value,
-                        caps=caps,  # already within the unknown baseline; a smaller grant stays smaller
-                        device_profile=DeviceProfile.CHILD,
-                        basis="gateway_unattested",
-                        person=None,
-                        reason="unknown_ceiling",
-                    )
-                return TurnAccess(
-                    profile="guest",
-                    caps=caps & PROFILES["guest"],
-                    device_profile=dp,
-                    basis="guest_hint",
-                    person=None,
-                    reason="client_guest_hint",
-                )
-            return TurnAccess(
-                profile=prof.value,
-                caps=caps,
-                device_profile=dp,
-                basis="gateway_attestation",
-                person=speaker_person,
-                reason=reason,
-            )
-        case SlotState.DEMOTED:
-            return TurnAccess(
-                profile=ProfileName.UNKNOWN.value,
-                caps=PROFILES["unknown"],
-                device_profile=DeviceProfile.CHILD,
-                basis="gateway_demoted",
-                person=None,
-                reason="gateway_demoted",
-            )
-        case SlotState.NONE:
-            return TurnAccess(
-                profile=ProfileName.UNKNOWN.value,
-                caps=PROFILES["unknown"],
-                device_profile=DeviceProfile.CHILD,
-                basis="gateway_unattested",
-                person=None,
-                reason="gateway_unattested",
-            )
+            if basis == "guest_hint":
+                reason = "client_guest_hint"
+            elif basis == "gateway_unattested":
+                reason = "unknown_ceiling"
         case _:
             assert_never(state)
+    # The model only knows that the turn is somebody's; a newcomer of unknown role has no name to give it.
+    return TurnAccess(profile, caps, DeviceProfile(dev), basis, speaker_person if somebody else None, reason)
 
 
 def _decide_turn_access(facts: TurnAccessFacts) -> DecisionResult[TurnAccessOutcome]:
@@ -601,7 +524,10 @@ def _decide_turn_access(facts: TurnAccessFacts) -> DecisionResult[TurnAccessOutc
 
 
 def _decide_hosted_allowed(facts: HostedAllowedFacts) -> DecisionResult[HostedAllowedOutcome]:
-    allowed = not facts.holds_private and not facts.guest and Cap.HOSTED_MODELS in Cap(facts.caps)
+    # HostedAllowed (Policy.dfy): only whether the turn is a guest's, its caps and what stays home in its prompt count. The
+    # caller counts a device or client SET to private or off the record in ``holds_private`` (MayUseHostedIfSet).
+    held = [c.name for c in Cap(facts.caps) if c.name is not None]
+    allowed = Turn("adult", held, False, "normal", not facts.guest, facts.holds_private).hosted_allowed()
     return DecisionResult(status=DecisionStatus.DECIDED, value=HostedAllowedOutcome(allowed=allowed))
 
 

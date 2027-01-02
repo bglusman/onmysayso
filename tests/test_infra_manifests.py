@@ -47,7 +47,7 @@ def test_the_core_install_plan_builds_from_the_committed_manifest(tmp_path):
     manifests = load_manifests(PATHS)
     steps = steps_for_host(load_site(site_file), manifests, "h", ["core"])
     ids = [s.id for s in steps]
-    assert ids == ["core/apt", "core/tools-venv", "core/uv", "core/prebuild-source", "core/prebuild",
+    assert ids == ["core/apt", "core/tools-venv", "core/uv", "core/rust", "core/prebuild-source", "core/prebuild",
                    "core/source", "core/venv", "core/etc-dir", "core/device-token",
                    "core/household-inputs", "core/household", "core/timezone", "core/unit"]
     unit = next(s for s in steps if s.kind == "unit")
@@ -487,14 +487,57 @@ def test_the_new_commit_is_built_beside_the_code_in_use_before_it_replaces_it(tm
 
 
 @pytest.mark.parametrize("component", ["core", "household-admin", "nightly-replay"])
+def test_the_rules_are_rebuilt_from_clean_and_imported_before_an_environment_counts(tmp_path, component):
+    """Commit times are what git archive stamps, so going back to an older commit must not let cargo or uv keep a build."""
+    # the fake "sync" leaves a python that cannot import the rules, as a stale module would
+    steps, _, venv = _venv_host(tmp_path, component, 'printf "#!/bin/sh\\nexit 1\\n" > "$(dirname "$0")/../python/py"')
+    target = tmp_path / "tools" / "cargo-target"
+    (target / "release").mkdir(parents=True)
+    assert not _run_argvs(steps["venv"])
+    assert not target.exists()
+    assert "--reinstall-package onmysayso-policy" in (tmp_path / "asked").read_text()
+
+
+def test_the_replay_environment_is_rebuilt_for_a_new_commit_with_the_same_lock(tmp_path):
+    import subprocess
+
+    steps, _, venv = _venv_host(tmp_path, "nightly-replay", "exit 0")
+    app = tmp_path / "app"
+    app.mkdir()
+    (app / "uv.lock").write_text("lock")
+    (app / ".onmysayso-commit").write_text("a" * 40)
+    assert _run_argvs(steps["venv"])
+    assert subprocess.run(steps["venv"].params["check"]).returncode == 0
+    (app / ".onmysayso-commit").write_text("b" * 40)
+    assert subprocess.run(steps["venv"].params["check"]).returncode != 0
+
+
+def test_a_host_without_rust_is_not_given_a_compiler_nobody_pinned():
+    settings = tomllib.loads((ROOT / "pyproject.toml").read_text())["tool"]["uv"]["extra-build-variables"]
+    assert settings["onmysayso-policy"] == {"MATURIN_NO_INSTALL_RUST": "1"}
+
+
+@pytest.mark.parametrize("component", ["core", "household-admin", "nightly-replay"])
 def test_an_environment_with_an_interpreter_from_elsewhere_is_made_anew(tmp_path, component):
+    import subprocess
     import sys
 
     steps, _, venv = _venv_host(tmp_path, component, "exit 0")
     (venv / "bin" / "python").unlink()
     (venv / "bin" / "python").symlink_to(sys.executable)
-    _run_argvs(steps["venv"])
+    argvs = steps["venv"].params["argv"]
+    for argv in argvs[:next(n for n, argv in enumerate(argvs) if "sync" in argv) + 1]:
+        assert subprocess.run(argv, capture_output=True).returncode == 0
     assert not (venv / "old-environment").exists()
+
+
+def test_the_readme_prepares_a_fresh_debian_for_compiling_the_rules():
+    readme = (ROOT / "README.md").read_text()
+    commands = readme.split("## Before anything else")[1].split("```")[1]
+    apt = next(line for line in commands.splitlines() if line.startswith("sudo apt install"))
+    assert {"gcc", "libc6-dev"} <= set(apt.split("#")[0].split())
+    assert "sh.rustup.rs" in commands
+    assert "\n  - **Intel Macs are not supported**" in readme   # a note under Hardware, not a need of its own
 
 
 def test_the_wizard_installs_the_uv_that_wrote_the_lock():

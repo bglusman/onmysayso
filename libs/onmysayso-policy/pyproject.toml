@@ -1,0 +1,22 @@
+[build-system]
+requires = ["maturin==1.17.3"]
+build-backend = "maturin"
+
+[project]
+name = "onmysayso-policy"
+version = "0.1.0"
+description = "The household core's permission rules: the Dafny model of spec/dafny, translated to Rust"
+requires-python = ">=3.12"
+
+[dependency-groups]
+dev = ["pytest>=8"]
+
+[tool.maturin]
+features = ["python"]
+module-name = "onmysayso_policy._native"
+python-source = "src"
+locked = true
+
+# uv rebuilds the installed module when any of these change, not only this file.
+[tool.uv]
+cache-keys = [{ file = "pyproject.toml" }, { file = "Cargo.toml" }, { file = "Cargo.lock" }, { file = "build.rs" }, { file = "sums.rs" }, { file = "rust/**/*.rs" }, { file = "generated/**/*.rs" }]
