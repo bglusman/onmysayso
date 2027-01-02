@@ -47,7 +47,9 @@ _KEYS = {
                   "turn_silence_s", "turn_detector", "voxturn_model_dir", "turn_detector_eot_threshold", "turn_detector_min_silence_ms", "yield_to_calls", "ignore_apps"},
     "echo": {"mode", "barge_in_ms", "barge_in_min_words", "barge_in_verify_ms", "barge_in_voice_ms", "barge_in_pause", "guard_ms"},
     "reply": {"target_max_words", "detail_max_words", "stream_first_sentence"},
+    "keys": {"talk"},
 }
+TAKEN_KEYS = ("m", "s", "q")  # mute, stop talking, quit
 
 
 class RoomKind(enum.Enum):
@@ -97,6 +99,7 @@ class Config:
     trust_wake: bool = False  # what follows a wake the model heard is taken, however the phrase is transcribed
     people: People | None = None
     unknown_ceiling: Tier = Tier.RESTRICTED  # with [people]: what an unclear or unknown voice may do
+    talk_key: str = " "  # the key that does what a room speaker's button does
 
     def speaker(self) -> Speaker:
         """Who this microphone stands for. The core's own device entry is the other half of the limit; this side only lowers."""
@@ -213,6 +216,10 @@ def parse_config(raw: dict[str, Any]) -> Config:
     if unknown_keys := sorted(set(recording_table) - RECORDING_KEYS):
         errors.append(f"[recording] unknown setting(s): {', '.join(unknown_keys)}")
     recording = recording_settings(recording_table, errors)
+    talk = str(_table(raw, "keys", errors).get("talk", "space")).lower()
+    talk = " " if talk == "space" else talk
+    if len(talk) != 1 or not (talk.isascii() and talk.isprintable()) or talk in TAKEN_KEYS:
+        errors.append(f"[keys] talk must be \"space\" or one letter, digit or sign other than {', '.join(TAKEN_KEYS)}")
     if errors or core is None:
         raise ConfigError("invalid satellite configuration:\n  - " + "\n  - ".join(errors))
     return Config(
@@ -223,7 +230,7 @@ def parse_config(raw: dict[str, Any]) -> Config:
         barge_in_min_words=barge_words, barge_in_verify_ms=barge_verify, barge_in_voice_ms=barge_voice, barge_in_pause=barge_pause,
         guard_s=guard / 1000, target_words=target, detail_words=detail, stream_first_sentence=stream, yield_to_calls=calls,
         ignore_apps=ignored, turn_detector=turn_detector, recording=recording, trust_wake=trust, people=people,
-        unknown_ceiling=unknown_ceiling)
+        unknown_ceiling=unknown_ceiling, talk_key=talk)
 
 
 def load_config(path: str | Path | None = None, environ: Mapping[str, str] | None = None) -> Config:
