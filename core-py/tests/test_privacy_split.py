@@ -422,3 +422,9 @@ def test_a_hyphen_is_heard_like_a_space(tmp_path: Path, words: str) -> None:
     house.say(words)
     if "record" in words.lower():
         assert "marigold" not in json.dumps(house.rows)
+
+
+@pytest.mark.parametrize("words", ["keep this, at home: marigold", "Keep that, at home, marigold"])
+def test_a_comma_does_not_hide_keep_this_at_home(words: str) -> None:
+    assert keeps_at_home(words)
+    assert not keeps_at_home("keep the dog. At home it is quiet")

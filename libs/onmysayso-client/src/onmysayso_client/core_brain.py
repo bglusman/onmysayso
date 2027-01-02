@@ -304,7 +304,11 @@ class _CoreClient:
             except asyncio.QueueEmpty:
                 break
 
-    async def _connect_and_identify(self, check: TurnCheck | None = None) -> None:
+    async def read_mode(self) -> None:
+        """Hello and nothing else, to hear how this device is set (``keeps_no_sound``)."""
+        await self._connect_and_identify(identify=False)
+
+    async def _connect_and_identify(self, check: TurnCheck | None = None, *, identify: bool = True) -> None:
         await self.close()
         self._identified = False
         self._sent_introduced_role = None
@@ -410,6 +414,9 @@ class _CoreClient:
             await ws.close()
             raise
 
+        if not identify:
+            await ws.close()
+            return
         self._ws = ws
         self._reader_task = asyncio.create_task(self._reader(ws))
         role = self._role_for() if self._role_for is not None else None
@@ -1097,7 +1104,7 @@ class CoreBrain:
         self._owns_session = session is None
         self._clients: dict[str, _CoreClient] = {}
         self._last_turns: dict[str, tuple[str, str]] = {}
-        self.keeps_no_sound = False  # this device is set off the record, by what the core said when a connection was last made
+        self._off_record_device: bool | None = None  # by what the core said when a connection was last made; None: never yet
         self.knows_voice_sessions = False  # by what the core said when a connection was last made
         self.knows_smoke_check = False  # by what the core said when a connection was last made
         self.announce_ha_only = False  # by what the core said when a connection was last made
@@ -1273,7 +1280,7 @@ class CoreBrain:
 
             def connected(client: _CoreClient = client) -> None:
                 self.knows_voice_sessions = client.knows_voice_sessions
-                self.keeps_no_sound = client.keeps_no_sound
+                self._off_record_device = client.keeps_no_sound
                 self.knows_smoke_check = client.knows_smoke_check
                 self.announce_ha_only = client.announce_ha_only
                 self.voice_newcomers_can_manage = client.voice_newcomers_can_manage
@@ -1290,6 +1297,27 @@ class CoreBrain:
         client.notify_sink = self._notify_sink
         client.household_notify_sink = self._household_notify_sink
         return client
+
+    @property
+    def keeps_no_sound(self) -> bool:
+        """Whether none of this device's sound may be recorded: it is set off the record, or the core has not yet said."""
+        return self._off_record_device is not False
+
+    async def learn_device_mode(self) -> None:
+        """Ask the core how this device is set, before anybody speaks, and again until it answers. The look is a smoke check, so
+        that no timer or announcement is delivered to it."""
+        wait = 1.0
+        while self._off_record_device is None:
+            probe = _CoreClient(self._cfg, self._token, self._room, "", self._get_session, self._records_all, smoke=True,
+                                version=self._version, satellite_kind=self._satellite_kind)
+            try:
+                await probe.read_mode()
+            except Exception as e:  # noqa: BLE001 - the core is away: nothing is recorded until it has answered
+                log.warning("how this device is set is not known, so no sound is recorded yet: %s", type(e).__name__)
+                await asyncio.sleep(wait)
+                wait = min(wait * 2, 30.0)
+            else:
+                self._off_record_device = probe.keeps_no_sound
 
     def set_introduced_role_source(self, source: Callable[[str], str | None] | None) -> None:
         """Where to look up the saved role of a voice-introduced account for ``speaker.identify``."""

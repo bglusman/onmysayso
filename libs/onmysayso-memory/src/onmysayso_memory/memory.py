@@ -114,8 +114,8 @@ def mode_flags(mode: str) -> tuple[str, bool]:
     return ("household", False) if mode == "normal" else ("person", mode == "off_the_record")
 
 
-def _phrase_re(phrases: tuple[str, ...]) -> re.Pattern[str] | None:
-    alts = [r"[\s-]+".join(map(re.escape, p.split())) for p in phrases if p.strip()]  # "off-the-record", as a speech model may write it
+def _phrase_re(phrases: tuple[str, ...], between: str = r"[\s-]+") -> re.Pattern[str] | None:
+    alts = [between.join(map(re.escape, p.split())) for p in phrases if p.strip()]  # "off-the-record", as a speech model may write it
     return re.compile(r"\b(" + "|".join(alts) + r")\b", re.IGNORECASE) if alts else None
 
 
@@ -140,7 +140,7 @@ class Privacy:
 
 
 def keeps_at_home(text: str) -> bool:
-    rx = _phrase_re(KEEP_HOME_PHRASES)
+    rx = _phrase_re(KEEP_HOME_PHRASES, r"[\s,-]+")  # also "keep this, at home"
     return rx is not None and rx.search(text or "") is not None
 
 

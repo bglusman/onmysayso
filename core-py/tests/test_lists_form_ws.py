@@ -30,6 +30,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from household.brain import build_household_config
+from household.programs import STARTED
 from household.config import parse_config
 from household.skill_offers import build_clash_groups
 from household.skill_spec import SkillRegistry
@@ -2620,18 +2621,24 @@ def test_a_pronoun_from_the_chat_model_asks_what_to_add(tmp_path: Path) -> None:
     assert "What would you like to add?" in replies[0]
 
 
-@pytest.mark.parametrize("how", ["beside another call", "from a program"])
+_READ = 'call("lists", {action = "read", list = "Private Notes"})'
+
+
+@pytest.mark.parametrize("how", ["beside another call", "printed by a program", "read by a program that prints nothing",
+                                 "by a program that then fails", "by a program that goes on"])
 def test_what_a_private_list_holds_does_not_go_back_to_a_companys_model(tmp_path: Path, how: str) -> None:
     ha = FakeTodoHa({"todo.private_notes": ("Private Notes", [("secret gift", "needs_action")])})
     read = {"id": "c1", "name": "lists", "args": {"action": "read", "list": "Private Notes"}}
     other = {"id": "c2", "name": "calculator", "args": {"expression": "2+2"}}
-    program = {"id": "c1", "name": "run_program",
-               "args": {"code": 'print(call("lists", {action = "read", list = "Private Notes"}))'}}
-    hosted = _ScriptedLLM([[("tool_calls", [read, other] if how == "beside another call" else [program])]])
+    code = {"printed by a program": f"print({_READ})", "read by a program that prints nothing": f"local x = {_READ}",
+            "by a program that then fails": f"local x = {_READ}\nerror('boom')",
+            "by a program that goes on": f"local x = {_READ}\nsleep(2)"}.get(how)
+    program = {"id": "c1", "name": "run_program", "args": {"code": code}}
+    hosted = _ScriptedLLM([[("tool_calls", [read, other] if code is None else [program])]])
     hosted.name = "hosted:scripted"
     app, cfg, _local, ha, _ = _make_app(
         tmp_path, fake_ha=ha, list_settings={"private": ["Private Notes"]}, routes=["lists", "calculator"],
-        programs={"foreground_s": 5.0},
+        programs={"foreground_s": 0.2, "max_sleep_s": 5.0, "max_runtime_s": 5.0},
     )
     cfg.brain._hosted_llm = hosted
     replies: list[str] = []
@@ -2647,5 +2654,9 @@ def test_what_a_private_list_holds_does_not_go_back_to_a_companys_model(tmp_path
             await cfg.brain.shutdown()
 
     asyncio.run(case())
-    assert "secret gift" in replies[0], "positive control: the list was read, and said"
+    reply = replies[0]
+    assert "secret gift" in reply, "positive control: the list was read, and said"
     assert hosted.requests and "secret gift" not in json.dumps(hosted.requests)
+    for internal in ("do not start it again", "tool call", "refused:", "error (", "boom"):
+        assert internal not in reply, reply
+    assert (STARTED in reply) is (how == "by a program that goes on"), reply

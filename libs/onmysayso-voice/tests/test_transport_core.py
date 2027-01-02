@@ -3392,6 +3392,23 @@ def test_a_device_set_off_the_record_keeps_no_sound(tmp_path, off):
     assert bool(mic.strip(b"\0")) is not off and bool(reply.strip(b"\0")) is not off
 
 
+def test_the_core_is_asked_how_the_device_is_set_as_soon_as_a_call_starts():
+    class Asking(StubBrain):
+        looked = 0
+
+        async def learn_device_mode(self):
+            self.looked += 1
+
+    brain = Asking("hello there")
+    t, _, _, _, core = make(brain=brain)
+
+    async def script():
+        await asyncio.sleep(0.05)
+
+    run(drive(core, t, script))
+    assert brain.looked == 1, "with nobody having said anything"
+
+
 # ---------------------------------------------------------------------------------------------- who hears a reply
 
 class _CallTransport(FakeTransport):

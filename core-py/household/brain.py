@@ -93,7 +93,7 @@ from household.policy import TurnDecision, decide_turn
 from household.private_match import BESIDE_PRIVATE, touches
 from household.policy_engine import PolicyDispatcher, PolicyEngine
 from household.policy_lua import default_policy_engines
-from household.programs import INTERRUPTED, STARTED, WITHDRAWN, BackgroundPrograms, GoesOn, TurnPrograms, program_key, require_programs_runtime
+from household.programs import INTERRUPTED, STARTED, STARTED_TOO, WITHDRAWN, BackgroundPrograms, GoesOn, TurnPrograms, program_key, require_programs_runtime
 from household.home_route import run_switch, switch_directive
 from household.mcp_tools import AskedChange, McpHub, TurnMcp
 from household.listening import ListeningRequest, listening_directive, spoken_result
@@ -355,6 +355,7 @@ class _AssistantAdapter:
         self.mcp, self.skills, self.skill_router = mcp, skills, skill_router
         self.skill_settings, self.policy = skill_settings or {}, policy
         self.core_private_reply = False
+        self.private_said: list[str] = []  # what skills say to a person about what they read privately
         self.thinking_first = False
         self.turn_profile, self.turn_lowered = turn_profile, turn_lowered
         self.turn_perhaps_the_tv, self.shared_room = turn_perhaps_the_tv, shared_room
@@ -1989,7 +1990,7 @@ class HouseholdAgent(Agent):
             if private_here or (direct_outs and (len(direct_outs) == len(calls) or (turn_log.core_private_reply and not viewer.local))
                                 and not dup_direct):
                 spoken_parts: list[str] = []
-                for _dn, dout in direct_outs or [(n, o) for n, _, o in turn_log.tool_results[-len(calls):]]:
+                for _dn, dout in direct_outs:
                     if isinstance(dout, Failed):
                         turn_log.must_hear = True
                         line = dout.said or Failed.said
@@ -1998,8 +1999,16 @@ class HouseholdAgent(Agent):
                         line = str(dout).strip()
                         if line:
                             spoken_parts.append(line)
+                if private_here:  # only what is meant to be heard: never a tool's result as the model would get it
+                    spoken_parts += [s.strip() for s in getattr(self.assistant, "private_said", ())]
+                    if not direct_outs:  # a program: what it changed or could not do, in the core's words
+                        turn_log.must_hear = turn_log.must_hear or bool(facts.failed or facts.lookup_failed)
+                        begun = [c for c in facts.changed if c.said == STARTED_TOO]
+                        spoken_parts += [facts.report() or facts.changed_report(skip=begun), facts.lookup_report()]
+                    if prog is not None and prog.started and not facts.failed:
+                        spoken_parts.append(STARTED)
                 if spoken_parts:
-                    yield from out_loud(" ".join(spoken_parts), first=True)
+                    yield from out_loud(" ".join(filter(None, dict.fromkeys(spoken_parts))), first=True)
                 break
             heard = [out for _, _, out in turn_log.tool_results if isinstance(out, Heard)]
             if (getattr(self.assistant, "reply_max_words", None) is not None and len(heard) == len(turn_log.tool_results)
