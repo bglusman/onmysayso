@@ -113,7 +113,7 @@ def normalize_llm_base(url: str) -> str:
 
 def _parse_sha256_hex(raw: str) -> bytes:
     if not isinstance(raw, str) or len(raw) != 64:
-        raise ValueError("token_sha256 must be a 64-character hex string")
+        raise ValueError("token_sha256 must be a 64-character hex string: the SHA-256 of the device's token, not the token itself")
     try:
         digest = bytes.fromhex(raw)
     except ValueError as e:
