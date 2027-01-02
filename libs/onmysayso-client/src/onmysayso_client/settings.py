@@ -261,7 +261,12 @@ def spoken_voice(local: Any, cfg: HostedVoiceConfig | None, environ: Mapping[str
 
     key = secret(cfg.key_env, environ)
     if key is None:
-        raise ConfigError(f"set {cfg.key_env} in the environment (the key of the [hosted_voice] provider)")
+        # Only the usual name is repeated: somebody may have put the key itself in key_env.
+        from onmysayso_voice.hosted_tts import HOSTED_DEFAULTS
+
+        usual = HOSTED_DEFAULTS[cfg.provider][0]
+        which = usual if cfg.key_env == usual else "the variable that key_env names (a variable's name, never the key)"
+        raise ConfigError(f"set {which} in the environment (the key of the [hosted_voice] provider)")
     return SpokenVoice(local, cfg.provider, key, voice=cfg.voice, style=cfg.style, model=cfg.model, timeout_s=cfg.timeout_s)
 
 

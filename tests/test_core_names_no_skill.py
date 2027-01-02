@@ -42,7 +42,7 @@ CEILING: dict[str, int] = {
     "memory_view.py": 6,
     "policy.py": 3,
     "programs.py": 71,
-    "questions.py": 890,
+    "questions.py": 887,
     "questions_judge.py": 10,
     "recipe_route.py": 39,
     "request_log.py": 1,

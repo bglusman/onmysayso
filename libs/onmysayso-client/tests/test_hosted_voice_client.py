@@ -111,3 +111,13 @@ def _access() -> TurnAccess:
     from onmysayso_voice.transport.access import access_for
 
     return replace(access_for(Tier.ADULT, None), person="alice")
+
+
+def test_a_key_put_where_its_variables_name_goes_is_not_echoed() -> None:
+    errors: list[str] = []
+    pasted = "not-a-real-key-123"
+    cfg = hosted_voice_section({"core": {"url": "x"}, "hosted_voice": {"provider": "openai", "key_env": pasted}}, errors)
+    assert cfg is not None and not errors
+    with pytest.raises(ConfigError) as failed:
+        spoken_voice(object(), cfg, {})
+    assert "key_env" in str(failed.value) and pasted not in str(failed.value)

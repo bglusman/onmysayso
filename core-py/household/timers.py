@@ -1034,6 +1034,7 @@ class PersistentTimerScheduler:
         quiet: bool,
         late: bool,
     ) -> bool:
+        asked_quietly = quiet  # a child's, a guest's or an unknown voice's: it rings in the house's own voice
         targets = self._idle_targets(device_id, owner)
         if not targets:
             targets, quiet = self._account_targets(device_id, owner), True
@@ -1054,7 +1055,7 @@ class PersistentTimerScheduler:
             text=text,
             label=clean_label,
             duration_s=duration_s,
-            hosted_voice=True if fixed and self._may_say_hosted() else None,
+            hosted_voice=True if fixed and not asked_quietly and self._may_say_hosted() else None,
         )
         ok = False
         for target in targets:
@@ -1106,7 +1107,7 @@ class PersistentTimerScheduler:
             ha_text = _alarm_text(wt, label, quiet=True, missed=missed, late=late)
             targets = self._idle_targets(dev_id, owner) or ([] if smoke else self._account_targets(dev_id, owner) or self._room_targets(dev_id, room))
             ok = await self._send_entry(tid, kind, due, [(dev_id, t, _alarm_text(wt, label, quiet=quiet, missed=missed, late=late)) for t in targets], ha_text=None if smoke else ha_text, device_id=dev_id,
-                                        fixed=_alarm_text(wt, "", quiet=quiet, missed=missed, late=late))
+                                        fixed=None if quiet else _alarm_text(wt, "", quiet=quiet, missed=missed, late=late))
             if not ok:
                 if not missed:
                     self._try_again(tid, now)
@@ -1135,7 +1136,9 @@ class PersistentTimerScheduler:
             whole = [(dev_id, c, text if self._is_sure(c) and not self._others_there(dev_id, person) else least) for c in found]
         elif not smoke:
             whole = [(dev_id, c, least) for c in (self._room_targets(dev_id, room) if _is_nobody(person) else self._account_targets(dev_id, person))]
-        if await self._send_entry(tid, kind, due, whole, ha_text=None if smoke or target_owner else least, device_id=dev_id, fixed=least):
+        if await self._send_entry(tid, kind, due, whole, ha_text=None if smoke or target_owner else least, device_id=dev_id,
+                                  # For somebody else: who may do that is the household's rule, and no row says a child set it.
+                                  fixed=None if quiet or target_owner else least):
             self._next_try.pop(tid, None)
             if self._on_alert is not None:
                 self._on_alert(dev_id)
@@ -1186,9 +1189,9 @@ class PersistentTimerScheduler:
         """Somebody else the core knows by name is connected to this device, and would hear it too."""
         return any(o and not _is_nobody(o) and o != owner for c in list(self._conns.get(device_id, ())) for o in self._owners_of(c))
 
-    async def _send_entry(self, tid: int, kind: str, due: float, to: list[tuple[str, NotifyTarget, str]], *, ha_text: str | None, fixed: str, device_id: str | None = None) -> bool:
+    async def _send_entry(self, tid: int, kind: str, due: float, to: list[tuple[str, NotifyTarget, str]], *, ha_text: str | None, fixed: str | None, device_id: str | None = None) -> bool:
         """To these connections; on the house speaker (``ha_text``) when none has it and the household allows that.
-        ``fixed``: what would be said with no words of anybody's; only that may be marked for a hosted voice."""
+        ``fixed``: what would be said with no words of anybody's; only that may be marked for a hosted voice. None: nothing may."""
         ok = False
         for dev_id, conn, text in to if self.mode != AnnounceMode.HA_ONLY else ():
             try:

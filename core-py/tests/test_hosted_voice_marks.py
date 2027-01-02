@@ -14,24 +14,33 @@ from typing import Any
 
 import pytest
 from onmysayso_protocol import messages as m
+from onmysayso_tools.list_skill import Device
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from household.brain import _BrainAnnounceHost
+from household.brain import HouseholdBrain, _BrainAnnounceHost
+from household.config import parse_config
 from household.decisions import HostedVoiceFacts, decide, unwrap_decision
 from household.timers import PersistentTimerScheduler
-from test_context_private import ALICE, SECRET, House, ScriptedModel, join, say
+from test_context_private import ALICE, SECRET, TINA, House, ScriptedModel, join, say
+from test_everyday_skills_together import KAEL, _Conn
 from test_gateway_ws import _WSSession
+from web_client.server import HostedVoiceText
 
 
 async def marks(s: _WSSession, text: str, hint: str | None = None, *, account: str | None = None) -> list[bool]:
     """One turn: for each piece of the reply, whether it was marked."""
-    seen: list[bool] = []
+    return [marked for _, marked in await lines(s, text, hint, account=account)]
+
+
+async def lines(s: _WSSession, text: str, hint: str | None = None, *, account: str | None = None) -> list[tuple[str, bool]]:
+    """One turn: each piece of the reply, and whether it was marked."""
+    seen: list[tuple[str, bool]] = []
     until = s.until
 
     async def watched(type_: str, *a, **k):
         msgs = await until(type_, *a, **k)
-        seen.extend(x.get("hosted_voice") is True for x in msgs if isinstance(x, dict) and x["type"] == "reply.text")
+        seen.extend((x["delta"], x.get("hosted_voice") is True) for x in msgs if isinstance(x, dict) and x["type"] == "reply.text")
         return msgs
 
     s.until = watched  # type: ignore[method-assign]
@@ -169,6 +178,151 @@ def test_a_household_can_keep_a_rung_timer_at_home(tmp_path: Path, lua: str) -> 
             assert (await _rung(s, "start the countdown")).get("hosted_voice") is None
 
     house.run(case)
+
+
+@pytest.mark.parametrize("kind,quiet,target,marked", [
+    ("timer", False, "", True), ("timer", True, "", False), ("alarm", True, "", False), ("reminder", True, "", False),
+    ("reminder", False, "alice", False),  # for somebody else: the household may let a child do that, and no row says so
+])
+def test_what_a_child_or_guest_set_rings_in_the_house_voice(tmp_path: Path, kind: str, quiet: bool, target: str, marked: bool) -> None:
+    async def case() -> None:
+        sent: list[m.Notify] = []
+
+        class Conn:
+            busy = False
+
+            async def send_msg(self, msg: m.Notify) -> None:
+                sent.append(msg)
+
+        sched = PersistentTimerScheduler(tmp_path / "t.sqlite", may_say_hosted=lambda: True)
+        await sched.register_connection("d1", Conn(), owner=lambda: "alice")
+        if kind == "timer":
+            eid = sched.set_timer("d1", 0, owner="alice", quiet=quiet)
+        else:
+            eid = sched.set_entry("d1", kind=kind, due_epoch=time.time(), owner="alice", quiet=quiet, target_owner=target,
+                                  wall_time="06:30" if kind == "alarm" else "")
+        await sched._try_fire(eid)
+        await sched.shutdown()
+        assert sent and (sent[0].hosted_voice is True) is marked, sent
+
+    asyncio.run(case())
+
+
+# ------------------------------------------------------------------ lines that say somebody's words back
+
+QUESTION = "Did Sam from school tell you about my diagnosis?"
+
+
+@pytest.mark.parametrize("ask", ["continue the game", "carry on from where we were"])
+def test_a_game_line_that_says_a_players_question_back_is_not_marked(tmp_path: Path, ask: str) -> None:
+    """The second phrase reaches the model, which goes on with the game by its tool and may repeat what that returns."""
+    house = House(tmp_path)
+    house.local = house.brain._local_llm = _SetsTimers("local")
+    house.local.script["carry on from where we were"] = ("questions_game", {"action": "resume"})
+    assert house.brain._hosted_llm is None
+
+    async def case() -> None:
+        async with _WSSession(house.app) as a, _WSSession(house.app) as t:
+            await join(a, ALICE)
+            await join(t, TINA)
+            await say(a, "Start the game of questions now", account=ALICE)
+            await say(a, "Two on separate devices", account=ALICE)
+            await say(t, "I am ready", account=TINA)
+            await say(a, "Why do you ask?", account=ALICE)
+            await say(t, QUESTION, account=TINA)
+            assert all(await marks(a, "pause the game", account=ALICE)), "positive control: a line of the game itself"
+            said = await lines(a, ask, account=ALICE)
+            assert not any(marked for _, marked in said), said
+            if ask == "continue the game":
+                assert QUESTION in "".join(line for line, _ in said), "the house still hears the question"
+            else:
+                assert any(QUESTION in str(msg) for msg in house.local.turns[-1]), "positive control: the model got it"
+
+    house.run(case)
+
+
+def test_a_game_line_that_says_back_what_was_half_heard_is_not_marked(tmp_path: Path) -> None:
+    house = House(tmp_path)
+
+    async def case() -> None:
+        async with _WSSession(house.app) as a, _WSSession(house.app) as t:
+            await join(a, ALICE)
+            await join(t, TINA)
+            await say(a, "Start the game of questions now", account=ALICE)
+            await say(a, "Two on separate devices", account=ALICE)
+            await say(t, "I am ready", account=TINA)
+            await say(a, "Why do you ask?", account=ALICE)
+            await say(t, QUESTION, account=TINA)
+            said = await lines(a, "my diagnosis", account=ALICE)
+            assert "my diagnosis" in said[0][0] and not said[0][1], said
+
+    house.run(case)
+
+
+# ------------------------------------------------------------------ programs
+
+class _Errand:
+    """Reads a private list and announces it, from a program or as a plain announcement of fixed words."""
+
+    label, private_capable = "local:fake", True
+
+    def __init__(self, call: tuple[str, dict[str, Any]]) -> None:
+        self.call = call
+
+    def chat(self, messages: list[dict[str, Any]], tools: list[dict[str, Any]], **_: Any) -> Any:
+        if messages[-1]["role"] == "tool":
+            yield "text", "Done."
+        else:
+            yield "tool_calls", [{"id": "c1", "name": self.call[0], "args": self.call[1]}]
+
+
+CODE = ('local a = call("lists", {action="read", list="Gifts"})\n'
+        'call("announce", {message=a, target_scope="room", target="office"})\nprint("done")')
+HARMLESS = 'call("announce", {message="dinner is ready", target_scope="room", target="office"})\nprint("done")'
+PLAIN = ("announce", {"message": "dinner is ready", "target_scope": "room", "target": "office"})
+
+
+@pytest.mark.parametrize("call,marked", [(("run_program", {"code": CODE}), False),
+                                         (("run_program", {"code": HARMLESS}), False), (PLAIN, True)])
+def test_nothing_a_program_announces_or_says_is_marked(tmp_path: Path, call: tuple[str, dict[str, Any]], marked: bool) -> None:
+    gateway = {"token_sha256": "a" * 64, "gateway": True, "ceiling": "unknown", "user": None}
+    cfg = parse_config({
+        "version": 1, "state_dir": str(tmp_path / "s"), "llm": {"url": "http://127.0.0.1:9", "model": "m"},
+        "ha": {"url": "http://127.0.0.1:9", "token": "t", "dry_run": True}, "announce": {"mode": "ws_only"},
+        "programs": {"max_runtime_s": 3.0, "max_tool_calls": 10, "max_sleep_s": 1.0, "max_instructions": 100000},
+        "skills": {"lists": {"private": ["Gifts"]}},
+        "devices": [{"device_id": "office", **gateway, "attested_accounts": {KAEL: {"person": "Kael", "ceiling": "adult"}}},
+                    {"device_id": "phone", "token_sha256": "b" * 64, "ceiling": "adult", "user": "Rina"}]})
+
+    async def case() -> None:
+        brain = HouseholdBrain(cfg)
+        brain._local_llm = _Errand(call)
+        brain._ha.todo_lists = lambda: [Device("Gifts", "todo", "todo.gifts")]
+        brain._ha.todo_get_items = lambda *a, **k: [{"summary": "surprise ring", "uid": "1", "status": "needs_action"}]
+        await brain.startup()
+        try:
+            devices = {d.device_id: d for d in cfg.web_devices().values()}
+            office, phone = _Conn("office"), _Conn("phone")
+            arrived = asyncio.Event()
+
+            def plays(notify_id: str) -> None:
+                brain.timers.announcement_state("office", notify_id, "playing")
+                arrived.set()
+
+            office.plays = plays
+            await brain.on_connect(devices["office"], office)
+            await brain.on_speaker_message(devices["office"], office, m.SpeakerIdentify(KAEL, "voice", 0.9))
+            await brain.on_connect(devices["phone"], phone)
+            said = [p async for p in brain.reply(conn=phone, device=devices["phone"], turn_id="t1", text="please do my errand",
+                                                 mode="normal", guest=False, child=False)]
+            await asyncio.wait_for(arrived.wait(), 10)
+            notes = [x for x in office.sent if isinstance(x, m.Notify)]
+            assert [n.hosted_voice is True for n in notes] == [marked], notes
+            assert [isinstance(p, HostedVoiceText) for p in said] == [marked] * len(said) and said, said
+        finally:
+            await brain.shutdown()
+
+    asyncio.run(case())
 
 
 @pytest.mark.parametrize("kind,label,wall,marked", [

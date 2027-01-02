@@ -356,6 +356,7 @@ class _AssistantAdapter:
         self.mcp, self.skills, self.skill_router = mcp, skills, skill_router
         self.skill_settings, self.policy = skill_settings or {}, policy
         self.core_private_reply = False
+        self.own_voice_only = False  # set: what this turn says or queues from here on never goes to a hosted voice
         self.thinking_first = False
         self.turn_profile, self.turn_lowered = turn_profile, turn_lowered
         self.turn_perhaps_the_tv, self.shared_room = turn_perhaps_the_tv, shared_room
@@ -3369,10 +3370,11 @@ class HouseholdBrain:
         if not state.smoke and attested_acct and isinstance(conn_room, str) and conn_room:
             state.game_accounts.add(attested_acct)
         grown_ups_only = decision.child and not self._cfg.questions_allow_children  # not offered, described or started
+        said_back = threading.Event()  # set: a line of this turn repeats what somebody said
         room_questions = (
             RoomQuestions(self.questions, device.device_id, conn_room, attested_acct,
                           review_allowed=decision.profile == ProfileName.ADULT and decision.allows(Cap.HOSTED_MODELS),
-                          hosted=self._hosted_llm is not None)
+                          hosted=self._hosted_llm is not None, quoted=said_back)
             if not state.smoke and rec is not None and rec.gateway and isinstance(conn_room, str) and conn_room
             and attested_acct and not decision.private_turn and not decision.guest and not grown_ups_only else None
         )
@@ -3519,7 +3521,8 @@ class HouseholdBrain:
             private or off-the-record turn, or a reply with private content in it; else as the household lets the turn's
             words go to a hosted model. Asked for each piece: a private record read later marks what follows."""
             if (decision.private_turn or decision.holds_private or decision.keeps_to_self or no_store
-                    or turn_log.private_context or turn_log.core_private_reply):
+                    or turn_log.private_context or turn_log.core_private_reply or assistant.core_private_reply
+                    or assistant.own_voice_only or said_back.is_set()):
                 return False
             return self._hosted_voice(caps=decision.access.caps.value, guest=guest, notice=False)
 
