@@ -10,6 +10,7 @@ import numpy as np
 import pytest
 
 from onmysayso_bench import hardware, local_bench, results
+from onmysayso_infra import machine_info as machine
 from onmysayso_router.intents import score as intents_score
 from onmysayso_router.route import RouteResult
 
@@ -42,17 +43,17 @@ def _name_the_machine(monkeypatch, nodename: str) -> None:
 
 
 def test_hardware_info_omits_host_and_reads_linux_details(monkeypatch):
-    monkeypatch.setattr(results.platform, "system", lambda: "Linux")
-    monkeypatch.setattr(results.platform, "machine", lambda: "aarch64")
-    monkeypatch.setattr(results.platform, "release", lambda: "6.11.0")
-    monkeypatch.setattr(results, "_linux_info", lambda: ("ARM Neoverse + NVIDIA Example GPU", 128.0))
-    monkeypatch.setattr(results.shutil, "which", lambda name: "/usr/bin/nvidia-smi" if name == "nvidia-smi" else None)
+    monkeypatch.setattr(machine.platform, "system", lambda: "Linux")
+    monkeypatch.setattr(machine.platform, "machine", lambda: "aarch64")
+    monkeypatch.setattr(machine.platform, "release", lambda: "6.11.0")
+    monkeypatch.setattr(machine, "_linux_info", lambda: ("ARM Neoverse + NVIDIA Example GPU", 128.0))
+    monkeypatch.setattr(machine.shutil, "which", lambda name: "/usr/bin/nvidia-smi" if name == "nvidia-smi" else None)
     monkeypatch.setattr(
-        results,
+        machine,
         "_run",
         lambda cmd: "NVIDIA Example GPU, 570.86.15, 140.00 W" if "nvidia-smi" in cmd[0] else "",
     )
-    hw = results.hardware_info()
+    hw = machine.hardware_info()
     assert "host" not in hw
     assert hw["arch"] == "aarch64"
     assert hw["gpu"] == "NVIDIA Example GPU"
@@ -78,23 +79,23 @@ def test_linux_cpu_name_without_model_name(monkeypatch):
     monkeypatch.setattr(Path, "read_text", make_reader({
         "/proc/cpuinfo": "processor\t: 0\nBogoMIPS\t: 48.00\nHardware\t: ARM Grace\n",
     }))
-    monkeypatch.setattr(results.shutil, "which", lambda _n: None)
-    assert results._linux_cpu_name() == "ARM Grace"
+    monkeypatch.setattr(machine.shutil, "which", lambda _n: None)
+    assert machine._linux_cpu_name() == "ARM Grace"
 
     # 2. /proc/cpuinfo has neither model name nor Hardware -> /proc/device-tree/model
     monkeypatch.setattr(Path, "read_text", make_reader({
         "/proc/cpuinfo": "processor\t: 0\nCPU implementer\t: 0x41\nCPU part\t: 0xd4f\n",
         "/proc/device-tree/model": "NVIDIA DGX Spark\x00\n",
     }))
-    assert results._linux_cpu_name() == "NVIDIA DGX Spark"
+    assert machine._linux_cpu_name() == "NVIDIA DGX Spark"
 
     # 3. Fallback to lscpu Model name
     monkeypatch.setattr(Path, "read_text", make_reader({
         "/proc/cpuinfo": "processor\t: 0\nCPU part\t: 0xd4f\n",
     }))
-    monkeypatch.setattr(results.shutil, "which", lambda n: "/usr/bin/lscpu" if n == "lscpu" else None)
-    monkeypatch.setattr(results, "_run", lambda cmd: "Architecture: aarch64\nModel name: Neoverse-V2\n" if cmd == ["lscpu"] else "")
-    assert results._linux_cpu_name() == "Neoverse-V2"
+    monkeypatch.setattr(machine.shutil, "which", lambda n: "/usr/bin/lscpu" if n == "lscpu" else None)
+    monkeypatch.setattr(machine, "_run", lambda cmd: "Architecture: aarch64\nModel name: Neoverse-V2\n" if cmd == ["lscpu"] else "")
+    assert machine._linux_cpu_name() == "Neoverse-V2"
 
 
 def test_mac_details_parses_low_power_mode(monkeypatch):
@@ -105,9 +106,9 @@ def test_mac_details_parses_low_power_mode(monkeypatch):
             return "System-wide power settings:\n lowpowermode         1\n"
         return ""
 
-    monkeypatch.setattr(results, "_run", fake_run)
-    monkeypatch.setattr(results.platform, "machine", lambda: "arm64")
-    d = results._mac_details()
+    monkeypatch.setattr(machine, "_run", fake_run)
+    monkeypatch.setattr(machine.platform, "machine", lambda: "arm64")
+    d = machine._mac_details()
     assert d["gpu"] == "Apple Silicon"
     assert d["driver"] == "macOS 15.2"
     assert d["power_mode"] == "low_power"
@@ -839,7 +840,7 @@ def test_chat_stage_uses_core_snapshot_by_default_and_fingerprints(monkeypatch):
         model_info_fn=lambda *_a: {},
     )
     assert st["status"] == "ok"
-    assert st["case_set_version"] == "chat-core-v3"
+    assert st["case_set_version"] == "chat-core-v4"
     assert st["extra"]["snapshot_version"] == hardware.chat_snapshot.CURRENT_CHAT_SNAPSHOT
     assert re.fullmatch(r"[0-9a-f]{16}", st["fingerprint"])
     assert "You are SaySo" in captured[0]["system"]
