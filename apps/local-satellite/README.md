@@ -71,7 +71,8 @@ On Linux first: `sudo apt install libportaudio2 bzip2`.
      -L 18765:127.0.0.1:18765 -L 10300:<stt address>:10300 -L 10210:<tts address>:10210 <user>@<host>
    ```
 6. **Check, then talk.** `check` neither listens nor makes a sound.
-   On macOS (Apple silicon; Intel Macs are not supported):
+   On macOS (Apple silicon; Intel Macs are not supported, though one running Linux can be a satellite: not tried by us on Mac
+   hardware):
    ```sh
    export ONMYSAYSO_SATELLITE_TOKEN="$(security find-generic-password -s onmysayso-satellite -w)"
    uv run local-satellite check
