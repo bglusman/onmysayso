@@ -16,6 +16,7 @@ import json
 import math
 import os
 import random
+import re
 import shlex
 import subprocess
 import sys
@@ -2530,6 +2531,12 @@ def _write_summary(markdown: str) -> None:
             fh.write(markdown + "\n")
 
 
+def _failure_text(output: str, limit: int = 20_000) -> str:
+    """What pytest said about its failures: from the FAILURES/ERRORS heading on, or else the end of the output."""
+    heading = re.search(r"^=+ (?:FAILURES|ERRORS) =+$", output, re.MULTILINE)
+    return output[heading.start():][:limit] if heading else output[-limit:]
+
+
 def run_nightly_part(
     part: str,
     *,
@@ -2548,6 +2555,7 @@ def run_nightly_part(
 
     modes = ("plain", "plain", "busy")
     outcomes: list[dict[str, str]] = []
+    failures: list[tuple[str, str]] = []  # (which pass, what pytest said): a flip cannot be explained without it
     for i, mode in enumerate(modes, 1):
         res = run_once(
             mode,
@@ -2559,6 +2567,8 @@ def run_nightly_part(
         )
         print(f"nightly {part} pass {i}/3 ({mode}): exit={res.returncode} failed={len(res.failed)} ({res.duration:.1f}s)", flush=True)
         outcomes.append(res.outcomes)
+        if res.returncode != 0:
+            failures.append((f"pass {i}/3 ({mode})", _failure_text(res.output)))
 
     flaky, always_failed = compare_outcomes(outcomes)
     lines = [f"### Nightly flaky ({part})", ""]
@@ -2579,6 +2589,9 @@ def run_nightly_part(
         for nid, states in always_failed[:30]:
             lines.append(f"- `{nid}` ({', '.join(states)})")
     _write_summary("\n".join(lines))
+    if flaky:
+        for which, text in failures:  # the job log only: tracebacks are too long for the summary
+            print(f"\n--- nightly {part} {which} output ---\n{text}", flush=True)
     return 1 if flaky else 0
 
 

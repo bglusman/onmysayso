@@ -660,7 +660,7 @@ def test_parts_plan_run_and_verify_end_to_end(tmp_path: Path) -> None:
 # ------------------------------------------------------------------ nightly & workflows & docs
 
 
-def test_nightly_part_reports_flips_and_writes_summary(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_nightly_part_reports_flips_and_writes_summary(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
     _init_repo(tmp_path)
     counter = tmp_path / "count.txt"
     counter.write_text("0", encoding="utf-8")
@@ -680,6 +680,8 @@ def test_flips():
     monkeypatch.setenv("GITHUB_STEP_SUMMARY", str(summary_file))
     rc = flaky.run_nightly_part("1/1", root=tmp_path, seed=1, busy_procs=0, files_override=[tfile.relative_to(tmp_path).as_posix()])
     assert rc == 1
+    log = capsys.readouterr().out
+    assert "pass 2/3 (plain) output" in log and "assert 2 != 2" in log  # why it failed, not only that it did
     summary = summary_file.read_text(encoding="utf-8")
     assert "test_flips" in summary
     assert "passed" in summary and "failed" in summary
