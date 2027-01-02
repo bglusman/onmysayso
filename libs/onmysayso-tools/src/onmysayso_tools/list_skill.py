@@ -23,6 +23,7 @@ from onmysayso_tools.list_parser import (
 )
 from onmysayso_tools.outcome import Looked
 from onmysayso_tools.skill_spec import SkillLlm, PolicyLimit, Skill, SkillResult, SkillStatus, speak_tool_result
+from onmysayso_tools.spoken_words import WAIT_ONLY_RE
 from onmysayso_voice.speakerid.access import Cap
 
 LIST_ACCESS_DECISION = "list_access"
@@ -838,6 +839,9 @@ class ListSkill:
             return None
         started, eid, name = time.perf_counter(), str(ex.values.get("list_entity_id") or ""), str(ex.values.get("list_name") or "the list")
         priv = bool(ex.private or env.settings.is_private(eid, name))
+        if WAIT_ONLY_RE.match(text):  # no answer and no refusal: the question stays, its time starts again
+            s.put(env.key, ex)
+            return ListResponse("ask", "Okay.", private=priv)
         if ex.asked_field == "continue":
             if (ans := parse_yes_no_answer(text, mode="continue")) is None:
                 s.clear(env.key)

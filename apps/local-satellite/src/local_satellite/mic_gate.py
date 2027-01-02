@@ -65,7 +65,7 @@ class Block(enum.Enum):
 class MicGate:
     def __init__(self, spotter: WakeSpotter | None, is_speech: Callable[[bytes], bool], *, engaged: Callable[[], bool],
                  on_wake: Callable[[], None] = lambda: None, on_close: Callable[[], None] = lambda: None,
-                 clock: Callable[[], float] = time.monotonic) -> None:
+                 clock: Callable[[], float] = lambda: time.monotonic()) -> None:  # looked up at each use: tests make up time
         """``spotter`` None: no acoustic wake, the gate stands open (the core's transcript gate decides alone).
         ``engaged``: the core is in a conversation (its window is open, or it listens always)."""
         self._spotter, self._is_speech, self._engaged, self._on_wake, self._on_close, self._clock = (

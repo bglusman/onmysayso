@@ -11,7 +11,7 @@ from onmysayso_voice.speakerid.access import Cap
 from onmysayso_voice.speakerid.picker import KnownBy
 from onmysayso_voice.speakerid.policy import Tier
 from onmysayso_voice.transport import BargeIn, Speaker, TranscriptWakeDetector, VoiceCore, WakeGate
-from onmysayso_voice.transport.fake import FakeTransport, StubBrain, StubSynthesizer, StubTranscriber
+from onmysayso_voice.transport.fake import FakeTransport, StubBrain, StubSynthesizer, StubTranscriber, run_simulated
 from onmysayso_voice.transport.wake_gate import PLAIN_STOP_PAUSE, WakeMatch, asks_stop_or_pause, is_closer
 
 ADULT = Speaker("acct-adult", Tier.ADULT)
@@ -26,7 +26,7 @@ def pcm(ms: int, amp: int) -> bytes:
 
 
 def run(coro):
-    return asyncio.run(asyncio.wait_for(coro, 20))
+    return run_simulated(asyncio.wait_for(coro, 20))  # the pauses below are made-up time: all work is done first
 
 
 async def speak(t: FakeTransport, who: Speaker, ms: int = 600) -> None:

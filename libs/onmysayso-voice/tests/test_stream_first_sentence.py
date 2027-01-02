@@ -9,7 +9,7 @@ import pytest
 
 from onmysayso_voice.speakerid.policy import Tier
 from onmysayso_voice.transport import Speaker, VoiceCore
-from onmysayso_voice.transport.fake import FakeTransport, StubSynthesizer, StubTranscriber
+from onmysayso_voice.transport.fake import FakeTransport, StubSynthesizer, StubTranscriber, run_simulated
 from onmysayso_voice.transport.policy import BargeIn
 from onmysayso_voice.transport.reply_budget import OFFER, absolute_for, budget, early_prefix, early_sentence, words
 
@@ -146,7 +146,7 @@ async def drive(core, t, script):
 
 
 def run(core, t, script):
-    asyncio.run(asyncio.wait_for(drive(core, t, script), 20))
+    run_simulated(asyncio.wait_for(drive(core, t, script), 20))
 
 
 LONG = " ".join(sentence(18, c) for c in "abcd")  # 72 words: over the cap at the default target
@@ -326,7 +326,7 @@ def test_a_call_that_ends_while_the_brain_writes_releases_the_floor():
         seen["locked"], seen["playing"] = core._floor.locked(), core.playing
         seen["leftover"] = [x for x in asyncio.all_tasks() if x is not asyncio.current_task()]
 
-    asyncio.run(asyncio.wait_for(go(), 20))
+    run_simulated(asyncio.wait_for(go(), 20))
     assert seen["locked"] is False and seen["playing"] is False and seen["leftover"] == []
 
 
@@ -506,7 +506,7 @@ def test_a_call_torn_down_in_the_gap_leaves_nothing_running():
         await asyncio.sleep(0.05)
         return [x for x in asyncio.all_tasks() if x is not asyncio.current_task()]
 
-    assert asyncio.run(asyncio.wait_for(go(), 20)) == []
+    assert run_simulated(asyncio.wait_for(go(), 20)) == []
 
 
 @pytest.mark.parametrize("text", ["Dinner is at 7 p.m. tonight. ", 'He met "Dr. Smith" yesterday. ', "Use a warm light (e.g. the lamp). "])
