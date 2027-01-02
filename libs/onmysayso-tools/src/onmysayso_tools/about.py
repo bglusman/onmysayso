@@ -139,6 +139,9 @@ ABOUTS: tuple[About, ...] = (
           ("wake me at half past six", "what alarms do I have?"), "", Proof.TESTED, route="alarms"),
     About("reminders", "Reminders", "Reminds you, or somebody else at home, of something at a set time.",
           ("remind me to call the dentist at ten",), "", Proof.TESTED, route="reminders"),
+    About("announce", "Announcements", "Says your message out loud at home: to everybody, to one room, or to one person.",
+          ("tell everybody dinner is ready", "tell the kitchen the parcel is here"), "", Proof.TESTED, route="announce",
+          note="Guests and unrecognized voices reach only their own room. Not on private turns. Off when announce.mode is ha_only."),
     About("listening", "How it listens", "Changes, for one conversation, whether it needs its name first.",
           ("you don't need to wait for your name", "only answer when I say your name"), "", Proof.TESTED, ("set_listening_mode",)),
 )

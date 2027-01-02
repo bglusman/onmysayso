@@ -18,7 +18,7 @@ sys.path[:0] = [str(HERE.parent), str(HERE)]
 from call_rig import Library, voice_call  # noqa: E402
 from household.authority import dispatch_tool  # noqa: E402
 from household.policy import decide_turn  # noqa: E402
-from household.recipe_route import RecipeCursors, RecipeKey, recipe_directive, run_recipe_ask  # noqa: E402
+from onmysayso_tools.recipe_steps import RecipeCursors, RecipeKey, recipe_directive, run_recipe_ask  # noqa: E402
 from onmysayso_tools import recipes as recipes_mod  # noqa: E402
 from onmysayso_tools.recipes import RECIPE_TOOL, RecipeTool  # noqa: E402
 

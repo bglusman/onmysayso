@@ -56,7 +56,7 @@ class RecipeAsk:
     explicit: bool = True  # the words "step" or "recipe" were said (a bare "next" is not clearly about the recipe)
 
 
-def _clean_query(raw: str) -> str | None:
+def clean_query(raw: str) -> str | None:
     """A dish or ingredient name worth sending out: short, with no clause words. None otherwise (the model decides)."""
     q = re.sub(r"^(?:the|a|an|some)\s+", "", re.sub(r"\s+recipe$", "", _TAIL.sub("", raw).strip()))
     words = q.split()
@@ -76,7 +76,7 @@ def recipe_directive(text: str) -> RecipeAsk | None:
             q = _TAIL.sub("", m["q"]).strip()
             if q in _REFERENCE:  # "the recipe for that": the dish the cursor is on ("with that": the model decides)
                 return RecipeAsk("ingredients") if by == "name" else None
-            if _ORDINAL.search(q) or (q := _clean_query(q)) is None:
+            if _ORDINAL.search(q) or (q := clean_query(q)) is None:
                 return None  # "the second one", or a whole sentence: the model has the conversation
             return RecipeAsk("search", q, by)
     if m := _ING_FOR.match(t):
@@ -84,7 +84,7 @@ def recipe_directive(text: str) -> RecipeAsk | None:
         if q in _REFERENCE:
             return RecipeAsk("ingredients", explicit="recipe" in t)
         # "ingredients in my blood pressure medication" is not a recipe: a name is searched only when a recipe is meant
-        if "recipe" not in t or _ORDINAL.search(q) or (q := _clean_query(q)) is None:
+        if "recipe" not in t or _ORDINAL.search(q) or (q := clean_query(q)) is None:
             return None
         return RecipeAsk("ingredients", q)
     if _ING_BARE.match(t):
@@ -112,6 +112,7 @@ class _Place:
     n: int
     expires: float
     fresh: bool = True  # the last turn for this key was a recipe turn
+    followed: bool = False  # it still was when the turn now running began
 
 
 class RecipeCursors:
@@ -135,6 +136,16 @@ class RecipeCursors:
             self._places.move_to_end(key)
             while len(self._places) > CURSOR_MAX:
                 self._places.popitem(last=False)
+
+    def new_turn(self, key: RecipeKey, *, keep: bool) -> None:
+        """A turn begins: remember whether it follows a recipe turn; without ``keep`` the place also turns stale."""
+        with self._lock:
+            if (place := self._places.get(key)) is not None:
+                self._places[key] = replace(place, followed=place.fresh, fresh=place.fresh and keep)
+
+    def followed(self, key: RecipeKey) -> bool:
+        place = self.get(key)
+        return place is not None and place.followed
 
     def stale(self, key: RecipeKey) -> None:
         """Another turn (the model's, media control) came between: bare "next" no longer means the recipe."""
