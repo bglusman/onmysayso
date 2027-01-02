@@ -821,11 +821,13 @@ async def test_a_button_press_from_an_unknown_voice_is_answered_in_button_mode_w
             s._playback_heard(True)
             await dev.wake(None)  # button press
             await dev.say(noise(2.5))
-            await until(lambda: brain.asked == ["what time is it"] and dev.state == "IDLE")
+            def noted():  # written when the turn ends, which can be after the speaker is idle again
+                return any("button press answered while wake words are off because of media_player.den" in r.message for r in caplog.records)
+
+            await until(lambda: brain.asked == ["what time is it"] and dev.state == "IDLE" and noted())
             assert brain.access[0].person == SOMEONE
             assert brain.access[0].profile == "unknown"
             assert tts.said == ["It is noon."]
-            assert any("button press answered while wake words are off because of media_player.den" in r.message for r in caplog.records)
         finally:
             s.quit()
             await asyncio.wait_for(task, 5)
