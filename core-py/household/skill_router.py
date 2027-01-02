@@ -1587,3 +1587,12 @@ def run_routed_skill(
         else:
             offer_store.clear(offer_key)
     return spoken
+
+
+def pick_listed(router: SkillRouter, command: str, options: Mapping[str, str], instructions: str, *,
+                decision: TurnDecision, cancel: CancelHandle, remaining_s: float | None) -> str | None:
+    """One key of a fixed list, picked by the decision model under this turn's gate; ``None`` to go on without it."""
+    if not decision.hosted_allowed and router.local_client is None:
+        return None
+    return router.choose_option(command, options, instructions=instructions, decision=decision, cancel=cancel,
+                                remaining_s=remaining_s, stage="pick")

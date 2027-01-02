@@ -29,6 +29,7 @@ from onmysayso_tools.home import HomeTool
 from onmysayso_tools.outcome import Changed, Unsure
 from onmysayso_tools.skill_index import index_entries
 from onmysayso_tools.skill_spec import SkillLlm
+from onmysayso_tools.tools import BY_NAME
 from web_client.server import create_app
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -48,6 +49,10 @@ class PhraseCase:
     route_skill: str
     phrase: str
     xfail_reason: str = ""
+    pick: str = ""  # the second decision: an option key, or the trimmed text the model should choose
+    expect: str = ""  # part of the reply that shows the thing was really done
+    before: str = ""  # an earlier turn of the same call
+    listening: str = ""  # what the voice call says it is doing now
 
 
 # Every ability with decision_model=True in skill_index must have at least 5 distinct everyday phrasings here.
@@ -150,6 +155,80 @@ PHRASE_TABLE: tuple[PhraseCase, ...] = (
     PhraseCase("media", "music", "turn it up"),
 )
 
+
+def _say(ability: str, skill: str, phrase: str, expect: str, pick: str = "", **more: str) -> PhraseCase:
+    return PhraseCase(ability, skill, phrase, pick=pick, expect=expect, **more)
+
+
+_FIND_PANCAKES = "find a recipe for pancakes"
+
+PHRASE_TABLE += (
+    # the clock
+    _say("time", "clock", "what time is it", "It is "),
+    _say("time", "clock", "what's the time", "It is "),
+    _say("time", "clock", "what day is it today", "It is "),
+    _say("time", "clock", "tell me today's date", "It is "),
+    _say("time", "clock", "could you tell me the time please", "It is "),
+    _say("time", "clock", "hey say so, have you got the time", "It is "),
+    # memory: the pick is the trimmed text
+    _say("memory", "remember_note", "remember that the gate code is on the fridge", "Remembered", "the gate code is on the fridge"),
+    _say("memory", "remember_note", "make a note that the bins go out on Tuesday", "Remembered", "the bins go out on Tuesday"),
+    _say("memory", "remember_note", "keep in mind that the car needs new tyres", "Remembered", "the car needs new tyres"),
+    _say("memory", "remember_note", "hey say so, jot down that the plumber comes on Friday please", "Remembered",
+         "the plumber comes on Friday"),
+    _say("memory", "remember_note", "the paint is in the shed, remember that", "Remembered", "the paint is in the shed"),
+    _say("memory", "recall_note", "what did I ask you to remember about the spare key", "in the drawer", "the spare key"),
+    _say("memory", "recall_note", "do you remember where the ladder is", "behind the shed", "the ladder is"),
+    # forget
+    _say("forget", "forget_note", "forget what I told you about the dentist", "Shall I forget", "the dentist"),
+    _say("forget", "forget_note", "delete my note about the spare key", "Shall I forget", "the spare key"),
+    _say("forget", "forget_note", "could you erase the note about the ladder", "Shall I forget", "the ladder"),
+    _say("forget", "forget_note", "get rid of my note about the dentist please", "Shall I forget", "the dentist"),
+    _say("forget", "forget_note", "scrap what I said about the spare key", "Shall I forget", "the spare key"),
+    # web search
+    _say("web_search", "web_lookup", "search the web for sourdough starter ratios", "From the web", "sourdough starter ratios"),
+    _say("web_search", "web_lookup", "google the opening hours of the science museum", "From the web",
+         "the opening hours of the science museum"),
+    _say("web_search", "web_lookup", "look up how tall a giraffe is", "From the web", "how tall a giraffe is"),
+    _say("web_search", "web_lookup", "search online for bus times to the city", "From the web", "bus times to the city"),
+    _say("web_search", "web_lookup", "can you find out who painted the night watch online", "From the web",
+         "who painted the night watch"),
+    # other home devices
+    _say("other_devices", "home_devices", "turn off the den fan", "den fan off"),
+    _say("other_devices", "home_devices", "the den fan can go off now", "den fan off", "off_1"),
+    _say("other_devices", "home_devices", "can you get the den fan going", "den fan on", "on_1"),
+    _say("other_devices", "home_devices", "what is the office temperature", "21", "state_1"),
+    _say("other_devices", "home_devices", "how warm does the office temperature say it is", "21", "state_1"),
+    # recipes
+    _say("recipe", "recipe_steps", _FIND_PANCAKES, "flour"),
+    _say("recipe", "recipe_steps", "how do I make pancakes", "flour", "search"),
+    _say("recipe", "recipe_steps", "teach me to cook pancakes", "flour", "search"),
+    _say("recipe", "recipe_steps", "what comes next in the recipe", "Whisk", "next", before=_FIND_PANCAKES),
+    _say("recipe", "recipe_steps", "read me the first cooking instruction", "Whisk", "first", before=_FIND_PANCAKES),
+    # learning mode
+    _say("socratic", "socratic", "start learning mode", "is on"),
+    _say("socratic", "socratic", "help me learn by asking me questions", "is on", "start"),
+    _say("socratic", "socratic", "I would rather think it through, go into your teaching mode", "is on", "start"),
+    _say("socratic", "socratic", "enough of the learning mode", "is off", "stop"),
+    _say("socratic", "socratic", "no more lesson for now", "is off", "stop"),
+    # how I listen
+    _say("listening_mode", "listening_choice", "disable the wake word", "always", listening="wake_word"),
+    _say("listening_mode", "listening_choice", "you can stop waiting for the wake word", "always", "always",
+         listening="wake_word"),
+    _say("listening_mode", "listening_choice", "only answer when I say your name", "wake word", "wake_word",
+         listening="always"),
+    _say("listening_mode", "listening_choice", "please respond to everything you hear from now on", "always", "always",
+         listening="wake_word"),
+    _say("listening_mode", "listening_choice", "go quiet unless you hear the wake word", "wake word", "wake_word",
+         listening="always"),
+    # game start
+    _say("questions_game", "question_game", "start the game of questions", "?"),
+    _say("questions_game", "question_game", "let's play the game of questions", "?"),
+    _say("questions_game", "question_game", "fancy a round of only asking questions", "?", "start_unknown"),
+    _say("questions_game", "question_game", "how about a round where we may only ask questions", "?", "start_unknown"),
+    _say("questions_game", "question_game", "I want to play the question game against you", "?", "start_solo"),
+)
+
 _MIN_PHRASINGS_PER_ABILITY = 5
 
 
@@ -188,7 +267,8 @@ class _RoutingFakeDecisionClient:
     and the requested questions.
     """
 
-    def __init__(self, target_skill: str, *, expected_phrase: str) -> None:
+    def __init__(self, target_skill: str, *, expected_phrase: str, pick: str = "") -> None:
+        self.pick = pick
         self.target_skill = target_skill
         self.expected_phrase = expected_phrase
         self.choose_calls: list[tuple[str, dict[str, str]]] = []
@@ -206,10 +286,14 @@ class _RoutingFakeDecisionClient:
     ) -> tuple[dict[str, float], None, float]:
         utt = self._utterance(state)
         self.choose_calls.append((utt, dict(options)))
-        if utt.strip().lower() == self.expected_phrase.strip().lower() and self.target_skill in options:
-            pick = self.target_skill
-        else:
-            pick = "none"
+        pick = "none"
+        if utt.strip().lower() == self.expected_phrase.strip().lower():
+            if self.target_skill in options:
+                pick = self.target_skill
+            elif self.pick in options:
+                pick = self.pick
+            elif self.pick:  # only exactly what code offered: the fake writes no text
+                pick = next((k for k, v in options.items() if v.endswith(f'"{self.pick}"')), "none")
         scores = {k: (0.96 if k == pick else 0.005) for k in options}
         return scores, None, 1.0
 
@@ -300,6 +384,8 @@ class _OfflineHomeHaAdapter:
                     "humidity": 60,
                 },
             }
+        if entity_id == "sensor.office_temperature":
+            return {"state": "21", "attributes": {"friendly_name": "office temperature", "unit_of_measurement": "°C"}}
         return self.home.read_state(entity_id) or {}
 
     def weather_forecast(self, entity_id: str, kind: str) -> list[dict[str, Any]]:
@@ -330,6 +416,10 @@ class _OfflineHomeHaAdapter:
         return []
 
     def converse(self, text: str) -> dict[str, Any]:
+        if text == "what is the office temperature":  # Home Assistant's own agent answers for sensors
+            return {"ok": True, "changed": False, "speech": "It is 21 degrees", "targets": ["sensor.office_temperature"]}
+        if "den fan" in text:
+            return {"ok": True, "changed": True, "speech": "Done", "targets": ["fan.den"]}
         out = self.home.dispatch({"request": text})
         dev = self.home._find_by_request(text)
         targets = [dev.entity_id] if dev is not None else []
@@ -346,6 +436,8 @@ def _make_fake_home() -> FakeHome:
         Device("office lamp", "light", "light.office_lamp", ("brightness", "warm or cool white")),
         Device("den spots", "light", "light.den_spots", ("brightness", "warm or cool white")),
         Device("desk lamp", "light", "light.desk_lamp", ("brightness",)),
+        Device("den fan", "fan", "fan.den", ()),
+        Device("office temperature", "sensor", "sensor.office_temperature", ()),
     )
     rooms = {
         "light.kitchen": "kitchen",
@@ -370,7 +462,12 @@ def _run_gateway_phrase(
 ) -> tuple[str, _CountingLLM, _CountingLLM, _RoutingFakeDecisionClient]:
     hosted = _CountingLLM("hosted")
     local = _CountingLLM("local")
-    dec_client = _RoutingFakeDecisionClient(case.route_skill, expected_phrase=case.phrase)
+    dec_client = _RoutingFakeDecisionClient(case.route_skill, expected_phrase=case.phrase, pick=case.pick)
+    results = [{"title": "Example page", "url": "https://example.org/a", "snippet": "A made-up answer."}]
+    monkeypatch.setattr(BY_NAME["web_search"], "fn", lambda _c, _a: json.dumps({"results": results}))
+    recipe_file = tmp_path / "recipes.json"
+    recipe_file.write_text(json.dumps([{"name": "Pancakes", "ingredients": ["flour", "milk", "eggs"],
+                                        "steps": ["Whisk it all together.", "Fry in a hot pan."]}]))
     raw: dict[str, Any] = {
         "version": 1,
         "state_dir": str(tmp_path / "state"),
@@ -396,6 +493,7 @@ def _run_gateway_phrase(
         "media": {"speakers": {"kitchen": "media_player.kitchen"}, "default_room": "kitchen",
                   "music": {"backend": "music_assistant"}},
         "books": {"url": "http://127.0.0.1:9", "user": "reader", "password_env": "BOOKS_TEST_PW"},
+        "recipes": {"file": str(recipe_file)},
         "decisions": {"router": "gemini-decision-2"},
     }
     monkeypatch.setenv("BOOKS_TEST_PW", "stub-books-value")
@@ -432,6 +530,10 @@ def _run_gateway_phrase(
         visibility="person",
     ))
 
+    for i, fact in enumerate(("the spare key is in the drawer", "the dentist moved to Monday", "the ladder is behind the shed")):
+        brain._log_memory.append(Event(session_id="prior-session", said_by="Alice", kind="remember", text=fact,
+                                       turn_id=f"seed-{i + 2}", visibility="household"))
+
     app = create_app(cfg)
 
     async def _run() -> str:
@@ -442,14 +544,18 @@ def _run_gateway_phrase(
                 assert isinstance(hello, dict) and hello["type"] == "hello.ok"
                 await s.send({"type": "speaker.identify", "account": "@alice:example.org", "method": "voice", "score": 0.9})
                 await s.recv()  # speaker.state
-                await s.send({
-                    "type": "turn.start",
-                    "turn_id": "t1",
-                    "input": "text",
-                    "speaker": {"account": "@alice:example.org"},
-                    "text": case.phrase,
-                })
-                return _text_of(await s.until("reply.done"))
+                reply = ""
+                for i, said in enumerate(t for t in (case.before, case.phrase) if t):
+                    await s.send({
+                        "type": "turn.start",
+                        "turn_id": f"t{i + 1}",
+                        "input": "text",
+                        "speaker": {"account": "@alice:example.org"},
+                        "text": said,
+                        **({"listening_mode": case.listening} if case.listening else {}),
+                    })
+                    reply = _text_of(await s.until("reply.done"))
+                return reply
         finally:
             await brain.shutdown()
 
@@ -487,6 +593,7 @@ def test_decision_model_phrase_does_not_call_chat_llm(
     assert "bluebird" not in json.dumps([c[0] for c in dec_client.choose_calls])
     assert "bluebird" not in json.dumps([c[0] for c in dec_client.choose_many_calls])
     assert spoken, f"empty reply for {case.phrase!r}"
+    assert case.expect.lower() in spoken.lower(), f"{case.phrase!r} was not carried out: {spoken!r}"
     if not case.xfail_reason:
         assert spoken != "That didn't work.", f"stub failed for {case.ability}/{case.phrase!r}"
         assert "aren't set up" not in spoken, f"host not wired for {case.ability}/{case.phrase!r}"

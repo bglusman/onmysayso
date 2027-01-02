@@ -1479,6 +1479,11 @@ class RoomQuestions:
                                   direct=action in ("start_now", "solo_now", "shared_now"),
                                   local_only=self.local_only)
 
+    def leave_paused(self) -> None:
+        """End what this player had paused, as another activity begins; other people's stays paused."""
+        if self.paused():
+            self.run({"action": "stop"})
+
     def opens_by_code(self, text: str) -> bool:
         """Whether ``command`` knows how to begin from ``text`` without a model saying what was meant."""
         n = _normalize(text)

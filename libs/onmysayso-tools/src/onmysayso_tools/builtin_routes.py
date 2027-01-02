@@ -13,6 +13,10 @@ from onmysayso_tools.light_skill import LIGHTS_SKILL, make_lights_skill
 from onmysayso_tools.list_skill import LISTS_SKILL, ListSettings, make_lists_skill, parse_list_settings
 from onmysayso_tools.media_skill import MEDIA_SKILL, parse_music_settings
 from onmysayso_tools.skill_spec import Skill
+from onmysayso_tools.spoken_routes import (
+    CLOCK_SKILL, FORGET_SKILL, GAME_SKILL, LEARNING_SKILL, LISTENING_SKILL, RECALL_SKILL, RECIPE_SKILL, REMEMBER_SKILL, WEB_SKILL,
+    make_devices_skill,
+)
 from onmysayso_tools.timer_routes import TIMER_ROUTES
 from onmysayso_tools.weather_skill import WEATHER_SKILL
 
@@ -29,6 +33,14 @@ BUILTIN_ROUTE_GROUPS: dict[str, tuple[Skill, ...]] = {
     "reminders": (REMINDER_SKILL,),
     "calculator": (CALCULATOR_SKILL,),
     "media": (MEDIA_SKILL,),
+    "clock": (CLOCK_SKILL,),
+    "memory": (REMEMBER_SKILL, RECALL_SKILL, FORGET_SKILL),
+    "web": (WEB_SKILL,),
+    "devices": (make_devices_skill(),),
+    "recipes": (RECIPE_SKILL,),
+    "listening": (LISTENING_SKILL,),
+    "learning": (LEARNING_SKILL,),
+    "game": (GAME_SKILL,),
 }
 
 BUILTIN_ROUTE_NAMES: tuple[str, ...] = tuple(BUILTIN_ROUTE_GROUPS)
@@ -74,6 +86,8 @@ def load_builtin_routes(
             raise ValueError(f"unknown decisions route group {name!r}; expected one of {BUILTIN_ROUTE_NAMES}")
         if name == "lights":
             out.append(make_lights_skill(send_targets=(target_picker == "model")))
+        elif name == "devices":
+            out.append(make_devices_skill(send_targets=(target_picker == "model")))
         elif name == "lists":
             raw = skill_settings.get("lists") if isinstance(skill_settings, Mapping) else None
             settings = raw if isinstance(raw, ListSettings) else parse_list_settings(raw)
