@@ -17,7 +17,7 @@ pre { white-space: pre-wrap; }
 small, .small { font-size: var(--size-small); color: var(--soft); }
 [hidden] { display: none !important; }
 :focus-visible { outline: 3px solid var(--ink); outline-offset: 3px; border-radius: 4px; }
-[data-tone="yes"] :focus-visible, [data-tone="some"] :focus-visible, [data-tone="no"] :focus-visible, [data-tone="hush"] :focus-visible { outline-color: var(--on-colour); }
+[data-tone="yes"] :focus-visible, [data-tone="some"] :focus-visible, [data-tone="no"] :focus-visible, [data-tone="hush"] :focus-visible, .offline :focus-visible, .draft-banner :focus-visible { outline-color: var(--on-colour); }
 .big { font-family: var(--big); font-weight: 800; letter-spacing: -.01em; line-height: 1.02; text-wrap: balance; }
 .sr { position: absolute !important; width: 1px !important; height: 1px !important; min-height: 0 !important; padding: 0 !important; border: 0 !important; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
 .skip { position: absolute; left: 12px; top: -80px; z-index: 30; background: var(--ink); color: var(--paper); padding: 12px 18px; border-radius: 0 0 14px 14px; }
@@ -264,7 +264,7 @@ thead th { font-size: 15px; color: var(--soft); border-bottom-color: var(--rule)
 .steps-bar { display: grid; grid-template-columns: repeat(4, 1fr); gap: 8px; }
 .steps-bar li { border-top: 5px solid var(--hair); padding-top: 8px; font-size: 14px; line-height: 1.25; }
 .steps-bar li[data-done], .steps-bar li[aria-current] { border-color: var(--yes); }
-.steps-bar li[aria-current] { font-weight: 700; }
+.steps-bar li[aria-current] { font-weight: 700; border-color: var(--ink); }
 .steps-bar .big { display: block; font-size: 22px; }
 .summary { display: grid; grid-template-columns: auto 1fr; gap: 10px 22px; }
 .summary dt { font-weight: 700; }

@@ -1,6 +1,7 @@
 """The parts of the library that have no other home for a test; CoreBrain's own tests run with the agent that first used it."""
 
 import logging
+import math
 import struct
 
 import pytest
@@ -172,3 +173,13 @@ def test_saved_speakers_args_and_ceiling_picker_expose_persisted_introduced_role
 
     cp = CeilingPicker(_NoopPicker(), people, private=False, unknown_ceiling=Tier.RESTRICTED, turn_source=lambda: TurnSource.FOLLOWUP)
     assert cp.introduced_role_for("voice-robin-11223344") == "teen"
+
+
+def test_mic_level_log_sums_full_scale_samples_exactly():
+    """The squares of full-scale samples overflow 16 and 32 bits; the level must still be the exact one."""
+    now = [0.0]
+    meter = MicLevelLog(interval_s=1.0, clock=lambda: now[0], logger=logging.getLogger("test.mic_level_full"))
+    loud = struct.pack("<4h", -32768, -32768, 32767, -32768) * 4096
+    meter.feed(loud + b"\x01")  # a trailing odd byte is not a sample
+    now[0] = 1.0
+    assert meter.feed(loud) == 20.0 * math.log10(math.sqrt((3 * 32768**2 + 32767**2) / 4) / 32768.0)
