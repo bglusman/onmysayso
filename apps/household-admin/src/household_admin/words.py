@@ -77,6 +77,8 @@ _LABELS: dict[str, str] = {  # path of a setting, * for a name -> what it is cal
     "weather.units": "Units of the online weather", "weather.place": "Weather place", "weather.place.name": "Name of the weather place",
     "weather.place.latitude": "Latitude (sent rounded to 1 decimal)", "weather.place.longitude": "Longitude (sent rounded to 1 decimal)",
     "questions_allow_children": "Children may play the question game",
+    "tool_shadow": "Small model on trial", "tool_shadow.url": "Address of the small model on trial", "tool_shadow.model": "Small model on trial",
+    "tool_shadow.api_key": "Key of the small model on trial", "tool_shadow.api_key_env": "Key of the small model on trial", "tool_shadow.timeout_s": "Longest wait for the small model on trial",
     "debug.save_requests": "Record of requests", "debug.keep_days": "Days the record is kept", "debug.save_everyone": "Record guests and unknown voices too",
     "policy.dir": "Folder of the scripts", "policy.decisions.*": "Rule “{0}”", "policy.decisions.*.file": "Script of the rule “{0}”",
     "mcp.servers.*": "Add-on {0}",
