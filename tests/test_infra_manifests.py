@@ -1189,29 +1189,29 @@ def _speech_settings(tmp_path, **kw):
     from onmysayso_infra.site import load_site
 
     cfg = effective_config(load_site(_speech_site(tmp_path, **kw)), load_manifests(PATHS), "core")
-    return cfg["stt_server"], cfg["tts_server"], cfg["tts_sample_rate"]
+    return cfg["stt_server"], cfg["tts_server"]
 
 
 @pytest.mark.parametrize(("kw", "want"), [
-    ({}, ("127.0.0.1:10300", "127.0.0.1:10200", "16000")),
-    ({"servers": ()}, ("none", "none", "none")),
-    ({"extra": {"wyoming-piper": 'voice = "en_US-lessac-medium"', "wyoming-faster-whisper": "port = 11300"}},
-     ("127.0.0.1:11300", "127.0.0.1:10200", "22050")),
-    ({"server_host": "o"}, ("none", "none", "none")),   # they listen on their own machine only
+    ({}, ("127.0.0.1:10300", "127.0.0.1:10200")),
+    ({"servers": ()}, ("none", "none")),
+    ({"extra": {"wyoming-faster-whisper": "port = 11300"}},
+     ("127.0.0.1:11300", "127.0.0.1:10200")),
+    ({"server_host": "o"}, ("none", "none")),   # they listen on their own machine only
     ({"server_host": "o", "extra": {c: 'bind = "0.0.0.0"' for c in ("wyoming-faster-whisper", "wyoming-piper")}},
-     ("192.0.2.11:10300", "192.0.2.11:10200", "16000")),
+     ("192.0.2.11:10300", "192.0.2.11:10200")),
     ({"extra": {c: 'bind = "0.0.0.0"' for c in ("wyoming-faster-whisper", "wyoming-piper")}},
-     ("127.0.0.1:10300", "127.0.0.1:10200", "16000")),
+     ("127.0.0.1:10300", "127.0.0.1:10200")),
     ({"extra": {"wyoming-faster-whisper": 'bind = "192.0.2.10"', "wyoming-piper": 'bind = "::1"'}},
-     ("192.0.2.10:10300", "[::1]:10200", "16000")),
-    ({"servers": ("wyoming-stt", "wyoming-tts"), "server_host": "o"}, ("192.0.2.11:10300", "192.0.2.11:10210", "none")),
-    ({"core": 'stt_server = "none"\ntts_server = "192.0.2.30:10200"\n'}, ("none", "192.0.2.30:10200", "none")),
+     ("192.0.2.10:10300", "[::1]:10200")),
+    ({"servers": ("wyoming-stt", "wyoming-tts"), "server_host": "o"}, ("192.0.2.11:10300", "192.0.2.11:10210")),
+    ({"core": 'stt_server = "none"\ntts_server = "192.0.2.30:10200"\n'}, ("none", "192.0.2.30:10200")),
 ])
 def test_the_core_is_given_the_speech_servers_the_site_places(tmp_path, kw, want):
     assert _speech_settings(tmp_path, **kw) == want
 
 
-@pytest.mark.parametrize("line", ['stt_server = "somewhere"', 'tts_server = "host:99999"', 'tts_sample_rate = "fast"'])
+@pytest.mark.parametrize("line", ['stt_server = "somewhere"', 'tts_server = "host:99999"'])
 def test_a_badly_written_speech_setting_is_refused(tmp_path, line):
     from onmysayso_infra.site import SiteError
 
@@ -1228,33 +1228,34 @@ def test_the_household_file_gets_the_speech_servers_and_keeps_what_was_set_by_ha
     cfg, envf, applied = tmp_path / "household.json", tmp_path / "core.env", tmp_path / "household.applied"
     envf.write_text("CORE_DEVICE_TOKEN=tok\n")
 
-    def merged(stt="127.0.0.1:10300", tts="127.0.0.1:10200", rate="16000"):
-        res, inputs = _run_merge(tmp_path, cfg, envf, applied, stt_server=stt, tts_server=tts, tts_sample_rate=rate)
+    def merged(stt="127.0.0.1:10300", tts="127.0.0.1:10200"):
+        res, inputs = _run_merge(tmp_path, cfg, envf, applied, stt_server=stt, tts_server=tts)
         assert res.returncode == 0, res.stderr
-        assert f"stt_server={stt}\ntts_server={tts}\ntts_sample_rate={rate}\n" in inputs   # a change makes the step run again
+        assert f"stt_server={stt}\ntts_server={tts}\n" in inputs   # a change makes the step run again
         applied.write_text(inputs)
         data = json.loads(cfg.read_text())
         parse_config(data, environ={})
         return data.get("stt"), data.get("tts")
 
-    assert merged() == ({"host": "127.0.0.1", "port": 10300}, {"host": "127.0.0.1", "port": 10200, "sample_rate": 16000})
-    # A voice of another rate, and a server that moved: what this step wrote follows.
-    assert merged(tts="[::1]:10200", rate="22050")[1] == {"host": "::1", "port": 10200, "sample_rate": 22050}
+    assert merged() == ({"host": "127.0.0.1", "port": 10300}, {"host": "127.0.0.1", "port": 10200})
+    # A server that moved: what this step wrote follows.
+    assert merged(tts="[::1]:10200")[1] == {"host": "::1", "port": 10200}
     # A language and a voice added by hand stay with them.
     data = json.loads(cfg.read_text())
     data["stt"]["language"], data["tts"]["voice"] = "de", "kerstin"
     cfg.write_text(json.dumps(data))
     stt, tts = merged(stt="192.0.2.11:10300")
     assert stt == {"host": "192.0.2.11", "port": 10300, "language": "de"} and tts["voice"] == "kerstin"
-    # A rate corrected by hand stays, even on a server this step wrote.
+    # A rate written by hand goes when the server it was written for is replaced.
     data = json.loads(cfg.read_text())
     data["tts"]["sample_rate"] = 44100
     cfg.write_text(json.dumps(data))
     assert merged(stt="192.0.2.11:10300")[1]["sample_rate"] == 44100
+    assert "sample_rate" not in merged(stt="192.0.2.11:10300", tts="192.0.2.12:10200")[1]
     # Taken out again when the site has none.
-    assert merged(stt="none", tts="none", rate="none") == (None, None)
+    assert merged(stt="none", tts="none") == (None, None)
     # A server written by hand is neither replaced nor removed.
     own = {"host": "192.0.2.40", "port": 9000}
     cfg.write_text(json.dumps({**json.loads(cfg.read_text()), "stt": own, "tts": {**own, "sample_rate": 44100}}))
     assert merged() == (own, {**own, "sample_rate": 44100})
-    assert merged(stt="none", tts="none", rate="none") == (own, {**own, "sample_rate": 44100})
+    assert merged(stt="none", tts="none") == (own, {**own, "sample_rate": 44100})

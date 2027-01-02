@@ -73,9 +73,9 @@ class Speech(Protocol):
     @property
     def stt_host(self) -> str | None: ...
     @property
-    def sample_rate(self) -> int | None: ...
+    def speaks(self) -> bool: ...
     async def transcribe(self, pcm: bytes, names: Sequence[str] = (), terms: Sequence[str] = ()) -> str: ...
-    def speak(self, pieces: AsyncIterator[str]) -> AsyncGenerator[bytes]: ...
+    def speak(self, pieces: AsyncIterator[str]) -> AsyncGenerator[tuple[int, bytes]]: ...
     async def report(self) -> tuple[str, str, list[str]]: ...
 
 
@@ -314,6 +314,7 @@ class Connection:
             raise Fatal("unauthorized", refusal)
         self.device, self.caps = dev, hello.capabilities
         self.room = hello.room if dev.gateway else None
+        self.told_no_voice = False
         self.smoke = bool(hello.smoke)
         self.in_house = self.room is not None and hello.in_house is True
         self.watch = list(hello.watch or []) if dev.gateway else []
@@ -556,7 +557,7 @@ class Connection:
         assert self.device is not None
         try:
             hints_for = getattr(self.cfg.brain, "stt_hints_for", None)
-            names, terms = hints_for(self.device.device_id, room=self.room, stt_host=speech.stt_host) if hints_for else ([], [])
+            names, terms = hints_for(self.device.device_id, room=self.room, stt_host=speech.stt_host, heard_by_core=True) if hints_for else ([], [])
             text = await speech.transcribe(bytes(turn.pcm), names, terms)
         except asyncio.CancelledError:
             raise
@@ -710,7 +711,7 @@ class Connection:
                 mode=mode, guest=guest, child=child, **extra,
             )
             speech = self.cfg.speech if spoken else None  # typed turns are never read aloud
-            if speech is not None and speech.sample_rate and "pcm16le" in self.caps.get("audio_out", []):
+            if speech is not None and speech.speaks and "pcm16le" in self.caps.get("audio_out", []):
                 aloud = _Aloud(self, turn_id, speech)
             try:
                 async for delta in stream:
@@ -726,7 +727,8 @@ class Connection:
                 if not await aloud.finish():
                     await self.error("internal", "the voice server did not answer, so the answer is only written",
                                      turn_id=turn_id, count=False)
-            elif speech is not None and not speech.sample_rate:
+            elif speech is not None and not speech.speaks and not self.told_no_voice:
+                self.told_no_voice = True  # once is enough: every answer after it is written too
                 await self.error("internal", NO_VOICE, turn_id=turn_id, count=False)
             self.reply_turn = None  # free before the client can see reply.done and start the next turn
             verbatim = getattr(self.cfg.brain, "take_verbatim", None)
@@ -793,14 +795,15 @@ class _Aloud:
             while (piece := await self._pieces.get()) is not None:
                 yield piece
 
-        rate, started = speech.sample_rate, False
-        assert rate is not None
+        announced = 0  # the rate the page was told, from the first sound
         sound = speech.speak(pieces())
         try:
-            async for chunk in sound:
-                if not started:
+            async for rate, chunk in sound:
+                if not announced:
                     await conn.send_msg(m.ReplyAudio(turn_id, "pcm16le", rate))
-                    started = True
+                    announced = rate
+                elif rate != announced:
+                    raise ValueError("the text-to-speech server changed its rate within a reply")
                 await conn.send_bytes(chunk)
         except Exception as e:  # noqa: BLE001 - the words are on the page: a broken voice must not lose the turn
             log.error("speaking failed: %s", type(e).__name__)

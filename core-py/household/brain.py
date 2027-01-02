@@ -2328,13 +2328,16 @@ class HouseholdBrain:
     def smoke_router_feature(self) -> str | None:
         return self._router_smoke_tag or None
 
-    def stt_hints_for(self, device_id: str, *, room: str | None = None, stt_host: str | None = None) -> tuple[list[str], list[str]]:
+    def stt_hints_for(self, device_id: str, *, room: str | None = None, stt_host: str | None = None,
+                      heard_by_core: bool = False) -> tuple[list[str], list[str]]:
         """Recognition-bias ``(names, terms)`` gated by ``stt_hints`` policy.
 
         ``private_room`` comes strictly from the core's device records (never a client claim).
         When the device record configures ``stt_host``, the core uses that address instead of the client-reported one
         (so a satellite known to use a hosted recogniser cannot obtain hints by reporting a local host).
         Otherwise ``stt_host`` comes from the household's own authenticated satellite, which also sends the audio.
+        ``heard_by_core``: the core sends the audio itself, so ``stt_host`` is where the hints really go and the device
+        record's address (of a satellite's own recogniser) says nothing about it.
         When ``stt_host`` is absent, ``on_house_network`` is False so the built-in rule sends nothing.
         Returned lists are bounded by ``cfg.stt_hints`` (names take priority over terms).
         Hints are never read aloud, never logged, and never affect identity or authority.
@@ -2359,7 +2362,7 @@ class HouseholdBrain:
                 guest_device = all(spec.ceiling == "guest" for spec in rec.attested_accounts.values())
                 account_is_unknown = False
         person_words = self._people[person].words if private_room and person and person in self._people else ()
-        effective_host = rec.stt_host if (rec is not None and rec.stt_host is not None) else stt_host
+        effective_host = rec.stt_host if (rec is not None and rec.stt_host is not None and not heard_by_core) else stt_host
         host = effective_host.strip() if isinstance(effective_host, str) else ""
         local = bool(host) and host_on_house_network(host)
         outcome = unwrap_decision(self._policy.decide(

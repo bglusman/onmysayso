@@ -14,6 +14,7 @@ import pytest
 from web_client.server import create_app
 from wyoming.asr import Transcript
 from wyoming.audio import AudioChunk, AudioStart, AudioStop
+from wyoming.client import AsyncTcpClient
 from wyoming.event import async_read_event, async_write_event
 from wyoming.info import AsrModel, AsrProgram, Attribution, Info, TtsProgram, TtsVoice
 
@@ -44,6 +45,7 @@ class Speech:
         self.heard, self.audio, self.said = heard, bytearray(), list[str]()
         self.hold: asyncio.Event | None = None
         self.asked: dict[str, Any] = {}
+        self.rate, self.channels = 16000, 1  # of the sound the voice sends
         self.stt_port = self.tts_port = 0
         self._servers: list[asyncio.Server] = []
 
@@ -71,8 +73,8 @@ class Speech:
             writer.close()
             return
         self.said.append(event.data["text"])
-        for out in (AudioStart(rate=16000, width=2, channels=1), AudioChunk(rate=16000, width=2, channels=1, audio=SAID),
-                    AudioStop()):
+        shape: dict[str, Any] = {"rate": self.rate, "width": 2, "channels": self.channels}
+        for out in (AudioStart(**shape), AudioChunk(**shape, audio=SAID), AudioStop()):
             await async_write_event(out.event(), writer)
         writer.close()
 
@@ -94,6 +96,7 @@ def _core(tmp_path: Path, **sections: Any) -> tuple[Any, Any, FakeLLM]:
     devices.append({"device_id": "room-box", "token_sha256": hashlib.sha256(b"room-box-token").hexdigest(), "user": None,
                     "ceiling": "unknown", "gateway": True,
                     "attested_accounts": {"rina": {"person": "Rina", "ceiling": "adult"}}})
+    devices.extend(sections.pop("devices", []))
     cfg = build_household_config(parse_config({
         "version": 1, "state_dir": str(tmp_path / "state"), "turn_deadline_s": 5, "devices": devices,
         "llm": {"url": "http://127.0.0.1:9", "model": "stub-local"}, "ha": {"url": "http://127.0.0.1:9", "dry_run": True},
@@ -217,6 +220,8 @@ def test_without_a_voice_the_answer_is_written_and_says_why(tmp_path: Path) -> N
         assert _text_of(msgs) == "local heard: what is on the shelf"
         assert "no voice is set up" in _of(msgs, "error")[0]["message"]
         assert not _of(msgs, "reply.audio") and msgs[-1]["reason"] == "complete"
+        again = await _talk(s, "a-2")
+        assert not _of(again, "error") and _text_of(again)  # said once, not under every answer
 
     _run(tmp_path, case, voice=False)
 
@@ -369,6 +374,54 @@ def test_only_a_check_is_told_whether_web_voice_works(tmp_path: Path, smoke: boo
                 async with _WSSession(app) as s:
                     ok = await _hello(s, "room-box", **({"smoke": True} if smoke else {}))
                     assert [f for f in ok.get("features") or [] if f.startswith("web_voice")] == features
+            finally:
+                await cfg.brain.shutdown()
+
+    asyncio.run(go())
+
+
+@pytest.mark.parametrize("rate", [22050, 24000, 16000])
+def test_the_page_is_told_the_rate_the_voice_server_sends_not_a_configured_one(tmp_path: Path, rate: int) -> None:
+    async def case(s: _WSSession, speech: Speech, llm: FakeLLM) -> None:
+        speech.rate = rate
+        msgs = await _talk(s)
+        assert [x["sample_rate"] for x in _of(msgs, "reply.audio")] == [rate]
+        assert b"".join(x for x in msgs if isinstance(x, bytes)) and not _of(msgs, "error")
+
+    _run(tmp_path, case)  # the settings say 16000
+
+
+def test_a_voice_in_stereo_is_said_to_have_failed(tmp_path: Path) -> None:
+    async def case(s: _WSSession, speech: Speech, llm: FakeLLM) -> None:
+        speech.channels = 2
+        msgs = await _talk(s)
+        assert not _of(msgs, "reply.audio") and _of(msgs, "error") and _text_of(msgs)
+
+    _run(tmp_path, case)
+
+
+@pytest.mark.parametrize(("stt_host", "device_host", "sent"), [
+    ("localhost", None, True),
+    ("localhost", "stt.example.com", True),
+    ("stt.example.com", None, False),
+    ("stt.example.com", "192.168.1.20", False),  # the device's own recogniser says nothing about the core's
+])
+def test_hint_words_are_judged_by_where_the_core_sends_the_sound(
+        tmp_path: Path, stt_host: str, device_host: str | None, sent: bool) -> None:
+    async def go() -> None:
+        async with Speech() as servers:
+            device = {"device_id": "web-own", "token_sha256": hashlib.sha256(b"web-own-token").hexdigest(), "user": "Rina",
+                      "ceiling": "adult", **({"stt_host": device_host} if device_host else {})}
+            app, cfg, _llm = _core(tmp_path, devices=[device], words=["Quillfen"], people={"Rina": {"words": ["Brellop"]}},
+                                   stt={"host": stt_host, "port": servers.stt_port})
+            if stt_host != "localhost":  # stands for a server elsewhere: the sound still reaches the fake
+                cfg.speech._client_factory = lambda _host, port: AsyncTcpClient("127.0.0.1", port)
+            await cfg.brain.startup()
+            try:
+                async with _WSSession(app) as s:
+                    await _hello(s, "web-own")
+                    await _talk(s)
+                    assert ("Quillfen" in str(servers.asked), "Brellop" in str(servers.asked)) == (sent, sent), servers.asked
             finally:
                 await cfg.brain.shutdown()
 

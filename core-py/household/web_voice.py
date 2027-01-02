@@ -39,9 +39,8 @@ class WyomingSpeech:
         return None if self._stt is None else self._stt.endpoint.host
 
     @property
-    def sample_rate(self) -> int | None:
-        """Of the sound ``speak`` gives; None when no voice is set up."""
-        return None if self._tts is None else self._tts.sample_rate
+    def speaks(self) -> bool:
+        return self._tts is not None
 
     async def report(self) -> tuple[str, str, list[str]]:
         """For a check: whether the web page's microphone is on (``on``, ``text_only``, ``off`` or ``down``), a line saying so,
@@ -80,11 +79,13 @@ class WyomingSpeech:
                                     names=names, terms=terms, client_factory=self._client_factory)
         return await CarefulTranscriber(server).transcribe(pcm)
 
-    async def speak(self, pieces: AsyncIterator[str]) -> AsyncGenerator[bytes]:
-        """The reply, as it arrives, as 16-bit mono PCM at ``sample_rate``, clause by clause."""
+    async def speak(self, pieces: AsyncIterator[str]) -> AsyncGenerator[tuple[int, bytes]]:
+        """The reply, as it arrives, clause by clause: 16-bit mono PCM, each chunk with the rate the server says it is at.
+        The ``sample_rate`` setting is a satellite's, whose speaker is opened before the server answers; here it is not used."""
         assert self._tts is not None
         voice = WyomingSynthesizer(self._tts.endpoint.host, self._tts.endpoint.port, voice=self._tts.voice,
-                                   sample_rate=self._tts.sample_rate, client_factory=self._client_factory)
+                                   sample_rate=self._tts.sample_rate, accept_server_format=True,
+                                   client_factory=self._client_factory)
         clauses = Clauses()
         async for piece in pieces:
             for clause in clauses.feed(piece):
@@ -94,7 +95,11 @@ class WyomingSpeech:
             async for chunk in self._say(voice, clause):
                 yield chunk
 
-    async def _say(self, voice: WyomingSynthesizer, clause: str) -> AsyncGenerator[bytes]:
+    async def _say(self, voice: WyomingSynthesizer, clause: str) -> AsyncGenerator[tuple[int, bytes]]:
         if text := spoken_times(plain_speech(clause)).strip():
             async for chunk in voice.synthesize_pcm(text):
-                yield chunk
+                assert voice.audio_format is not None  # set by the AudioStart that came before any sound
+                rate, channels, _width = voice.audio_format
+                if channels != 1:
+                    raise ValueError("the text-to-speech server sends more than one channel")
+                yield rate, chunk

@@ -63,7 +63,7 @@ Passing `--config PATH` to `endpoint.py` switches from the canned fixture-device
   For OpenCode Go with DeepSeek, add the session headers: `"headers": {"User-Agent": "my-assistant/1", "x-opencode-session": "<any fixed text>"}`.
   A gateway such as LiteLLM can stand behind either address; the core does not need one.
 - `stt` and `tts` (optional): the speech servers for the web page's microphone, written as in a satellite's file, for example
-  `"stt": {"host": "127.0.0.1", "port": 10300, "language": "en"}` and `"tts": {"host": "127.0.0.1", "port": 10200, "voice": "en_US-lessac-low", "sample_rate": 16000}`.
+  `"stt": {"host": "127.0.0.1", "port": 10300, "language": "en"}` and `"tts": {"host": "127.0.0.1", "port": 10200, "voice": "en_US-lessac-low"}`.
   They are Wyoming servers. What is said to the page goes to `stt` on every turn, private ones too, and what it is answered goes to
   `tts`. Without `stt` the page is told it cannot be heard (typing works); without `tts` the answer is only written. A web page's
   voice is not told apart from any other: it has the rights of the device entry it connects with, the same as typing. A satellite
@@ -73,7 +73,9 @@ Passing `--config PATH` to `endpoint.py` switches from the canned fixture-device
   satellite: nothing checks that they are in your house. Set `stt_server = "none"` and `tts_server = "none"` to turn it off, or
   `"HOST:PORT"` to use another server. A server you wrote into `household.json` by hand is kept. A speech server that listens on
   its own machine only (`bind` 127.0.0.1) is left out when the core runs on another machine. `endpoint.py --check` says whether web
-  voice is on and whether each server answers, and so does the `web_voice` line of `onmysayso verify`.
+  voice is on and whether each server answers. `onmysayso verify` has a `web_voice` line too, but it runs as a satellite, so it
+  needs a gateway device and its config; with only the web page, use `--check`. The rate of the spoken reply is the one the
+  server sends; `sample_rate` in `tts` is not used here.
 - `timezone`: name such as `America/New_York`, for alarms and reminders (default: the name of this computer's zone; `endpoint.py --check` says which is used).
 - `weather` (default `{"source": "auto"}`, no place): `source` is `"auto"`, `"home_assistant"`, `"open_meteo"`, or `"off"`; `place` is `{"name": "...", "latitude": ..., "longitude": ...}`; `units` is `"metric"` (default) or `"imperial"` (Fahrenheit and miles) and is for Open-Meteo, because Home Assistant answers in its own units. With `"auto"`, Home Assistant is used when configured and answering with usable weather, otherwise Open-Meteo if `place` is set (without a place, nothing leaves the house and the assistant says what to set). Only coordinates rounded to one decimal (~10 km), forecast days and units are sent to `https://api.open-meteo.com/v1/forecast` (fixed host, no redirects, 200 KB and 2.5 s overall deadline including body reads, cached 10 minutes) — never who asked or the words, and never on private ("off the record") turns (which use Home Assistant when it has the weather, and otherwise say in one sentence that Open-Meteo needs the internet). Ordinary turns of children, guests and unknown voices may still get the weather. Weather data by [Open-Meteo.com](https://open-meteo.com/) (CC BY 4.0).
 - `decisions` (default `{"router": "auto", "routes": every built-in group, "target_picker": "model"}`):

@@ -69,7 +69,6 @@ def _speech(site: Site, manifests: Mapping[str, Manifest], cfg: dict[str, Any]) 
     """Replace the core's `auto` speech settings with what the site places; check the ones written by hand."""
     if "core" not in site.components:
         return
-    placed: dict[str, str] = {}
     for key, ids in SPEECH.items():
         if key not in cfg:
             continue
@@ -77,20 +76,8 @@ def _speech(site: Site, manifests: Mapping[str, Manifest], cfg: dict[str, Any]) 
         if value == "auto":
             cid = next((i for i in ids if i in site.components and i in manifests), "")
             cfg[key] = _speech_server(site, manifests, cid) if cid else "none"
-            if cfg[key] != "none":
-                placed[key] = cid
         elif value != "none" and not ((m := _SERVER.fullmatch(value)) and 0 < int(m[2]) <= 65535):
             raise SiteError(f"core.{key}: must be auto, none or HOST:PORT")
-    if "tts_sample_rate" in cfg:
-        rate = str(cfg["tts_sample_rate"])
-        if rate == "auto":
-            rate = "none"
-            if placed.get("tts_server") == "wyoming-piper":   # a Piper voice's name ends in its quality, which sets the rate
-                voice = str(effective_config(site, manifests, "wyoming-piper")["voice"])
-                rate = "16000" if voice.endswith("low") else "22050"
-        elif rate != "none" and not re.fullmatch(r"[1-9][0-9]{3,5}", rate):
-            raise SiteError("core.tts_sample_rate: must be auto, none or a number of samples per second")
-        cfg["tts_sample_rate"] = rate
 
 
 def variables(site: Site, manifests: Mapping[str, Manifest], cid: str) -> dict[str, Any]:

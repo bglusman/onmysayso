@@ -200,7 +200,7 @@ The repository uses Python 3.12 (`>=3.12,<3.13`) and `uv` pinned to `0.14.0` (`s
    - Local Mac satellite check: `uv run local-satellite check`
    - ESPHome satellite check: `uv run esphome-satellite check`
    - Matrix voice/chat bridge check: `uv run livekit-agent-matrix check`
-   - Post-deploy satellite smoke test: `uv run onmysayso verify --satellite <satellite.toml>` (its `web_voice` line says whether the web page's microphone is on and its speech servers answer)
+   - Post-deploy satellite smoke test: `uv run onmysayso verify --satellite <satellite.toml>` (for a satellite's gateway device; its `web_voice` line says whether the web page's microphone is on and its speech servers answer. Without a satellite, use `endpoint.py --config <household.json> --check`)
 
 ## Privacy facts before you speak to it
 

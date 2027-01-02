@@ -134,6 +134,7 @@ function stopPlayback() {
   st.sources.clear();
   st.nextTime = 0;
   st.carry = null;
+  st.audio = null;                       // frames still on their way belong to what was just silenced
 }
 
 // Server frames are raw PCM16 LE mono at the rate announced by reply.audio; a frame may end mid-sample.
@@ -223,7 +224,9 @@ function onJson(raw) {
       const b = bubbleFor('user', m.turn_id); b.classList.remove('ghost'); b.textContent = m.text; break;
     }
     case 'reply.text': bubbleFor('assistant', m.turn_id).textContent += m.delta; break;
-    case 'reply.audio': stopPlayback(); st.audio = { turnId: m.turn_id, rate: m.sample_rate }; break;
+    case 'reply.audio':
+      if (!st.turn || st.turn.id !== m.turn_id) break;   // announced before the server heard the cancel
+      stopPlayback(); st.audio = { turnId: m.turn_id, rate: m.sample_rate }; break;
     case 'reply.done':
       if (st.turn && st.turn.id === m.turn_id) st.turn = null;
       st.audio = null;
