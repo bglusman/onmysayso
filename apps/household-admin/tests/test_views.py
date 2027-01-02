@@ -46,7 +46,7 @@ def test_every_tool_of_the_core_belongs_to_one_skill_that_describes_itself() -> 
 
 
 # A group of decisions.routes and the skill that describes it, where the two are not named alike.
-_DESCRIBED_AS = {"timers": "timers", "lights": "home", "media": "music"}
+_DESCRIBED_AS = {"timers": "timers", "lights": "home", "devices": "home", "media": "music"}
 # Declared and not yet usable: the core gives the books skill no books_host, so it stands under the planned "reading".
 _NOT_CONNECTED = {"books": "reading"}
 
