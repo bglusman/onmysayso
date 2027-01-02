@@ -12,14 +12,14 @@ have="$(dafny --version | awk '{print $NF}' | cut -d+ -f1)"
 mkdir -p "$out"
 out="$(cd "$out" && pwd)"
 
-rm -rf "$out/gen-rust" "$out/runtime" "$out/policy-gen/src" "$out/sayso-policy/src" "$out/sayso-policy/tests"
+rm -rf "$out/gen-rust" "$out/runtime" "$out/policy-gen/src" "$out/sayso-policy/src" "$out/sayso-policy/tests" "$out/sayso-policy/examples"
 (cd "$spec/dafny" && dafny translate rs --no-verify --enforce-determinism --include-runtime --output "$out/gen" Main.dfy)
 
 mkdir -p "$out/policy-gen/src" "$out/sayso-policy"
 cp -R "$out/gen-rust/runtime" "$out/runtime"
 cp "$here/gen/Cargo.toml" "$out/policy-gen/"
 cp "$out/gen-rust/src/gen.rs" "$out/policy-gen/src/lib.rs"
-cp -R "$here/Cargo.toml" "$here/src" "$here/tests" "$out/sayso-policy/"
+cp -R "$here/Cargo.toml" "$here/src" "$here/tests" "$here/examples" "$out/sayso-policy/"
 [ -f "$here/Cargo.lock" ] && cp "$here/Cargo.lock" "$out/sayso-policy/"
 
 cd "$out/sayso-policy"
