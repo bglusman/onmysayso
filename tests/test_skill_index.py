@@ -12,10 +12,13 @@ from typing import Any
 import pytest
 from onmysayso_programs.types import ProgramLimits
 from onmysayso_tools.builtin_routes import BUILTIN_ROUTE_NAMES, load_builtin_routes
+from onmysayso_tools.calculator_skill import CALCULATOR_SKILL
 from onmysayso_tools.home import HOME_TOOL
 from onmysayso_tools.skill_index import (
     ABILITY_BY_ID,
     ABILITY_TABLE,
+    AbilityDescription,
+    CHAT_LLM_NOTE,
     DESCRIBED_TOOLS,
     HOSTED_MODEL_EGRESS_NOTE,
     HOUSEHOLD_PROFILE_NOTE,
@@ -27,7 +30,7 @@ from onmysayso_tools.alarm_skills import REMIND_OTHERS_DECISION, REMINDER_SKILL,
 from onmysayso_tools.announce_skill import ANNOUNCE_DECISION, ANNOUNCE_SKILL, AnnounceFacts
 from onmysayso_tools.books_skill import BOOKS_DECISION, BooksFacts
 from onmysayso_tools.list_skill import LIST_ACCESS_DECISION, LISTS_SKILL, ListAccessFacts
-from onmysayso_tools.skill_spec import Skill, SkillMaturity, SkillResult, SkillStatus, who_may_default
+from onmysayso_tools.skill_spec import Skill, SkillLlm, SkillMaturity, SkillResult, SkillStatus, who_may_default
 from onmysayso_tools.tools import BY_NAME, tool_decisions
 from onmysayso_voice.speakerid.access import Cap
 
@@ -39,6 +42,7 @@ if str(CORE_PY) not in sys.path:
 from household.authority import TOOL_CAP, offered_tools, skill_refusal  # noqa: E402
 from household.policy import decide_turn  # noqa: E402
 from household.policy_engine import PolicyDispatcher  # noqa: E402
+from household.skill_spec import SkillRegistry  # noqa: E402
 from household.skills import MAX_SPOKEN_WORDS, skill_listing  # noqa: E402
 
 _ALL_PROFILES: tuple[tuple[str, str, str | None, bool], ...] = (
@@ -69,7 +73,7 @@ def _decision(ceiling: str, user: str | None, guest_hint: bool, *, private: bool
     return decide_turn(ceiling=ceiling, user=user, mode="private" if private else "normal", guest_hint=guest_hint)
 
 
-def _offered_names(dec: Any) -> set[str]:
+def _offered_names(dec: Any, *, skills: SkillRegistry | None = None) -> set[str]:
     dummy: Any = _Dummy()
     return {
         t.name
@@ -81,6 +85,7 @@ def _offered_names(dec: Any) -> set[str]:
             listening=SimpleNamespace(),
             media=dummy,
             recipes=dummy,
+            skills=skills,
         )
     }
 
@@ -94,6 +99,8 @@ def test_every_tool_and_registered_skill_has_a_description() -> None:
         assert 1 <= len(desc["examples"]) <= 3
         assert desc["who_may"] and desc["leaves_house"]
         assert desc["maturity"] in {m.value for m in SkillMaturity}
+        assert desc["llm"] in {m.value for m in SkillLlm}
+        assert isinstance(desc["decision_model"], bool)
 
 
 def test_docs_skills_md_matches_generated_output_and_has_each_ability_once() -> None:
@@ -110,10 +117,17 @@ def test_docs_skills_md_matches_generated_output_and_has_each_ability_once() -> 
     assert "How I Listen" in titles
     assert HOSTED_MODEL_EGRESS_NOTE in actual
     assert HOUSEHOLD_PROFILE_NOTE in actual
+    assert CHAT_LLM_NOTE in actual
+    assert "| Decision model | Chat LLM |" in actual
     assert f"in daily use (as of {LIVE_USE_DATE})" in actual
     assert "## Details" in actual
     for title in titles:
         assert f"### {title}" in actual
+    for item in entries:
+        dm_label = "yes" if item["decision_model"] else "no"
+        section = actual.split(f"### {item['title']}\n", 1)[1].split("\n### ", 1)[0]
+        assert f"- **Decision model:** {dm_label}" in section
+        assert f"- **Chat LLM:** {item['llm']}" in section
     assert "Nothing leaves the house." not in actual
 
 
@@ -212,7 +226,7 @@ def test_every_ability_row_matches_authority_across_all_profiles() -> None:
         who_text = entry.who_may()
         for label, ceiling, user, guest_hint in _ALL_PROFILES:
             dec = _decision(ceiling, user, guest_hint, private=False)
-            offered = _offered_names(dec)
+            offered = _offered_names(dec, skills=SkillRegistry((CALCULATOR_SKILL,)))
             expected_allowed = label in who_text.split(" (")[0].split(", ")
             for tool_name in entry.tools:
                 if tool_name == "run_program":
@@ -263,6 +277,10 @@ def test_what_can_you_do_names_alarms_reminders_announcements_the_game_and_learn
     assert len(said.split()) <= MAX_SPOKEN_WORDS
     assert "learning mode" in (skill_listing("what can you do", names | {f"srv{i}__tool" for i in range(3)}, socratic_available=True) or "")
     assert "announcements" not in (skill_listing("what can you do", names - {"announce"}) or "")
+    assert "do sums and unit conversions" in (skill_listing("what can you do", {"get_time", "calculator"}) or "")
+    assert "conversions" not in (skill_listing("what can you do", {"get_time"}) or "")
+    everything = skill_listing("what can you do", set(TOOL_CAP) | {"alarms", "reminders", "announce", "calculator"}, socratic_available=True) or ""
+    assert "say start learning mode" in everything and len(everything.split()) <= MAX_SPOKEN_WORDS, everything
 
 
 def test_spoken_what_can_you_do_is_at_most_45_words_and_per_person() -> None:
@@ -303,3 +321,64 @@ def test_ability_table_has_unique_ids_and_all_requested_abilities() -> None:
     assert len(ids) == len(set(ids))
     required = {"media", "recipe", "weather", "web_search", "time", "memory", "socratic", "questions_game", "other_devices", "forget", "lights"}
     assert required <= set(ids)
+
+
+def test_ability_and_skill_require_llm_and_decision_model() -> None:
+    with pytest.raises(TypeError, match="llm"):
+        AbilityDescription(  # type: ignore[call-arg]
+            "demo", "Demo", "", "Summary.", ("try this",), (), Cap.LOCAL_ANSWER, False,
+            decision_model=False,
+        )
+    with pytest.raises(TypeError, match="decision_model"):
+        AbilityDescription(  # type: ignore[call-arg]
+            "demo", "Demo", "", "Summary.", ("try this",), (), Cap.LOCAL_ANSWER, False,
+            llm=SkillLlm.NEVER,
+        )
+    with pytest.raises(ValueError, match="llm"):
+        AbilityDescription(
+            "demo", "Demo", "", "Summary.", ("try this",), (), Cap.LOCAL_ANSWER, False,
+            llm="maybe", decision_model=False,  # type: ignore[arg-type]
+        )
+
+    def _noop(_t: str) -> None:
+        return None
+
+    def _speak(_r: SkillResult) -> str:
+        return "ok"
+
+    missing_llm = Skill(
+        "demo", "d", ("ex",), _noop, lambda _a, _c: SkillResult(SkillStatus.OK), _speak,
+        Cap.LOCAL_ANSWER, egress=False, allow_private=True, allow_guest=True, allow_child=True,
+        decision_model=True,
+    )
+    with pytest.raises(ValueError, match="llm"):
+        missing_llm.describe()
+    with pytest.raises(ValueError, match="llm"):
+        index_entries((missing_llm,))
+
+    missing_dm = Skill(
+        "demo", "d", ("ex",), _noop, lambda _a, _c: SkillResult(SkillStatus.OK), _speak,
+        Cap.LOCAL_ANSWER, egress=False, allow_private=True, allow_guest=True, allow_child=True,
+        llm=SkillLlm.SOMETIMES,
+    )
+    with pytest.raises(ValueError, match="decision_model"):
+        missing_dm.describe()
+    with pytest.raises(ValueError, match="decision_model"):
+        index_entries((missing_dm,))
+
+
+def test_ability_table_agrees_with_builtin_routes_on_llm_and_decision_model() -> None:
+    routes = load_builtin_routes(BUILTIN_ROUTE_NAMES)
+    matched_ids: set[str] = set()
+    for skill in routes:
+        assert skill.llm is not None and skill.decision_model is True, skill.name
+        tool_name = skill.tool if skill.tool is not None else skill.name
+        exact = [entry for entry in ABILITY_TABLE if entry.id == skill.name]
+        targets = exact or [entry for entry in ABILITY_TABLE if tool_name in entry.tools]
+        for entry in targets:
+            matched_ids.add(entry.id)
+            assert entry.decision_model is True, f"{entry.id} has route {skill.name} but decision_model=False"
+            assert entry.llm == skill.llm, f"{entry.id} llm={entry.llm} != route {skill.name} llm={skill.llm}"
+    for entry in ABILITY_TABLE:
+        if entry.decision_model:
+            assert entry.id in matched_ids, f"{entry.id} declares decision_model=True but has no built-in route"

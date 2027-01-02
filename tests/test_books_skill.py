@@ -703,3 +703,9 @@ def test_books_skill_description_and_docs_note_missing_player() -> None:
     assert "not connected yet" in desc
     docs_md = (ROOT / "docs" / "skills.md").read_text(encoding="utf-8").lower()
     assert "reading aloud on a device is not connected yet" in docs_md
+
+
+def test_parse_books_command_accepts_put_my_book_back_on() -> None:
+    intent = parse_books_command("put my book back on")
+    assert intent is not None and intent.action == "resume"
+    assert parse_books_command("put my book back on quietly") is None

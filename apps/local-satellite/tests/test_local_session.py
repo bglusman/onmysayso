@@ -342,8 +342,11 @@ async def test_everyone_may_be_recorded_and_the_state_line_says_when_nothing_is_
         assert "NOT RECORDED" in r.s.state_line()
 
 
-async def test_a_recorder_that_could_not_start_is_not_shown_as_recording(tmp_path):
-    (tmp_path / "raw").mkdir(mode=0o755)
+async def test_a_recorder_that_could_not_start_is_not_shown_as_recording(tmp_path, monkeypatch):
+    def full(*a, **k):  # a folder that is wrong at the start refuses it (test_people.py); this one fails after that
+        raise OSError("disk full")
+
+    monkeypatch.setattr("onmysayso_voice.transport.core.CallAudioLog", full)
     async with Running(FakeRoom(), stt=Stt(), environ=recorder_env(tmp_path)) as r:
         await until(lambda: "NOT RECORDING" in r.s.state_line())
 

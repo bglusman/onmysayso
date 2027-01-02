@@ -183,7 +183,8 @@ client                                   server
   `gateway.allow_voice_newcomers = true`, only for a `voice-<name>-<hex>` account that does not collide with any
   configured account, person, or device, and never for a configured account's name (`speaker.state{unknown,identify_refused}`).
   The server grants no more than the household's settings grant that role (never high-harm capabilities), and takes
-  `teen` and `child` limits from policy. A `voice-<name>-<hex>` account sent without `introduced_role` stays
+  `teen` and `child` limits from policy. `gateway.voice_newcomer_default_kind` is the most an attestation can give:
+  the more protective of it and `introduced_role` applies. A `voice-<name>-<hex>` account sent without `introduced_role` stays
   `unknown`. A later `speaker.identify` on the same open connection with a lower `introduced_role` or without it
   drops rights immediately (including when `score` is below `identify_min_score` or the slot is demoted). Every
   `speaker.identify` is answered with `speaker.state`.
@@ -301,6 +302,9 @@ connection both are false.
   and `"announce_ha_only"` added when announce mode is `ha_only` (websocket timer delivery is disabled, so smoke checks skip it).
 - `version`: optional `{"commit": "<7-40 lowercase hex sha or 'unknown'>", "date": "<YYYY-MM-DD>"}` (`date` optional).
   Informational only; an older core that omits it works as before.
+- `english_replies`: optional boolean, sent as `false` when the core names an answer language other than English;
+  omitted means English, or an answer in the question's language (`language: null`). A voice client then speaks a reply as written: it does not spell out times, money
+  and units in English words.
 - `stt_names`, `stt_terms`: optional lists of printable strings returned when the `stt_hints` policy allows sending
   recognition-bias hints to the satellite's recogniser (from core device config `stt_host` when set, otherwise the
   authenticated satellite's `hello.stt_host`). `stt_names` carries settings names (people and room; omitted on

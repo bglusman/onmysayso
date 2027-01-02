@@ -53,6 +53,10 @@ class Untried(Failed):
     """Nothing was attempted: the request was understood, but it cannot be done here or nothing matches it."""
 
 
+class Closed(Untried):
+    """Refused because of what the turn has read. Another try in this turn is refused too, so nobody is made to try."""
+
+
 class Malformed(Untried):
     """The call itself was no good: an unknown tool, or an argument that is missing or of the wrong type or format."""
 

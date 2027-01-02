@@ -37,10 +37,21 @@ const app = document.getElementById("app");
 let now = { path: null, data: "", stop: null, signedIn: false };
 let turn = 0;
 let redraw = false; // a control may show what was chosen and not what is so: the next drawing counts even if the data is what it was
+let tell = false; // somebody narrowed a list: the next drawing says how much is in it
+// Read out and not seen. It stays on the page while screens are drawn again, or nothing would be heard.
+const heard = h("p.sr", { role: "status", "data-heard": "" });
 
 function where() {
   const [first = "", ...rest] = location.pathname.split("/").filter(Boolean).map(decodeURIComponent);
   return { first, rest };
+}
+
+/** The same screen with another choice from its list: the focus stays where it is, and what came of it is said. */
+function narrow(address) {
+  window.history.pushState({}, "", address);
+  heard.textContent = "";
+  tell = true;
+  show({ again: true });
 }
 
 export function go(address, { replace = false } = {}) {
@@ -81,7 +92,7 @@ const draftBanner = h("div.draft-banner", { hidden: true, "data-tone": "some" },
 function frame(current) {
   const main = h("main", { id: "main" });
   app.replaceChildren(...menu(current), h("div.offline", { hidden: true, role: "alert" }, h("p", {}, h("b", {}, "SaySo cannot be reached."), " What you see may be old. It goes on by itself when the assistant is back."),
-    button("Try again", () => show({ fresh: false }), { kind: "quiet" })), draftBanner, shell.can("talk") ? h("button.talk", { type: "button", onclick: () => shell.tell("talk") }, "Talk") : "", main);
+    button("Try again", () => show({ fresh: false }), { kind: "quiet" })), draftBanner, heard, shell.can("talk") ? h("button.talk", { type: "button", onclick: () => shell.tell("talk") }, "Talk") : "", main);
   return main;
 }
 
@@ -140,6 +151,8 @@ async function show({ fresh = false, again = false } = {}) {
   const path = location.pathname;
   if (fresh || !main || now.path !== path) {
     fresh = true;
+    tell = false;
+    heard.textContent = "";
     main = frame(first);
     main.append(h("p.loading", {}, "One moment."));
     window.scrollTo(0, 0);
@@ -171,10 +184,13 @@ async function show({ fresh = false, again = false } = {}) {
   const before = { at, key: at?.dataset.key, nth: at && alike(main, at).indexOf(at) };
   redraw = false;
   const old = !fresh && kept(main);
-  const view = entry.screen.view(data, { rest, go, reload: () => show() });
+  const view = entry.screen.view(data, { rest, go, narrow, reload: () => show() });
   main.replaceChildren(...[view].flat(Infinity).filter(Boolean));
   if (old) bring(old, main);
-  document.title = `${main.querySelector("h1")?.textContent || entry.name} · On My Say-So`;
+  const heading = main.querySelector("h1")?.textContent;
+  document.title = `${entry.name}${heading && heading !== entry.name ? `: ${heading}` : ""} · On My Say-So`; // the word of the menu first
+  if (tell) heard.textContent = entry.screen.heard(data);
+  tell = false;
   now = { ...now, path, data: text };
   if (fresh && now.moved) document.getElementById("title")?.focus({ preventScroll: true });
   else settle(before, main);
@@ -186,7 +202,8 @@ function busy(main) {
   return document.querySelector("dialog[open]") || main.querySelector("[data-dirty]") || (main.contains(at) && /^(TEXTAREA|SELECT)$|^INPUT$/.test(at.tagName) && at.type !== "radio");
 }
 
-async function start() {
+/** `came`: somebody just came through the entrance, and what they pressed is gone: the focus goes to the first screen's heading. */
+async function start({ came = false } = {}) {
   now.stop?.();
   now.stop = null;
   for (const open of document.querySelectorAll("dialog[open]")) open.close(); // nothing of the inside stays over the entrance
@@ -200,9 +217,9 @@ async function start() {
   now.demo = state.demo;
   now.signedIn = state.signed_in;
   if (where().first === "pair") return pair.enter(app);
-  if (!state.signed_in) return entrance.enter(app, state, start);
+  if (!state.signed_in) return entrance.enter(app, state, () => start({ came: true }));
   now.path = null;
-  now.moved = false;
+  now.moved = came;
   let waiting = 0;
   now.stop = listen({
     change: (made) => {

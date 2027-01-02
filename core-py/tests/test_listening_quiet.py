@@ -32,6 +32,7 @@ from household.config import parse_config  # noqa: E402
 from household.policy_engine import PolicyDispatcher, PolicySpec  # noqa: E402
 from household.policy_lua import default_policy_engines  # noqa: E402
 from onmysayso_protocol import messages as m  # noqa: E402
+from onmysayso_tools.outside import TurnOutside  # noqa: E402
 from onmysayso_tools.audiobookshelf import AbsClient, AbsPlayback  # noqa: E402
 from onmysayso_tools.ha import HaClient, HaError  # noqa: E402
 from onmysayso_tools.media import (  # noqa: E402
@@ -1223,7 +1224,7 @@ def test_the_right_everybody_has_is_only_to_stop_or_pause(action: str) -> None:
     from household.policy import decide_turn
 
     nobody = decide_turn(ceiling="unknown", user=None, mode="normal", guest_hint=False)
-    ctx: Any = SimpleNamespace(assistant=SimpleNamespace())
+    ctx: Any = SimpleNamespace(assistant=SimpleNamespace(), outside=TurnOutside())
     assert dispatch_tool("media", {"action": action}, ctx, decision=nobody, anybody=True).startswith("refused")
     for at_hand in ("stop", "pause"):
         assert not dispatch_tool("media", {"action": at_hand}, ctx, decision=nobody, anybody=True).startswith("refused")

@@ -1636,3 +1636,26 @@ def test_two_amounts_or_an_unclear_one_are_handed_on(said: str, action: str, amo
     named = tuple(n for n in ("Office Lamp", "Den Spots") if n.lower() in said)
     resp = LightSkill().handle(said, _env(home, decision_client=_Says(action, amount, only=named)))
     assert resp.kind == "handon" and home.requests == [], resp
+
+
+@pytest.mark.parametrize("said", ["undo that", "put it back how it was"])
+def test_no_undo_of_the_lights_once_something_else_was_changed(said: str) -> None:
+    home, skill = FakeHome(), LightSkill()
+    env = _env(home, decision_client=_RecordingDecision({"action": "undo"}, pick_lights=("Hall Light",)))
+    skill.handle("turn on the hall light", env)
+    for changed in (True, True):  # the lights' own turn, then an alarm
+        skill.form_store.end_turn(env.key, changed=changed)
+    home.requests.clear()
+    assert skill.handle(said, env).kind == "handon" and home.requests == []
+
+
+def test_adding_a_light_after_something_else_undoes_only_the_new_one() -> None:
+    home, skill = FakeHome(), LightSkill()
+    env = _env(home)
+    skill.handle("turn on the hall light", env)
+    for changed in (True, True):
+        skill.form_store.end_turn(env.key, changed=changed)
+    skill.handle("and the office lamp too", env)
+    home.requests.clear()
+    skill.handle("undo that", env)
+    assert home.requests and all("Office Lamp" in request for request in home.requests), home.requests

@@ -28,6 +28,29 @@ def _about(name: str) -> About:
     return found
 
 
+def _word_skills(ctx: Context) -> list[str]:
+    """The skills a word of one's own can be tied to: those the core loads here, by the names it knows them by."""
+    cfg = ctx.ws.config()
+    routes = [r for r in cfg.decisions.routes if r != "books" or cfg.books is not None]
+    return list(dict.fromkeys(s.name for s in (*load_builtin_routes(routes), *ctx.live.more_skills())))
+
+
+def _on(a: About, household: dict[str, Any], routes: tuple[str, ...], router: str) -> bool:
+    if a.proof is Proof.PLANNED:
+        return False
+    if a.route:
+        return a.route in routes and router != "off"
+    return a.switch is None or a.switch.is_on(household)
+
+
+def _why_not(a: About, router: str) -> str:
+    if a.switch or a.proof is Proof.PLANNED:
+        return ""
+    if a.route and router == "off":
+        return "Routing is off (decisions.router in the settings file), so this is not offered."
+    return "It is switched in the settings file, under decisions.routes." if a.route else "It is part of the assistant and cannot be switched off yet."
+
+
 def _overlaps(ctx: Context) -> list[dict[str, Any]]:
     from onmysayso_tools.skill_spec import SkillRegistry
 
@@ -44,7 +67,7 @@ def _overlaps(ctx: Context) -> list[dict[str, Any]]:
 
 
 @registry.read("skills.list", "Lists what the assistant can do, with example sentences, who may use it, what leaves the house and how well it is tried.",
-               gives=thing({"skills": listing(_SKILL), "overlaps": listing(_FITS), "words": listing(thing({"word": STR, "skill": STR})),
+               gives=thing({"skills": listing(_SKILL), "overlaps": listing(_FITS), "words": listing(thing({"word": STR, "skill": STR})), "word_skills": listing(STR),
                             "music": thing({"service": STR, "usual_room": STR, "loudest": number(), "speakers": table(STR)})}))
 def skills_list(ctx: Context, args: dict[str, Any]) -> dict[str, Any]:
     cfg, household = ctx.ws.config(), ctx.ws.current().draft.household
@@ -58,8 +81,8 @@ def skills_list(ctx: Context, args: dict[str, Any]) -> dict[str, Any]:
     for a in abouts(planned=True):
         may = [{"name": n, "may": bool(set(a.tools) & tools)} for n, tools in who.items()] if a.tools else []
         rows.append({"name": a.name, "title": a.title, "what": a.what, "examples": list(a.examples), "leaves_house": a.leaves_house, "proof": a.proof.value,
-                     "note": a.note, "on": a.proof is not Proof.PLANNED and (a.switch is None or a.switch.is_on(household)), "can_switch": a.switch is not None,
-                     "why_not": "" if a.switch or a.proof is Proof.PLANNED else "It is part of the assistant and cannot be switched off yet.",
+                     "note": a.note, "on": _on(a, household, cfg.decisions.routes, cfg.decisions.router), "can_switch": a.switch is not None,
+                     "why_not": _why_not(a, cfg.decisions.router),
                      "needs": a.switch.needs if a.switch else "", "who": may, "origin": "built in"})
     for server in cfg.mcp.servers if cfg.mcp else ():
         rows.append({"name": server.name, "title": server.name.replace("_", " ").capitalize(), "what": f"An add-on with {len(server.tools)} tool{'s' if len(server.tools) != 1 else ''}.",
@@ -67,7 +90,7 @@ def skills_list(ctx: Context, args: dict[str, Any]) -> dict[str, Any]:
                      "note": "Set up in the settings file, under mcp.", "on": bool(server.tools), "can_switch": False, "why_not": "Add-ons are changed in the settings file for now.",
                      "needs": "", "who": [], "origin": "add-on"})
     media = cfg.media.config if cfg.media else None
-    return {"skills": rows, "overlaps": _overlaps(ctx), "words": [{"word": w, "skill": s} for w, s in cfg.decisions.skill_words.items()],
+    return {"skills": rows, "overlaps": _overlaps(ctx), "words": [{"word": w, "skill": s} for w, s in cfg.decisions.skill_words.items()], "word_skills": _word_skills(ctx),
             "music": {"service": media.music_backend if media else "none", "usual_room": media.default_room if media else "", "loudest": media.max_volume if media else 70,
                       "speakers": dict(media.speakers) if media else {}}}
 
@@ -76,7 +99,7 @@ def skills_list(ctx: Context, args: dict[str, Any]) -> dict[str, Any]:
 def switch(ctx: Context, draft: Draft, args: dict[str, Any]) -> str:
     about = _about(args["skill"])
     if about.switch is None:
-        raise Refused(f"{about.title} is part of the assistant and cannot be switched off yet.", code="not_built", hint="Take the right away from a person under People instead.")
+        raise Refused(f"{about.title}: {_why_not(about, ctx.ws.config().decisions.router)}", code="not_built", hint="Take the right away from a person under People instead.")
     if args["on"] and about.switch.needs and about.switch.needs not in draft.household:
         raise Refused(f"{about.title} has to be set up first: which service, and which speaker is in which room.", code="not_set_up")
     *path, key = about.switch.path.split(".")
@@ -105,7 +128,7 @@ def set_word(ctx: Context, draft: Draft, args: dict[str, Any]) -> str:
         if words.pop(word, None) is None:
             raise not_found("such word")
         return f"Forget your word “{word}”"
-    names = {s.name for s in (*load_builtin_routes(("timers", "lights")), *ctx.live.more_skills())}
+    names = _word_skills(ctx)
     if args["skill"] not in names:
         raise Refused(f"Words can be tied to {', '.join(sorted(names)).replace('_', ' ')}.", code="bad_input", status=400)
     words[word] = args["skill"]

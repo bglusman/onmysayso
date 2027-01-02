@@ -27,6 +27,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from onmysayso_tools.outside import RECIPE_MORE, OutsideText, TurnOutside, as_data
+
 log = logging.getLogger("onmysayso_tools.recipes")
 
 RECIPE_TOOL = "recipe"
@@ -271,3 +273,24 @@ class RecipeTool:
             return f"That was the last step of {rec.name}. Enjoy."
         tail = " That is the last step." if k == len(rec.steps) else ""
         return f"Step {k} of {len(rec.steps)}: {rec.steps[k - 1]}{tail}"
+
+
+def run_in_turn(run: Callable[..., str], args: dict[str, Any], opener: Callable[..., Any], outside: TurnOutside, *, limit: int) -> str:
+    """``RecipeTool.run`` for one turn. The household's own recipes are its own words; anything else was written outside."""
+    asked = False
+
+    def noticed(*a: Any, **kw: Any) -> Any:
+        nonlocal asked
+        asked = True
+        return opener(*a, **kw)
+
+    out = run(args, opener=noticed)[:limit]
+    rid, search = str(args.get("id") or "").strip(), args.get("action") == "search"
+    if out.startswith(("error", "No recipes found")) or (not asked if search else rid.startswith("0")):
+        return out
+    if search:
+        outside.found_recipes(re.findall(r'"id": "(\d+)"', out))  # a quote inside a name is escaped
+    else:
+        outside.note_recipe(rid, args.get("n", 1) if args.get("action") == "step" else None)
+    outside.sources.add("a recipe site")
+    return OutsideText(as_data("the recipe site", out, more=RECIPE_MORE), out)

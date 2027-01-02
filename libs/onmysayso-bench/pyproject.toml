@@ -5,13 +5,19 @@ description = "Results recorder, local LLM bench and eval harnesses for the hous
 requires-python = ">=3.12,<3.13"
 dependencies = [
     "numpy>=2.5.5",
+    "onmysayso-client",
+    "onmysayso-infra",
     "onmysayso-providers",
     "onmysayso-router",
+    "onmysayso-voice",
 ]
 
 [tool.uv.sources]
+onmysayso-client = { workspace = true }
+onmysayso-infra = { workspace = true }
 onmysayso-providers = { workspace = true }
 onmysayso-router = { workspace = true }
+onmysayso-voice = { workspace = true }
 
 [project.optional-dependencies]
 speaker = [

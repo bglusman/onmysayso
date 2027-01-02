@@ -16,9 +16,12 @@ from __future__ import annotations
 import logging
 import re
 import time
+import unicodedata
 from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Literal, Protocol
+
+from onmysayso_voice.wake import is_word_char, word_spans
 
 log = logging.getLogger("onmysayso_voice.wake")
 
@@ -27,7 +30,6 @@ LISTENING_MODES = (ALWAYS, WAKE_WORD)
 DEFAULT_PHRASES = ("librarian", "hey librarian")
 DEFAULT_IDLE_S = 20.0
 
-_WORD = re.compile(r"[a-z0-9']+")
 _DELIMS = " ,.!?;:-–—…\"'“”‘’«»()"
 # Leading filler words an utterance may open with before the wake phrase ("um, librarian ...").
 _FILLERS = frozenset({"um", "uh", "uhm", "er", "erm", "ah", "hmm", "so", "well", "ok", "okay", "hey", "hi", "oh", "yo"})
@@ -97,7 +99,7 @@ def _exact_patterns(phrase: tuple[str, ...]) -> list[re.Pattern[str]]:
     for i in range(len(phrase) - 1):
         forms.append((*phrase[:i], phrase[i] + phrase[i + 1], *phrase[i + 2:]))
     return [
-        re.compile(r"^\s*" + r"\s+".join(re.escape(w) for w in form) + r"(?=$|[^a-z0-9'])")
+        re.compile(r"^\s*" + r"\s+".join(re.escape(w) for w in form))
         for form in dict.fromkeys(forms)
     ]
 
@@ -116,17 +118,19 @@ class TranscriptWakeDetector:
         """Match only an exact configured phrase at the start (including two neighbouring words joined, e.g. ``SaySo``;
         no fillers, plural, possessive, typo, split words, or punctuation inside the phrase)."""
         del pcm
+        text = unicodedata.normalize("NFC", text)
         low = _fold(text)
         for pat in self._exact:
             m = pat.match(low)
-            if m is not None:
+            if m is not None and not (m.end() < len(low) and is_word_char(low[m.end()])):  # ends at a word's end
                 rest = text[m.end():].lstrip(_DELIMS).strip()
-                return WakeMatch(rest if _WORD.search(_fold(rest)) else "")
+                return WakeMatch(rest if _tokens(rest) else "")
         return None
 
     def detect(self, text: str, pcm: bytes) -> WakeMatch | None:
+        text = unicodedata.normalize("NFC", text)
         low = _fold(text)  # same length, so offsets still index ``text``
-        words = [(m.group().strip("'"), m.end()) for m in _WORD.finditer(low) if m.group().strip("'")]
+        words = [(w.strip("'"), end) for w, end in word_spans(low) if w.strip("'")]
         for skip in range(_MAX_FILLERS + 1):
             if skip and (len(words) < skip or words[skip - 1][0] not in _FILLERS):
                 break
@@ -134,7 +138,7 @@ class TranscriptWakeDetector:
                 end = _match_phrase(words, skip, phrase)
                 if end is not None:
                     rest = text[words[end - 1][1]:].lstrip(_DELIMS).strip()
-                    return WakeMatch(rest if _WORD.search(_fold(rest)) else "")  # only punctuation left: a bare wake
+                    return WakeMatch(rest if _tokens(rest) else "")  # only punctuation left: a bare wake
             # A muffled "librarian" often comes out as just "library". Alone that is a bare wake (the cost of a false one is a
             # "Yes?"); with more words after it, it stays ordinary speech ("library, start the timer").
             if len(words) == skip + 1 and words[skip][0] in _BARE_ONLY:
@@ -167,7 +171,7 @@ def _match_phrase(words: list[tuple[str, int]], start: int, phrase: tuple[str, .
 
 
 def _tokens(text: str) -> list[str]:
-    return [w for w in (m.strip("'") for m in _WORD.findall(_fold(text))) if w]
+    return [w for w in (m.strip("'") for m, _ in word_spans(_fold(unicodedata.normalize("NFC", text)))) if w]
 
 
 def plain_words(text: str) -> str:

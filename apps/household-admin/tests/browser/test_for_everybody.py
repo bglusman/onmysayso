@@ -3,12 +3,13 @@ find (WCAG 2.2, A and AA); the walk with the Tab key finds what is not reached, 
 
 from __future__ import annotations
 
+import re
 from collections.abc import Callable
 from typing import Any
 
 import pytest
 from axe_playwright_python.sync_playwright import Axe
-from browser_rig import DESKTOP, PHONE, House, Visitor
+from browser_rig import DESKTOP, PASSWORD, PHONE, House, Visitor
 from playwright.sync_api import expect
 
 Visit = Callable[..., Visitor]
@@ -156,3 +157,65 @@ def test_what_is_wrong_would_be_found(house: House, visit: Visit) -> None:
     assert any(f.startswith("its focus cannot be seen") for f in walk(me))
     me.page.evaluate("() => { const s = new CSSStyleSheet(); s.replaceSync('.btn:focus-visible { outline: 3px solid rgba(0, 0, 0, 0) !important }'); document.adoptedStyleSheets = [s]; }")
     assert any(f.startswith("its focus cannot be seen") for f in walk(me))
+
+
+# ------------------------------------------------------------------ what axe does not see
+
+LINKS = """() => [...document.querySelectorAll("main a[href]")].map((e) => [(e.getAttribute("aria-label") || e.textContent).trim(), e.getAttribute("href")])"""
+LEVELS = """() => [...document.querySelectorAll("main h1, main h2, main h3, main h4, main h5, main h6")].map((e) => +e.tagName[1])"""
+
+
+def test_links_headings_and_window_titles_say_where_one_is(house: House, visit: Visit) -> None:
+    """Links with the same words go to the same place (2.4.4), no heading level is left out, and the window title starts with the word of the menu (2.4.2)."""
+    me = visit(house.address).come("/", house.key())
+    menu = {"": "Home", **{n.lower(): n for n in ("Rooms", "People", "Activity", "Skills", "Behaviour", "Devices", "Privacy", "Models", "History", "Settings")}}
+    wrong = []
+    for path in SCREENS:
+        me.go(path)
+        if not me.page.title().startswith(menu[path.split("/")[1]]):
+            wrong.append(f"{path} title: {me.page.title()}")
+        places: dict[str, set[str]] = {}
+        for name, to in me.page.evaluate(LINKS):
+            places.setdefault(name, set()).add(to)
+        wrong += [f"{path}: {name!r} goes to {sorted(to)}" for name, to in places.items() if len(to) > 1]
+        levels = me.page.evaluate(LEVELS)
+        wrong += [f"{path}: h{a} then h{b}" for a, b in zip([0, *levels], levels, strict=False) if b > a + 1]
+    assert wrong == []
+
+
+def test_choosing_in_activity_keeps_the_focus_and_says_how_many(house: House, visit: Visit) -> None:
+    me = visit(house.address).come("/activity", house.key())
+    heard = me.page.locator("[data-heard]")
+    for label, choice in (("Who", "Theo"), ("Where", "kitchen-speaker")):
+        box = me.page.get_by_label(label, exact=True)
+        box.focus()
+        box.select_option(choice)
+        me.here("/activity")
+        expect(box).to_be_focused()
+        expect(box).to_have_value(choice)
+        expect(heard).to_have_text(re.compile(r"^(\d+ requests? shown\.|Nothing found\.)$"))
+    me.page.get_by_role("button", name="Only what went wrong").click()
+    expect(me.page.get_by_role("button", name=re.compile("Only what went wrong"))).to_have_attribute("aria-pressed", "true")
+    expect(me.page.get_by_label("Who", exact=True)).to_have_value("Theo")
+    expect(heard).not_to_have_text("")
+
+
+@pytest.mark.no_trace
+def test_the_focus_is_somewhere_after_signing_in_and_after_pairing(house: House, visit: Visit) -> None:
+    house.key()
+    me = visit(house.address).come("/people")
+    me.page.get_by_label("Password").fill(PASSWORD)
+    me.page.get_by_label("Password").press("Enter")
+    expect(me.page.locator("main h1")).to_be_focused()
+    me.go("/rooms/new")
+    me.page.get_by_role("radio", name=re.compile("^A phone")).check()
+    me.button("Go on").click()
+    expect(me.page.locator(".steps-bar li").first).to_contain_text("\u2713 done")  # not by colour alone
+    me.page.get_by_label("What should it be called?").fill("Robins phone")
+    me.button("Go on").click()
+    me.button("Go on").click()
+    me.button("Make the code").click()
+    me.agree()
+    device = visit(house.address, size=PHONE, trace=False).come(f"/pair#{me.page.locator('.the-code').inner_text()}")
+    device.button("Let it in").click()
+    expect(device.page.get_by_role("heading", name="Robins phone is in.")).to_be_focused()
