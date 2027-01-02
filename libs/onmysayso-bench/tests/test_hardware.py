@@ -725,7 +725,8 @@ def test_the_results_table_generator_works(tmp_path: Path):
     assert "Server mem (GB, typed)" in out_md
     assert "| partial |" in out_md
     assert "| 1 |" in out_md
-    assert not re.search(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b", out_md)
+    # the project's own public address, in the submission guide, is the one exception
+    assert not re.search(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b", out_md.replace("hello@onmysayso.org", ""))
 
 
 def test_product_wyoming_clients_and_speaker_embedder_delegation(monkeypatch):
