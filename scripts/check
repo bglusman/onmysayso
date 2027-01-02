@@ -165,6 +165,10 @@ if [ "$part" = "site" ]; then
     tests/test_privacy_scan.py::test_tracked_tree_is_clean_apart_from_names \
     tests/test_architecture.py::test_git_patch_commands_disable_external_diff \
     core-py/tests/test_policy_lua.py::test_the_rule_on_the_website_is_the_example_and_runs
+  # Its colours, read in a real browser. `uv sync --locked` above took Playwright out again, so this run asks for it; with no browser it skips,
+  # except where ADMIN_BROWSERS asks for one, as CI does.
+  step "contrast of the website" uv run --locked --package household-admin --group browser pytest -q \
+    apps/household-admin/tests/browser/test_contrast.py::test_every_page_of_the_website
 fi
 if [ -z "$part" ] || [ "$part" = "core" ]; then
   step "Python core tests" uv run python -m checks.pytest_parts run-suite --jobs "$pytest_jobs" -- -q core-py/tests
